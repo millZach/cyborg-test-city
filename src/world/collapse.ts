@@ -31,7 +31,7 @@ export const COLLAPSE = {
   /**
    * The share of a crushed storey's mass that rides down with the block (the rest is thrown out
    * sideways). At a half, the top two storeys of a 20-storey tower, cut loose, took the whole
-   * tower down; at a quarter they stop after two floors, and anything from a quarter of a
+   * tower down; at a quarter they stop after three floors, and anything from a quarter of a
    * building up still runs to the ground.
    */
   retained: 0.25,
