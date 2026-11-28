@@ -31,7 +31,7 @@ const READ_EVERY = 3;
 const GLASS_GIVES = 0.16;
 /** Seconds the leaning block holds on its toe before it comes apart. */
 const HOLD = 0.4;
-const TRIGGERS = { 0: 'none', 1: 'cut every ground-floor column', 2: 'cut the ground floor along the east side' };
+const TRIGGERS = { 0: 'none', 1: 'cut every ground-floor column', 2: 'cut the ground-floor columns along the east side' };
 
 const canvas = document.getElementById('view');
 const hud = document.getElementById('hud');
@@ -130,11 +130,9 @@ async function start() {
     lastTrigger = n;
     cutAt = sim.time;
     const ground = tower.carriers[0];
-    // 1: every column. 2: the two eastern column lines and the core wall on that side.
-    const cut = ground.filter((c) => {
-      const column = tower.pieces[c.pieces[0]].kind === Kind.Column;
-      return n === 1 ? column : c.x > 2.9;
-    });
+    // 1: every column. 2: the two eastern lines of columns, 9 of the 18. (The outer line alone
+    // leaves every remaining support under the margin, 1.66 against 1.7, and the tower stands.)
+    const cut = ground.filter((c) => tower.pieces[c.pieces[0]].kind === Kind.Column && (n === 1 || c.x > 2.9));
     const ids = cut.flatMap((c) => c.pieces);
     sim.crush(ids, (i) => {
       const p = tower.pieces[i];

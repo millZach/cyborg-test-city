@@ -28,7 +28,7 @@ opens, while the GPU pipelines are built.
 | Key or button | What it does |
 | --- | --- |
 | `1` | Cut every ground-floor column: the straight-down collapse |
-| `2` | Cut the ground floor along the east side (its two eastern column lines and the core wall on that side): lean, hold, topple |
+| `2` | Cut the ground-floor columns along the east side (the two eastern lines, 9 of the 18): lean, hold, topple |
 | `R` | Reset: the tower stands again at once |
 | `D` | Dust on or off |
 | `C` | Camera: the fixed long-lens range camera, or a free orbit (drag to turn, wheel to zoom, right-drag to pan) |

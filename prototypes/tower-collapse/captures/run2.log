@@ -1,0 +1,60 @@
+free memory 11.1 GB
+[pid] vite-server (this node process) 90724 port 5331 started
+[pid] edge (headless) 76860 started
+[pid] ffmpeg 82152 encoding trigger2-dust-on.mp4
+trigger2-dust-on: frame 120/720 {"time":2,"phase":"failing","loose":60,"frozen":0,"carried":2777,"bad":0}
+trigger2-dust-on: frame 240/720 {"time":4,"phase":"tipping","loose":48,"frozen":32,"carried":2777,"bad":0}
+trigger2-dust-on: frame 360/720 {"time":6,"phase":"falling","loose":2798,"frozen":69,"carried":0,"bad":0}
+trigger2-dust-on: frame 480/720 {"time":8,"phase":"falling","loose":2793,"frozen":74,"carried":0,"bad":0}
+trigger2-dust-on: frame 600/720 {"time":10,"phase":"falling","loose":2244,"frozen":623,"carried":0,"bad":0}
+trigger2-dust-on: frame 720/720 {"time":12,"phase":"falling","loose":427,"frozen":2440,"carried":0,"bad":0}
+[pid] ffmpeg 82152 finished (exit 0)
+trigger2-dust-on: 720 frames in 76 s, ended {"phase":"falling","loose":427,"frozen":2440,"bad":0,"errors":[]}
+trigger2-dust-on: 1.9 MB clip, sheet written
+[pid] ffmpeg 76196 encoding trigger2-dust-off.mp4
+trigger2-dust-off: frame 120/720 {"time":2,"phase":"failing","loose":60,"frozen":0,"carried":2777,"bad":0}
+trigger2-dust-off: frame 240/720 {"time":4,"phase":"tipping","loose":53,"frozen":27,"carried":2777,"bad":0}
+trigger2-dust-off: frame 360/720 {"time":6,"phase":"falling","loose":2792,"frozen":75,"carried":0,"bad":0}
+trigger2-dust-off: frame 480/720 {"time":8,"phase":"falling","loose":2790,"frozen":77,"carried":0,"bad":0}
+trigger2-dust-off: frame 600/720 {"time":10,"phase":"falling","loose":2335,"frozen":532,"carried":0,"bad":0}
+trigger2-dust-off: frame 720/720 {"time":12,"phase":"falling","loose":558,"frozen":2309,"carried":0,"bad":0}
+[pid] ffmpeg 76196 finished (exit 0)
+trigger2-dust-off: 720 frames in 75 s, ended {"phase":"falling","loose":558,"frozen":2309,"bad":0,"errors":[]}
+trigger2-dust-off: 2.8 MB clip, sheet written
+[pid] edge (headless) 76860 stopped
+[pid] vite-server (this node process) 90724 port 5331 stopped
+FILMDONE
+free memory 10.3 GB
+[pid] vite-server (this node process) 59948 port 5331 started
+[pid] edge (headless) 91200 started
+trigger 1 dust on : 721 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 4.77 ms p95 5.59 ms worst 6.73 ms, CPU work median 2.7 ms worst 19.1 ms, peak loose 2867, adapter nvidia blackwell
+trigger 2 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 2.59 ms p95 4.58 ms worst 5.2 ms, CPU work median 2.2 ms worst 7.8 ms, peak loose 2821, adapter nvidia blackwell
+trigger 1 dust off: 720 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 4.39 ms p95 4.96 ms worst 5.32 ms, CPU work median 1.6 ms worst 16.1 ms, peak loose 2867, adapter nvidia blackwell
+trigger 2 dust off: 721 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 2.62 ms p95 3.86 ms worst 4.11 ms, CPU work median 1.7 ms worst 11 ms, peak loose 2810, adapter nvidia blackwell
+[pid] edge (headless) 91200 stopped
+[pid] vite-server (this node process) 59948 port 5331 stopped
+wrote set "headless" (4 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 10.3 GB
+[pid] vite-server (this node process) 96296 port 5331 started
+[pid] edge (headless) 45568 started
+trigger 1 dust on : 721 frames, median 16.7 ms, p95 16.8 ms, worst 17 ms, over 20 ms 0.0%, physics GPU median 2.35 ms p95 3.08 ms worst 3.36 ms, CPU work median 2.8 ms worst 12.9 ms, peak loose 1079, adapter nvidia blackwell
+trigger 2 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 1.58 ms p95 2.5 ms worst 2.77 ms, CPU work median 2.4 ms worst 6.3 ms, peak loose 1051, adapter nvidia blackwell
+[pid] edge (headless) 45568 stopped
+[pid] vite-server (this node process) 96296 port 5331 stopped
+wrote set "detail0" (2 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 10.4 GB
+[pid] vite-server (this node process) 46748 port 5331 started
+[pid] edge (headless) 72132 started
+trigger 1 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 33.2 ms, over 20 ms 0.1%, physics GPU median 4.82 ms p95 5.76 ms worst 6.34 ms, CPU work median 3.3 ms worst 47.1 ms, peak loose 7287, adapter nvidia blackwell
+trigger 2 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 17 ms, over 20 ms 0.0%, physics GPU median 2.8 ms p95 3.97 ms worst 4.22 ms, CPU work median 3 ms worst 16.3 ms, peak loose 7208, adapter nvidia blackwell
+[pid] edge (headless) 72132 stopped
+[pid] vite-server (this node process) 46748 port 5331 stopped
+wrote set "detail2" (2 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 10.4 GB
+[pid] vite-server (this node process) 93676 port 5334 started
+[pid] edge (headless) 79388 started
+leaning-3.6s: t 3.65 tipping loose 48 frozen 32 pieces 3419
+toppling-6s-dust-off: t 6.05 falling loose 2801 frozen 66 pieces 3419
+[pid] edge (headless) 79388 stopped
+[pid] vite-server (this node process) 93676 port 5334 stopped
+ALLDONE
