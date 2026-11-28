@@ -192,12 +192,26 @@ function streetThings(rnd: Rng, pieces: Piece[], props: Prop[], streets: Distric
         if (crossing(v, cross)) continue;
         for (const side of [-1, 1]) {
           const parked = rnd() < 0.24;
-          const moving = !parked && rnd() < 0.05;
+          // (none stopped in the lanes near a crossing: that is where the queues at the stop lines stand)
+          const moving = !parked && rnd() < 0.05 && !cross.some((c2) => Math.abs(v - c2) < kerb + 26);
           if (!parked && !moving) continue;
           const off = side * (parked ? kerb - 1.25 : 1.8);
           const along = v + (rnd() - 0.5) * 1.2;
           if (axis === 0) car(c + off, along, 1);
           else car(along, c + off, 0);
+        }
+      }
+    }
+  }
+  // --- cars waiting at the stop lines: one or two in the right-hand lane of each approach to each crossroads
+  for (const cx of streets.xs) {
+    for (const cy of streets.ys) {
+      for (const way of [-1, 1]) {
+        for (let k = 0; k < 2; k++) {
+          const back = kerb + 7.2 + k * 5.6;
+          // heading north (way 1) they wait south of the crossing in the east lane; heading east, west of it in the south lane
+          if (rnd() < (k === 0 ? 0.6 : 0.35)) car(cx + way * 1.8, cy - way * back, 1);
+          if (rnd() < (k === 0 ? 0.6 : 0.35)) car(cx - way * back, cy - way * 1.8, 0);
         }
       }
     }

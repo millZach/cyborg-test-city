@@ -16,7 +16,7 @@
 // the device allows, collides as that chunk's convex hull.
 
 import { B_ANGVEL, B_POS, B_ROT, B_VEL, BODY_FLOATS, convexHull, type GpuCounters3D, GpuSolver3D, gpuParams3D, hull, type HullShape, REF_UP, Rigid, Solver } from 'three-avbd/advanced';
-import { CHUNK_VARIANTS, chunkPoints, makeChunkTable } from './chunks.ts';
+import { chunkPoints, makeChunkTable } from './chunks.ts';
 import { qconj, qmul, qrot } from './math.ts';
 import { G, Kind, type Piece } from './types.ts';
 
@@ -24,6 +24,9 @@ export const State = { Fixed: 0, Loose: 1, Frozen: 2, Carried: 3, Gone: 4 } as c
 export type State = (typeof State)[keyof typeof State];
 
 const FRICTION = 0.75;
+/** Chunk variants a piece may take (of chunks.ts's 64): fewer, so more chunks share a hull. */
+const HULL_VARIANTS = 16;
+const NEW_HULLS_PER_STEP = 32;
 /** A parking spot for piece k, out of play: far below, a few metres apart so no broadphase cell crowds. */
 const parked = (k: number): [number, number, number] => [-40000 + (k % 500) * 6, -40000 + Math.floor(k / 500) * 6, -5000];
 
@@ -80,9 +83,18 @@ export class Bodies {
   private readonly pieces: Piece[];
   private readonly scratch = new Solver();
   private readonly shapes = new Map<number, HullShape>();
+  private readonly hullCache = new Map<string, HullShape | null>();
+  /** New hulls that may still be built this step (building one takes the CPU a fraction of a millisecond). */
+  private hullBudget = NEW_HULLS_PER_STEP;
   private readonly dirty = new Set<number>();
   private readonly speedWas: Float32Array;
   private readonly stillFor: Float32Array;
+  /**
+   * A count of writes to the solver, and the count at each piece's last write: a readback that
+   * was asked for before a piece was rewritten still holds that piece's old body, and must not be believed.
+   */
+  private serial = 0;
+  private readonly wrote: Uint32Array;
   private reading: Promise<unknown> | null = null;
   private readAt = 0;
   private epoch = 0;
@@ -114,6 +126,7 @@ export class Bodies {
     this.broken = new Uint8Array(n);
     this.speedWas = new Float32Array(n);
     this.stillFor = new Float32Array(n);
+    this.wrote = new Uint32Array(n);
     this.box = new Float32Array(4 * (n + 1));
     this.frame = new Float32Array(4 * (n + 1));
     this.link = new Float32Array(4 * (n + 1));
@@ -160,6 +173,8 @@ export class Bodies {
     if (!ids.length) return;
     this.solver.rewriteBodies(ids.map((i) => this.body[i]), bodies);
     this.scratch.clear();
+    this.serial++;
+    for (const i of ids) this.wrote[i] = this.serial;
   }
 
   /** Put piece `i`'s body at this pose on the CPU (it reaches the solver when the piece is next rewritten). */
@@ -197,7 +212,7 @@ export class Bodies {
    */
   breakUp(i: number, keep: ArrayLike<number> = [1, 1, 1]): void {
     const g = this.body[i];
-    const variant = (i * 7 + 3) % CHUNK_VARIANTS;
+    const variant = (i * 7 + 3) % HULL_VARIANTS;
     // (its box as drawn: once broken, `size` is the collider's, in the hull's frame)
     const base = this.broken[i] ? this.box.subarray(4 * g, 4 * g + 3) : this.size.subarray(3 * i, 3 * i + 3);
     const size = [base[0] * keep[0], base[1] * keep[1], base[2] * keep[2]];
@@ -212,10 +227,12 @@ export class Bodies {
     }
     this.broken[i] = 1;
     this.dirty.add(i);
+    // (sizes go in steps, so chunks of like pieces share one hull: fewer hulls to build and to hold on the GPU)
+    for (let a = 0; a < 3; a++) size[a] = size[a] >= 1 ? Math.round(size[a] / 0.25) * 0.25 : Math.max(0.05, Math.round(size[a] / 0.05) * 0.05);
     this.box.set([size[0], size[1], size[2], 1 + variant], 4 * g);
     this.frame.set([0, 0, 0, 1], 4 * g);
     this.link.set([0, 0, 0], 4 * g);
-    const shape = this.hulls ? convexHull(chunkPoints(size, variant, this.chunkTable)) : null;
+    const shape = this.hulls ? this.hullFor(size, variant) : null;
     if (shape) {
       // the body is the hull in its principal frame: put it where the chunk is, and remember the way back for drawing
       const rot = this.rot.subarray(4 * i, 4 * i + 4);
@@ -230,6 +247,57 @@ export class Bodies {
       // no hulls: it collides as a box a little inside the chunk
       this.size.set([size[0] * 0.84, size[1] * 0.84, size[2] * 0.84], 3 * i);
     }
+  }
+
+  /**
+   * Standing pieces at the edge of a hole are left damaged where they stand: each an irregular
+   * chunk of itself from now on (still fixed, still part of its building), so the hole's edge is ragged.
+   */
+  scar(ids: number[]): void {
+    const list = this.order(ids.filter((i) => this.state[i] === State.Fixed && !this.broken[i] && this.pieces[i].kind !== Kind.Car));
+    for (const i of list) this.breakUp(i);
+    this.write(list, list.map((i) => this.rigid(i, 0)));
+    if (list.length) this.onDraw();
+  }
+
+  /**
+   * The hull of a chunk of a box of `size`, variant `variant`: built once per size and variant.
+   * Null when this step's budget of new hulls is spent (the chunk then collides as a box).
+   */
+  private hullFor(size: number[], variant: number): HullShape | null {
+    const key = `${size[0].toFixed(2)},${size[1].toFixed(2)},${size[2].toFixed(2)},${variant}`;
+    const cached = this.hullCache.get(key);
+    if (cached !== undefined) return cached;
+    if (this.hullBudget <= 0) return null;
+    this.hullBudget--;
+    const shape = convexHull(chunkPoints(size, variant, this.chunkTable));
+    this.hullCache.set(key, shape);
+    return shape;
+  }
+
+  /**
+   * Hull bodies cost the GPU a shader build the first time one exists, and a bigger hull buffer
+   * as they multiply. Pay both at load: make a few hundred hulls on parked bodies, let two of
+   * them touch for a step, and put everything back.
+   */
+  async warm(): Promise<void> {
+    if (!this.hulls) return;
+    const count = Math.min(this.n, 320);
+    const ids = this.order(Array.from({ length: count }, (_, i) => i));
+    const rigids = ids.map((i, k) => {
+      this.hullBudget = 1;
+      const shape = this.hullFor([0.5 + (k % 8) * 0.5, 0.5 + (k % 5) * 0.75, 0.2 + (k % 4) * 0.35], k % HULL_VARIANTS);
+      // (the first two overlap and one of them moves, so the hull narrowphase runs)
+      const at = k < 2 ? [-40000, -40000, -5000 + k * 0.3] : parked(i);
+      return shape ? hull(this.scratch, shape, k === 1 ? 2 : 0, FRICTION, at) : new Rigid(this.scratch, [0.1, 0.1, 0.1], 0, FRICTION, at);
+    });
+    this.write(ids, rigids);
+    this.solver.step();
+    this.solver.step();
+    await this.solver.readCounters();
+    this.write(ids, ids.map((i) => this.rigid(i, 0)));
+    this.solver.step();
+    await this.solver.readCounters();
   }
 
   /** How much a whole piece is drawn cracked, 0 to 0.99. */
@@ -272,6 +340,8 @@ export class Bodies {
       if (to === State.Gone) this.box.fill(0, 4 * g, 4 * g + 3);
     });
     this.solver.rewriteFixed(ids.map((i) => this.body[i]), at, [0.1, 0.1, 0.1], FRICTION);
+    this.serial++;
+    for (const i of ids) this.wrote[i] = this.serial;
     this.onDraw();
     this.recount();
   }
@@ -295,6 +365,7 @@ export class Bodies {
   /** One solver step, if anything is loose (nothing loose: nothing to do, and no cost). */
   step(profile = false): boolean {
     this.time += 1 / 60;
+    this.hullBudget = NEW_HULLS_PER_STEP;
     if (this.loose.size === 0 || this.bad) return false;
     if (profile) {
       this.solver.profileNextStep((p) => {
@@ -320,6 +391,7 @@ export class Bodies {
   async read(): Promise<Readback | null> {
     if (this.reading) return null;
     const epoch = this.epoch;
+    const asked = this.serial;
     const since = this.time - this.readAt;
     this.readAt = this.time;
     const pending = Promise.all([this.solver.readBodies(), this.solver.readCounters()]);
@@ -337,6 +409,8 @@ export class Bodies {
     const out: Readback = { impacts: [], resting: [] };
     let bad = 0;
     for (const i of this.loose) {
+      // (rewritten since this read was asked for: what came back is its old body)
+      if (this.wrote[i] > asked) continue;
       const o = this.body[i] * BODY_FLOATS;
       const x = B[o + B_POS], y = B[o + B_POS + 1], z = B[o + B_POS + 2];
       const vx = B[o + B_VEL], vy = B[o + B_VEL + 1], vz = B[o + B_VEL + 2];

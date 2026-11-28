@@ -27,8 +27,10 @@ export const TUNING = {
   /** Seconds an overloaded storey stands before its first carriers go, and between waves of them. */
   beat: 0.8,
   wave: 0.3,
-  /** Most pieces handed to the solver in one step. */
-  batch: 240,
+  /** Seconds a big part hangs, cut off from the ground, before it starts down. */
+  hang: 0.55,
+  /** Most pieces handed to the solver in one step (each is a write to the GPU: 240 a step cost 33 ms frames). */
+  batch: 110,
   /** Read the solver back every this many steps. */
   readEvery: 3,
   /** Seconds a piece lies still before it is frozen: when there is room, and when the cap is near. */
@@ -98,6 +100,7 @@ export class DistrictWorld implements World {
   private readonly blocks: (BlockRun | null)[] = new Array(MAX_BLOCKS).fill(null);
   private readonly carrier = new Map<number, BlockRun>();
   private readonly waveAt: Float64Array;
+  private readonly fallAt: Float64Array;
   private readonly down: Uint8Array;
   private readonly touched = new Set<number>();
   private readonly listeners: { [K in keyof WorldEvents]: Set<(e: WorldEvents[K]) => void> } = { pieceDestroyed: new Set(), storeyFailed: new Set(), buildingDown: new Set(), glassBroken: new Set() };
@@ -114,13 +117,14 @@ export class DistrictWorld implements World {
     const district = generateDistrict(options.seed ?? 7);
     const meshes = new PieceMeshes(view.renderer, district.pieces.length + 1);
     const bodies = new Bodies(device, meshes.buffer, district.pieces, {
-      looseCap: options.looseCap ?? TUNING.looseCap, iterations: options.iterations ?? TUNING.iterations, hulls: options.hulls ?? true,
+      looseCap: options.looseCap ?? TUNING.looseCap, iterations: options.iterations ?? TUNING.iterations, hulls: options.hulls ?? false,
     });
     const world = new DistrictWorld(view, district, meshes, bodies, options);
     // One solver step now, with nothing loose: the GPU builds the solver's kernels on first use,
     // and that belongs at load, not in the frame of the first hit.
     bodies.solver.step();
     await bodies.solver.readCounters();
+    await bodies.warm();
     return world;
   }
 
@@ -150,6 +154,7 @@ export class DistrictWorld implements World {
     }
     this.queued = new Uint8Array(this.pieces.length);
     this.waveAt = new Float64Array(district.buildings.length).fill(Infinity);
+    this.fallAt = new Float64Array(district.buildings.length).fill(Infinity);
     this.down = new Uint8Array(district.buildings.length);
     this.grid = new CollisionGrid(this.pieces.length + this.panes.length);
     this.fillGrid();
@@ -323,7 +328,9 @@ export class DistrictWorld implements World {
       if (!this.paneAlive[p.id]) continue;
       const d = [p.pos[0] - at[0], p.pos[1] - at[1], flat ? 0 : p.pos[2] - at[2]];
       const l = Math.hypot(d[0], d[1], d[2]);
-      if (l > reach || (flat && p.pos[2] > reach * 0.8)) continue;
+      if (l > reach || (flat && p.pos[2] > reach * 0.45)) continue;
+      // every pane in the nearer half goes; further out, fewer and fewer
+      if (l > reach * 0.5 && Math.random() < ((l / reach - 0.5) / 0.5) * 0.9) continue;
       const k = (push * (1 - 0.6 * (l / reach))) / (l || 1);
       this.glassQueue.push({ t: this.time + l / speed, pane: p.id, cause, push: [d[0] * k, d[1] * k, d[2] * k] });
       n++;
@@ -358,6 +365,7 @@ export class DistrictWorld implements World {
     let n = 0;
     const thrown: number[] = [];
     const throwMotion = new Map<number, Motion>();
+    const scarred: number[] = [];
     for (let id = 0; id < pieces.length; id++) {
       const state = bodies.state[id];
       if (state === State.Gone) continue;
@@ -365,6 +373,8 @@ export class DistrictWorld implements World {
       const c = state === State.Fixed ? p.pos : this.where(id);
       if (Math.abs(c[0] - at[0]) > radius + 16 || Math.abs(c[1] - at[1]) > radius + 16) continue;
       const d = state === State.Fixed ? this.boxDistance(id, at) : Math.hypot(c[0] - at[0], c[1] - at[1], c[2] - at[2]);
+      // what stands just outside the radius is left damaged: the hole's edge is ragged, not cut
+      if (d > radius && d < radius * 1.3 && state === State.Fixed && p.prop < 0 && scarred.length < 60) scarred.push(id);
       if (d > radius) continue;
       const dir = normalize([c[0] - at[0], c[1] - at[1], c[2] - at[2] + 0.01]);
       const fall = 1 - 0.7 * (d / radius);
@@ -391,6 +401,7 @@ export class DistrictWorld implements World {
       if (this.release(id, mode, v, [rand(-3, 3), rand(-3, 3), rand(-2, 2)])) n++;
     }
     if (thrown.length) bodies.rewrite(thrown, (i) => throwMotion.get(i)!);
+    bodies.scar(scarred);
     const glass = this.glassWave(at, radius * this.tuning.glassReach, this.tuning.sound, 'blast', 9 * power);
     this.effects.blast(at, radius);
     this.effects.chips(at, [0, 0, 2], Math.round(10 + radius * 3), 9 + radius * 0.6, this.time, 0.5);
@@ -407,6 +418,7 @@ export class DistrictWorld implements World {
     let n = 0;
     const thrown: number[] = [];
     const throwMotion = new Map<number, Motion>();
+    const scarred: number[] = [];
     for (let id = 0; id < pieces.length; id++) {
       const state = bodies.state[id];
       if (state === State.Gone || state === State.Carried) continue;
@@ -416,6 +428,8 @@ export class DistrictWorld implements World {
       const s = segmentDistance(c, from, to);
       const on: Vec3 = [from[0] + (to[0] - from[0]) * s.t, from[1] + (to[1] - from[1]) * s.t, from[2] + (to[2] - from[2]) * s.t];
       const d = state === State.Fixed ? this.boxDistance(id, on) : s.d;
+      // what stands just beside the path is left damaged: the hole's edge is ragged, not cut
+      if (d > radius && d < radius + 1.1 && state === State.Fixed && p.prop < 0 && scarred.length < 40) scarred.push(id);
       if (d > radius) continue;
       // pushed along the path, and a little out of its way
       const out = normalize([c[0] - on[0] + rand(-0.3, 0.3), c[1] - on[1] + rand(-0.3, 0.3), c[2] - on[2] + rand(-0.3, 0.3)]);
@@ -437,6 +451,7 @@ export class DistrictWorld implements World {
       }
     }
     if (thrown.length) bodies.rewrite(thrown, (i) => throwMotion.get(i)!);
+    bodies.scar(scarred);
     let glass = 0;
     for (const p of this.panes) {
       if (!this.paneAlive[p.id] || segmentDistance(p.pos, from, to).d > radius * 1.6 + 0.8) continue;
@@ -530,9 +545,14 @@ export class DistrictWorld implements World {
       this.touched.clear();
       for (const b of list) {
         const s = this.structures[b];
-        for (const part of s.unsupported()) this.fall(b, part);
+        for (const part of s.unsupported()) {
+          // a big part hangs for a moment before it goes; small ones drop at once
+          if (part.structural < s.rules.smallPart) this.fall(b, part);
+          else if (this.fallAt[b] === Infinity) this.fallAt[b] = this.time + this.tuning.hang;
+        }
         if (this.waveAt[b] === Infinity && s.overloaded()) this.waveAt[b] = this.time + this.tuning.beat;
-        if (!this.down[b] && s.standingShare() < 0.25) {
+        // (down once what is coming down has come down, not when it starts)
+        if (!this.down[b] && !this.blocks.some((r) => r && r.building === b && !r.over) && s.standingShare() < 0.25) {
           this.down[b] = 1;
           const building = this.district.buildings[b];
           this.emit('buildingDown', { building: b, number: building.number, value: building.value, at: [building.x, building.y, 0] });
@@ -545,9 +565,13 @@ export class DistrictWorld implements World {
   private fall(b: number, part: Part): void {
     const s = this.structures[b];
     if (part.structural >= s.rules.smallPart) {
-      // a whole storey gave way under it if its lowest structure is the slab over a storey with no carriers left
-      const lowest = part.pieces.some((id) => this.pieces[id].storey === part.storey && this.pieces[id].carrier >= 0);
-      const storey = part.storey >= 0 && !lowest && s.standingCarriers(part.storey).length === 0 ? part.storey : -1;
+      // it comes down on whatever of its building is under it: the storey that failed is the one under its lowest slab
+      let under = Infinity;
+      for (const id of part.pieces) {
+        const p = this.pieces[id];
+        if (p.kind === Kind.Slab) under = Math.min(under, p.pos[2] - p.size[2] / 2);
+      }
+      const storey = under < Infinity ? Math.max(0, Math.round((under - CLEAR) / H)) : -1;
       if (this.startBlock(b, part.pieces, storey, [], part)) return;
     }
     s.remove(part.pieces);
@@ -620,12 +644,13 @@ export class DistrictWorld implements World {
     this.blocks[slot] = run;
     if (storey >= 0) {
       this.emit('storeyFailed', { building: b, storey, cause: 'overload', at: [building.x, building.y, storey * H + CLEAR / 2] });
-      // the failed storey's own facade bursts out as the block starts down through it
+      // what hangs below its underside goes at once: the failed storey's facade bursts out, columns left hanging drop
       for (const id of ids) {
         const p = this.pieces[id];
-        if (p.storey !== storey || p.kind !== Kind.Panel || Math.random() < 0.15) continue;
+        if (p.pos[2] > lo[2] - 0.1) continue;
         const o = this.outward(b, p.pos);
-        this.shed(run, id, [o[0] * rand(2, 6), o[1] * rand(2, 6), rand(0, 2)]);
+        if (p.carrier >= 0) this.shed(run, id, [o[0] * rand(0, 2), o[1] * rand(0, 2), -1], 'chunk');
+        else this.shed(run, id, [o[0] * rand(2, 6), o[1] * rand(2, 6), rand(0, 2)]);
       }
     }
     return true;
@@ -648,13 +673,16 @@ export class DistrictWorld implements World {
   /** A piece comes off the block that carries it. */
   private shed(run: BlockRun, id: number, kick: Vec3, mode: Mode = 'loose'): void {
     if (!run.carried.has(id)) return;
-    if (!this.release(id, mode, kick, [rand(-2, 2), rand(-2, 2), rand(-1, 1)], run)) return;
+    // (it goes on turning as the block turns, and a little more: floors come down flat, not tumbling)
+    const w = run.fb.spin;
+    const more = this.pieces[id].kind === Kind.Slab ? 0.25 : 1.2;
+    if (!this.release(id, mode, kick, [w[0] + rand(-more, more), w[1] + rand(-more, more), w[2] + rand(-more, more) * 0.5], run)) return;
     run.carried.delete(id);
     run.fb.shed(this.pieces[id].mass);
   }
 
   /** A storey under a falling block is crushed: its carriers to chunks, its slab and facade knocked loose. */
-  private crushStorey(b: number, storey: number, run: BlockRun): void {
+  private crushStorey(b: number, storey: number, run: BlockRun, tell = true): void {
     const building = this.district.buildings[b];
     const s = this.structures[b];
     const vz = Math.min(-1, run.fb.vel[2] * 0.7);
@@ -665,10 +693,10 @@ export class DistrictWorld implements World {
       const o = this.outward(b, p.pos);
       any = true;
       if (p.carrier >= 0) this.release(id, Math.random() < 0.3 ? 'gone' : 'chunk', [o[0] * rand(1, 4), o[1] * rand(1, 4), vz]);
-      else if (p.kind === Kind.Slab) this.release(id, 'loose', [o[0] * rand(0, 2), o[1] * rand(0, 2), vz]);
+      else if (p.kind === Kind.Slab) this.release(id, 'loose', [o[0] * rand(0, 2), o[1] * rand(0, 2), vz], [rand(-0.3, 0.3), rand(-0.3, 0.3), rand(-0.2, 0.2)]);
       else this.release(id, Math.random() < 0.25 ? 'gone' : 'loose', [o[0] * rand(3, 8), o[1] * rand(3, 8), vz * 0.5]);
     }
-    if (!any) return;
+    if (!any || !tell) return;
     this.emit('storeyFailed', { building: b, storey, cause: 'crushed', at: [building.x, building.y, storey * H + CLEAR / 2] });
     // dust driven out all round at the crush line
     const z = storey * H + 1.6;
@@ -738,6 +766,8 @@ export class DistrictWorld implements World {
         } else if (ev.type === 'landed') {
           for (let k = 0; k < 8; k++) this.effects.surge([building.x + rand(-8, 8), building.y + rand(-8, 8), fb.spec.floor], 0.9, [building.x, building.y]);
           this.crackBlock(run, 0.5);
+          // what was left standing of the failed storey (carriers with nothing on them) goes under it
+          if (run.storey >= 0) this.crushStorey(b, run.storey, run, false);
         } else if (ev.type === 'hingeBroke') {
           for (const k of run.hinge) this.crushCarrier(b, run.storey, k);
         } else if (ev.type === 'ground') {
@@ -811,7 +841,15 @@ export class DistrictWorld implements World {
         for (const g of due) this.breakPane(g.pane, g.cause, g.push);
       }
     }
-    for (let b = 0; b < this.waveAt.length; b++) if (now >= this.waveAt[b]) this.wave(b);
+    for (let b = 0; b < this.waveAt.length; b++) {
+      if (now >= this.fallAt[b]) {
+        // what has hung cut off for its moment goes now
+        this.fallAt[b] = Infinity;
+        for (const part of this.structures[b].unsupported()) this.fall(b, part);
+        this.touched.add(b);
+      }
+      if (now >= this.waveAt[b]) this.wave(b);
+    }
     this.stepBlocks();
     this.settle();
     this.flush();
@@ -849,6 +887,13 @@ export class DistrictWorld implements World {
     const need = busy > 0.8 ? this.tuning.restBusy : busy > 0.5 ? (this.tuning.rest + this.tuning.restBusy) / 2 : this.tuning.rest;
     const freeze = r.resting.filter((x) => x.seconds >= need && bodies.state[x.piece] === State.Loose).map((x) => x.piece);
     if (freeze.length) {
+      // nothing lies in a heap as a clean box: what came to rest whole is broken where it lies
+      for (const id of freeze) {
+        const p = this.pieces[id];
+        if (bodies.broken[id] || p.prop >= 0 || Math.max(p.size[0], p.size[1], p.size[2]) < 0.9) continue;
+        const thin = p.size.indexOf(Math.min(...p.size));
+        bodies.breakUp(id, [0, 1, 2].map((a) => (a === thin ? 1 : rand(0.7, 0.95))));
+      }
       bodies.freeze(freeze);
       for (const id of freeze) {
         const box = bodies.bounds(id);
@@ -932,6 +977,7 @@ export class DistrictWorld implements World {
     this.glassQueue = [];
     this.queued.fill(0);
     this.waveAt.fill(Infinity);
+    this.fallAt.fill(Infinity);
     this.down.fill(0);
     this.touched.clear();
     this.damage = 0;

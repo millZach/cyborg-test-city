@@ -4,7 +4,7 @@
 //
 // URL: ?seed=7 &scene=midblast|tube|shock|wave|worst &cam=name &eye=x,y,z&look=x,y,z &dust=0|1
 //      &hud=0 &film=1 (fixed steps, driven by tools/film.mjs) &timing=1&seconds=12 (time the scene)
-//      &cap=3000 &hulls=0|1 &iterations=8
+//      &cap=3000 &hulls=1 (broken pieces collide as hulls) &iterations=8
 // Keys: W A S D move, Q E down and up, Shift faster, drag or arrow keys to look.
 //       1 blast, 2 tube, 3 ground shock, 4 pressure wave, B big blast, R reset, F dust, C next camera, H hide the readout.
 
@@ -24,7 +24,7 @@ const opt = {
   timing: q.get('timing') === '1',
   seconds: num('seconds', 12),
   cap: num('cap', 0),
-  hulls: q.get('hulls') !== '0',
+  hulls: q.get('hulls') === '1',
   iterations: num('iterations', 0),
 };
 
@@ -142,7 +142,7 @@ async function start(): Promise<void> {
       const z = Math.min(b.storeys - 2, 5) * H + 1.5;
       const a: Vec3 = [b.lo[0] - 3, y, z];
       const c: Vec3 = [b.hi[0] + 3, y, z];
-      return { eye: [b.lo[0] - 27, y - side * 2.2, z + 1.4], look: [b.hi[0], y, z - 0.4], fov: 48, steps: [{ t: 1, label: 'tube', run: () => calls.tube(a, c, 1.5, 140) }] };
+      return { eye: [b.lo[0] - 27, y - side * 2.2, z + 1.4], look: [b.hi[0], y, z - 0.4], fov: 48, steps: [{ t: 1, label: 'tube', run: () => calls.tube(a, c, 1.7, 140) }] };
     },
     /** A ground shock in the middle of a crossroads, seen from above the street that leads to it. */
     shock: () => ({ eye: [-half + 4, -half - 74, 27], look: [-half, -half, 5], fov: 46, steps: [{ t: 1, label: 'ground shock', run: () => calls.groundShock([-half, -half, 0], 15, 1.2) }] }),
@@ -161,6 +161,11 @@ async function start(): Promise<void> {
       };
     },
   };
+  /** More than the game should ever ask for at once: the four tallest towers cut low in the same instant (to find the loose cap). */
+  scenes.stress = () => ({
+    eye: [-E - 96, -E - 118, 96], look: [0, 0, 24], fov: 44,
+    steps: [{ t: 1, label: 'four towers at once', run: () => byHeight.slice(0, 4).forEach((b) => calls.blast([b.core[0], b.core[1], Math.round(b.storeys * 0.25) * H + 1.6], 12, 1.2)) }],
+  });
   const presets: Record<string, () => { eye: Vec3; look: Vec3; fov?: number }> = {
     range: () => ({ eye: [-E - 150, -E - 190, 78], look: [0, 0, 22], fov: 34 }),
     corner: () => ({ eye: [-E - 30, -E - 44, 46], look: [0, 0, 18] }),
@@ -360,6 +365,8 @@ async function start(): Promise<void> {
       physicsGpuMedianMs: phys.length ? r3(quant(phys, 0.5)) : null, physicsGpuP95Ms: phys.length ? r3(quant(phys, 0.95)) : null, physicsGpuWorstMs: phys.length ? r3(Math.max(...phys)) : null,
       physicsSamples: phys.length, looseCap: s.looseCap, peakLoose: s.peakLoose, looseAtEnd: s.loose, frozenAtEnd: s.frozen, goneAtEnd: s.gone, carriedAtEnd: s.carried, standingAtEnd: s.fixed,
       damage: s.damage, glassBroken: s.glassBroken, tally: { ...tally, log: tally.log.slice(-40) }, hulls: inner.bodies.hulls, dust: dustOn, dustPuffsAtEnd: inner.effects.dust.live,
+      // (bodies read back at absurd places: the solver was stopped. A run with this set is not a timing of anything.)
+      solverStopped: inner.bodies.bad, solverSteps: inner.bodies.steps,
       contacts: inner.bodies.lastCounters ?? null, adapter: world.adapter, timestampQuery: inner.view.timestamps,
       // every frame over 25 ms: [seconds after the first call, ms]
       hitches: timing.frames.map((ms, k) => [k, ms]).filter(([k, ms]) => k > 0 && ms > 25).map(([k, ms]) => [r3(timing.frames.slice(0, k + 1).reduce((a, b) => a + b, 0) / 1000), +ms.toFixed(1)]),

@@ -83,10 +83,12 @@ class Bits {
       material.normalNode = transformNormalToView(n.normalize());
       // glints as it turns
       const glint = pow(abs(sin(angle.mul(0.5).add(seed.mul(20)))), 48);
-      const vGlint: N = varying(select(lying, float(0.03), glint));
+      // (lying on the ground it is a dull green-grey fleck with the odd glint, not a white tile)
+      const vGlint: N = varying(select(lying, pow(abs(sin(seed.mul(77))), 40).mul(0.25), glint));
+      const vLying: N = varying(select(lying, float(1), float(0)));
       material.colorNode = vec3(0.07, 0.1, 0.11);
-      material.emissiveNode = mix(vec3(0.3, 0.42, 0.5).mul(0.16), vec3(1.0, 0.9, 0.75).mul(4), vGlint);
-      material.roughnessNode = float(0.1);
+      material.emissiveNode = mix(vec3(0.3, 0.42, 0.5).mul(mix(float(0.16), float(0.05), vLying)), vec3(1.0, 0.9, 0.75).mul(4), vGlint);
+      material.roughnessNode = mix(float(0.1), float(0.6), vLying);
     }
     // (a lying fragment sits half its height up, so it rests on the ground and not in it)
     const rest = select(lying, vec3(0, 0, sz.z.mul(glass ? 0 : 0.3)), vec3(0, 0, 0));
@@ -490,11 +492,12 @@ export class Effects {
       const r = rand(0.2, 0.5) * radius;
       const sp = rand(0.9, 1.6) * radius;
       this.dust.puff([at[0] + Math.cos(a) * r, at[1] + Math.sin(a) * r, 0.7], [Math.cos(a) * sp, Math.sin(a) * sp, rand(0.5, 3)], {
-        size: rand(1.2, 2.2), growth: rand(2.5, 4.5), life: rand(8, 14), alpha: rand(0.3, 0.44), drag: 1.5, lift: 0.08, tint: Math.random() < 0.7 ? DUST.sand : DUST.concrete,
+        size: rand(1.2, 2.2), growth: rand(2.5, 4.5), life: rand(4, 7.5), alpha: rand(0.3, 0.44), drag: 1.5, lift: 0.08, tint: Math.random() < 0.7 ? DUST.sand : DUST.concrete,
       });
     }
+    // (it clears in seconds, so the mark it leaves shows)
     for (let k = 0; k < 10; k++) {
-      this.dust.puff([at[0] + rand(-2, 2), at[1] + rand(-2, 2), 1], [rand(-2, 2), rand(-2, 2), rand(6, 16)], { size: rand(1.4, 2.4), growth: rand(2, 3.5), life: rand(7, 12), alpha: rand(0.3, 0.42), drag: 1.2, lift: 0.3, tint: DUST.sand });
+      this.dust.puff([at[0] + rand(-2, 2), at[1] + rand(-2, 2), 1], [rand(-2, 2), rand(-2, 2), rand(6, 16)], { size: rand(1.4, 2.4), growth: rand(2, 3.5), life: rand(3.5, 6), alpha: rand(0.3, 0.42), drag: 1.2, lift: 0.3, tint: DUST.sand });
     }
   }
 }

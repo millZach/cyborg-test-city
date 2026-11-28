@@ -37,10 +37,12 @@ export const COLLAPSE = {
   /** Pieces are released this far above the heap (m). */
   lead: 0.9,
   /** The hinge gives once the block has leaned this far (rad), or its low edge has been down this long (s). */
-  hingeTilt: 0.22,
-  hingeHold: 0.35,
+  hingeTilt: 0.1,
+  hingeHold: 0.2,
   /** A block leaning more than this comes apart all at once (rad). */
-  maxTilt: 0.55,
+  maxTilt: 0.8,
+  /** How fast a block being crushed loses its spin (1/s): crushing takes the turning out of it. */
+  spinLoss: 2.5,
   /** A block slower than this (m/s, rad/s) for `restTime` seconds while something holds it has stopped. */
   restSpeed: 0.12,
   restSpin: 0.04,
@@ -257,11 +259,13 @@ export class FallingBlock {
       events.push({ type: 'landed', speed: -this.vel[2] });
     }
 
-    // --- storeys entered: each costs momentum, and is crushed by the caller now
+    // --- storeys entered (by the deepest point of the underside): each costs momentum, and is crushed by the caller now
     if (this.landed) {
       let top = 0;
+      let deepest = 0;
+      for (const v of slip) deepest = Math.max(deepest, v);
       for (let i = 0; i < spec.lower.length; i++) {
-        if (i >= this.entered && depth >= top - 1e-9) {
+        if (i >= this.entered && deepest >= top - 1e-9) {
           const s = spec.lower[i];
           const add = rules.retained * s.mass;
           const keep = moving / (moving + add);
@@ -292,7 +296,7 @@ export class FallingBlock {
     const tb = qrot(inv, T);
     const I = this.inertia;
     const ab = qrot(this.rot, [tb[0] / (I[0] * this.mass), tb[1] / (I[1] * this.mass), tb[2] / (I[2] * this.mass)]);
-    const damp = Math.exp(-0.15 * dt);
+    const damp = Math.exp(-(this.touching && this.phase !== 'hinged' ? rules.spinLoss : 0.15) * dt);
     this.spin = [(this.spin[0] + ab[0] * dt) * damp, (this.spin[1] + ab[1] * dt) * damp, (this.spin[2] + ab[2] * dt) * damp];
     this.pos = [this.pos[0] + this.vel[0] * dt, this.pos[1] + this.vel[1] * dt, this.pos[2] + this.vel[2] * dt];
     const w = this.spin;

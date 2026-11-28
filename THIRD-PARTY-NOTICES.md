@@ -1,0 +1,24 @@
+# Third-party notices
+
+The district, its buildings, the rules that bring them down, the look and every shader in `src/` are original to this project. It stands on the following.
+
+| What | Where | Licence |
+| --- | --- | --- |
+| three.js 0.187.0 | npm (`node_modules/three`) | MIT, (c) 2010-2026 three.js authors |
+| three-avbd 0.3.0 | npm (`node_modules/three-avbd`) | MIT, (c) 2026 Steven Bobyn. Its own third parties (avbd-demo2d/3d ports, MIT (c) Chris Giles; box2d-lite, MIT (c) Erin Catto) are listed in its `THIRD_PARTY_NOTICES.md`. |
+| Vite 8.4.0, Vitest 5.1.2, TypeScript 5.9.3 | npm, development only | MIT (Vite, Vitest), Apache-2.0 (TypeScript) |
+
+## Methods taken from references (no code copied)
+
+| Method | From | Licence | How it is used here |
+| --- | --- | --- | --- |
+| Draw every body as an instance straight from the solver's body buffer, a storage attribute three.js creates and the solver owns | Voxel City, `src/render.ts` `attachVoxels` (github.com/sbobyn/three-voxel-destruction) | MIT, (c) 2026 Steven Bobyn | `src/render/pieces.ts` `PieceMeshes`: the same few lines of setup, rewritten; the materials are ours |
+| Bodies fixed until released; rubble frozen where it rests; a falling section carried as one body with its pieces drawn on it; bodies parked out of play | Voxel City, `src/physics.ts` | MIT | `src/world/bodies.ts`: same design, written for boxes and hulls of any size. The falling section itself is our own rigid-body model on the CPU (`src/world/collapse.ts`), not a solver body |
+| Decide what still stands from a graph of touching parts, and fail a storey whose carriers are asked for more than a margin over their design load | Voxel City, `src/structure.ts` (`unsupported`, `overloaded`) | MIT | `src/world/structure.ts`: a different rule (supports under a rigid load, with the overturning moment; facade carries nothing), same idea |
+| A blast breaks out what is inside its radius, throws it, and breaks glass out to a wider radius; then whatever no longer stands falls | Voxel City, `src/destruction.ts` | MIT | `src/world/district.ts` `blast`: written for architectural pieces |
+| One pair per two pieces whose faces touch, found from the boxes | Small Magic, `src/physics/builder.ts` (Patch's destruction block) | MIT | `src/world/welds.ts`: the pairs are graph edges only; no joints go to the solver |
+| Shading a dust cloud against a coarse grid of its own density | Voxel City, `src/particles.ts` | MIT | `src/render/effects.ts` `Dust`: a small CPU version, not its code |
+| Launching Edge headless with flags that give the real GPU, and driving the page over the DevTools protocol | Small Magic's `tools/` | MIT | `tools/browser.mjs` |
+| Crush-down then crush-up, and the momentum a falling block loses to each storey it takes with it | Bazant and Verdure, "Mechanics of Progressive Collapse" (J. Eng. Mech. 2007): a published model, not code | | `src/world/collapse.ts`: the order and the momentum rule; the numbers are tuned for the look |
+
+No art, model, texture, sound, name or level from any reference is used. The stencilled building numbers are drawn to a canvas with a system font.
