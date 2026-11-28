@@ -28,8 +28,13 @@ import { G, type Quat, type Vec3 } from './types.ts';
 export const COLLAPSE = {
   /** A storey being crushed resists with this share of what its carriers held when sound. */
   plateau: 0.24,
-  /** The share of a crushed storey's mass that rides down with the block (the rest is thrown out sideways). */
-  retained: 0.5,
+  /**
+   * The share of a crushed storey's mass that rides down with the block (the rest is thrown out
+   * sideways). At a half, the top two storeys of a 20-storey tower, cut loose, took the whole
+   * tower down; at a quarter they stop after two floors, and anything from a quarter of a
+   * building up still runs to the ground.
+   */
+  retained: 0.25,
   /** Rubble left lying on the floor of the storey that failed (m): the first drop is that much short of a storey. */
   bed: 0.4,
   /** How much the heap on the ground grows per storey crushed onto it (m). */
