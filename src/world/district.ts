@@ -125,6 +125,7 @@ export class DistrictWorld implements World {
     bodies.solver.step();
     await bodies.solver.readCounters();
     await bodies.warm();
+    await world.rehearse();
     return world;
   }
 
@@ -162,6 +163,19 @@ export class DistrictWorld implements World {
 
   get time(): number {
     return this.bodies.time;
+  }
+
+  /**
+   * A small blast and a few steps at load, then a reset, before anybody is watching or listening.
+   * The first damage call otherwise runs every path cold (the script not yet compiled, the solver
+   * never yet stepped with anything loose) and its frames came late: two to ten of them at 33 to
+   * 50 ms, measured.
+   */
+  private async rehearse(): Promise<void> {
+    const b = this.district.buildings[0];
+    this.blast([b.lo[0], b.y, 5], 3.2, 0.3);
+    for (let k = 0; k < 9; k++) await this.stepOnce();
+    this.reset();
   }
 
   // ------------------------------------------------------------------------------------------

@@ -58,7 +58,8 @@ try {
     // a frame a second, from half a second in: 12 frames, 4 across
     sheetOf(clip, sheet, 30, FPS, Math.ceil(seconds));
     // the pressure wave is over in half a second: a second sheet of it, a frame every twentieth of a second from the call
-    if (name === 'wave') sheetOf(clip, resolve(CAPTURES, `${file}.detail.sheet.jpg`), 60, 3, 12);
+    // (the call comes at 1 s of world time, which is frame 51: the world has already taken nine steps rehearsing at load)
+    if (name === 'wave') sheetOf(clip, resolve(CAPTURES, `${file}.detail.sheet.jpg`), 51, 3, 12);
     console.log(`${file}: ${existsSync(clip) ? (statSync(clip).size / 1e6).toFixed(1) + ' MB clip' : 'NO CLIP'}, ${existsSync(sheet) ? 'sheet written' : 'NO SHEET'}`);
     const problems = page.problems();
     if (problems.length) console.log('page problems:\n' + problems.slice(0, 8).join('\n'));

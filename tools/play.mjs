@@ -35,9 +35,10 @@ try {
   // (the first frame builds every pipeline, which takes several seconds: nothing is drawn, and no time passes, until it has)
   const load = await page.until('window.__city.load.flowingMs && window.__city.load', 120, 50);
   console.log(`load: the district was ready ${(load.readyMs / 1000).toFixed(1)} s after the page was asked for, and frames were flowing (the thirtieth began) at ${(load.flowingMs / 1000).toFixed(1)} s (unbundled, from the dev server; a fresh browser profile, so no shader cache)`);
+  const atRest = (await stats()).steps;
   await advance(1);
   let s = await stats();
-  say(s.loose === 0 && s.fixed === s.bodies && s.steps <= 1, `standing: ${s.bodies} bodies fixed, nothing loose, the solver not stepping (${s.steps} step since load)`);
+  say(s.loose === 0 && s.fixed === s.bodies && s.steps === atRest, `standing: ${s.bodies} bodies fixed, nothing loose, the solver not stepped in a second of standing (${s.steps - atRest} steps; ${atRest} at load, for its rehearsal)`);
 
   // 1: a blast at what the camera looks at
   await page.key('c'); // the next camera: down the street
