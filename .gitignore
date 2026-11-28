@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.tmp
+
+# Test browsers and raw capture frames
+.edge-profile*/
+captures/_frames/
+
+# Agent run files (briefs, results)
+.zstack/
+
+# The tower prototype lives on the tag prototype/tower-collapse. This is a local reference copy.
+/prototypes/
