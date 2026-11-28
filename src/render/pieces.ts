@@ -10,7 +10,7 @@
 
 import {
   abs, attribute, cameraPosition, clamp, dot, float, floor, fract, fwidth, instanceIndex, length, max, min, mix, mod, mx_fractal_noise_float, mx_noise_float, normalGeometry, normalize,
-  positionGeometry, positionWorld, pow, reflect, select, sin, smoothstep, step, storage, texture, uniformArray, varying, vec2, vec3, vec4,
+  positionGeometry, positionView, positionWorld, pow, reflect, select, sin, smoothstep, step, storage, texture, transformNormalToView, uniformArray, varying, vec2, vec3, vec4,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import { BODY_FLOATS } from 'three-avbd/advanced';
@@ -117,8 +117,15 @@ export class PieceMeshes {
     const pull = chunkTable.element(variant.mul(LATTICE).add(lat.x.mul(9)).add(lat.y.mul(3)).add(lat.z).toInt());
     const keep = mix(float(1), pull, broken);
     const local = positionGeometry.mul(aBox.xyz);
-    const material = new THREE.MeshStandardNodeMaterial({ flatShading: true });
+    const material = new THREE.MeshStandardNodeMaterial();
     material.positionNode = rotate(rot, rotate(aFrame, local.mul(keep).sub(aLink.xyz))).add(pos);
+    // A whole piece is lit by its box's own normals; a broken one, whose faces have been pulled about, by the
+    // facets as they lie. (Flat shading for all of them left the sun's shadow with no normal to offset along,
+    // and every lit wall crawled with shadow acne.)
+    const smooth: N = varying(rotate(rot, rotate(aFrame, normalGeometry)));
+    const facet = positionView.dFdx().cross(positionView.dFdy()).normalize();
+    const vBroken: N = varying(broken);
+    material.normalNode = select(vBroken.greaterThan(0.5), facet, transformNormalToView(normalize(smooth)));
 
     const vInfo: N = varying(aInfo);
     const vHome: N = varying(aHome);
@@ -129,7 +136,9 @@ export class PieceMeshes {
     const vState: N = varying(aBox.w);
     const kind = vInfo.x;
     const is = (k: number): N => abs(kind.sub(k)).lessThan(0.5);
-    const b = max(vInfo.w, 0).toInt();
+    // (rounded, not truncated: a per-instance number arrives interpolated, and 2.9999998 truncates to the building next door,
+    // which speckled every brick wall with its neighbour's tone)
+    const b = max(vInfo.w, 0).add(0.5).toInt();
     // where this point of the piece was when its building stood (pieces are built square to the axes)
     const built = vHome.xyz.add(vLocal);
     const an: N = abs(vN);
@@ -159,8 +168,8 @@ export class PieceMeshes {
     const mortar = max(step(fract(course), 0.14), step(fract(along), 0.05));
     // (a tone of its own per brick: a hash of which brick it is, not noise, which bands when it is sampled brick by brick)
     const each = fract(sin(floor(along).mul(12.9898).add(row.mul(78.233)).add(vHome.y.mul(3.7))).mul(43758.5453));
-    // (how many courses a pixel covers: past about half a course a pixel, the pattern is only shimmer)
-    const near = smoothstep(0.55, 0.2, fwidth(course)).mul(smoothstep(150, 40, range));
+    // (how many courses a pixel covers: with fewer than about three pixels to a course the pattern is only shimmer, so it fades to the wall's tone)
+    const near = smoothstep(0.42, 0.16, fwidth(course)).mul(smoothstep(150, 40, range));
     const brickCol = mix(tones.xyz.mul(each.sub(0.5).mul(0.26).mul(near).add(1)), vec3(0.6, 0.57, 0.52), mortar.mul(0.7).mul(near)).mul(cloud.mul(0.3).add(0.8)).mul(worn);
     const bricked = is(Kind.Panel).and(tones.w.greaterThan(0.5)).and(upright);
     let col: N = select(bricked, brickCol, finish);
