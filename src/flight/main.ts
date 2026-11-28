@@ -5,6 +5,8 @@
 //
 // URL: ?seed=7 &dust=0 &hud=0 &lock=0 (no pointer lock: the mouse always looks, every click fires)
 //      &sens=0.0022 (radians of look per pixel of mouse) &zoom=0.4 (the camera that much nearer her)
+//      &hand=marked (with lock=0: only mouse events carrying Alt and Meta count, which is how the tools
+//      send theirs, so a real mouse passing over the window in the middle of a run changes nothing)
 //      &film=1 (fixed steps, driven by tools/fly.mjs)
 // Keys: W A S D move, Space up, C or Ctrl down, Shift boost, X cut thrust, R reset the district,
 //       H hide the readout. Mouse looks; click fires a blast at what the crosshair is on.
@@ -25,6 +27,7 @@ const opt = {
   lock: q.get('lock') !== '0',
   film: q.get('film') === '1',
   sens: num('sens', SENSITIVITY),
+  marked: q.get('hand') === 'marked',
   zoom: num('zoom', 1),
 };
 
@@ -153,8 +156,10 @@ async function start(): Promise<void> {
   });
   addEventListener('keyup', (e) => held.delete(codeOf(e)));
   addEventListener('blur', () => held.clear());
+  const mine = (e: MouseEvent) => !opt.marked || (e.altKey && e.metaKey);
+  let lastMarked: { x: number; y: number } | null = null;
   canvas.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !mine(e)) return;
     if (opt.lock && !locked()) {
       // (raw mouse movement where the browser has it, plain pointer lock where it has not; a window
       // without the keyboard focus is refused both, and the next click asks again)
@@ -175,7 +180,13 @@ async function start(): Promise<void> {
     wantFire = true;
   });
   document.addEventListener('mousemove', (e) => {
-    if (!looking()) return;
+    if (!looking() || !mine(e)) return;
+    if (opt.marked) {
+      // (the browser's own movement is from the last mouse event of any kind: measure from the last marked one)
+      if (lastMarked) turnLook(look, e.clientX - lastMarked.x, e.clientY - lastMarked.y, opt.sens);
+      lastMarked = { x: e.clientX, y: e.clientY };
+      return;
+    }
     turnLook(look, e.movementX, e.movementY, opt.sens);
   });
   document.addEventListener('pointerlockchange', () => {

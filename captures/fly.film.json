@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-28T06:37:55.587Z",
+  "when": "2026-11-28T06:52:23.009Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -9,7 +9,7 @@
     "fallback": false,
     "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
   },
-  "query": "lock=0&sens=0.0066",
+  "query": "lock=0&sens=0.0066&hand=marked",
   "lookAsSent": true,
   "end": {
     "time": 24,
@@ -45,23 +45,24 @@
       "fov": 56
     },
     "locked": false,
+    "lockRefused": [],
     "stats": {
       "pieces": 16255,
       "bodies": 12363,
       "panes": 3892,
       "fixed": 10210,
-      "loose": 1368,
-      "frozen": 433,
-      "carried": 126,
-      "gone": 226,
+      "loose": 1434,
+      "frozen": 349,
+      "carried": 125,
+      "gone": 245,
       "looseCap": 3000,
-      "peakLoose": 1510,
+      "peakLoose": 1523,
       "glassBroken": 1170,
-      "damage": 8874042,
+      "damage": 8862863,
       "value": 39099952,
       "buildingsDown": 0,
       "blocks": 1,
-      "time": 23.99999999999992
+      "time": 24.14999999999991
     },
     "tally": {
       "takeoffs": 2,
@@ -82,8 +83,8 @@
         "10.38 ram at 90 m/s into building 27",
         "14.02 slam at 76 m/s, shock radius 12.9 m",
         "14.82 takeoff",
-        "15.72 blast at 60,48,30: 138 pieces, 74 panes",
-        "16.08 blast at 60,64,36: 178 pieces, 61 panes"
+        "15.72 blast at 60,48,30: 138 pieces, 71 panes",
+        "16.08 blast at 60,64,36: 178 pieces, 65 panes"
       ]
     },
     "errors": [],

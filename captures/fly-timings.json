@@ -2,7 +2,7 @@
   "note": "The filmed route (tools/fly-route.mjs) played free-running by real key and mouse input, nothing captured. Frame times are requestAnimationFrame intervals, so a frame cannot read faster than the display refresh. cpuWork* is the page's own work in a frame (script only).",
   "sets": {
     "windowed": {
-      "when": "2026-11-28T06:38:44.920Z",
+      "when": "2026-11-28T06:53:12.893Z",
       "mode": "windowed",
       "size": [
         1280,
@@ -13,20 +13,20 @@
       "medianMs": 16.7,
       "p95Ms": 16.8,
       "p99Ms": 16.8,
-      "worstMs": 17.8,
+      "worstMs": 18.1,
       "over20msShare": 0,
-      "cpuWorkMedianMs": 3.3,
-      "cpuWorkP95Ms": 4.8,
-      "cpuWorkWorstMs": 9.4,
+      "cpuWorkMedianMs": 3.6,
+      "cpuWorkP95Ms": 5.3,
+      "cpuWorkWorstMs": 13.4,
       "hitches": [],
       "pieces": 16255,
-      "peakLoose": 1490,
+      "peakLoose": 1507,
       "looseCap": 3000,
-      "looseAtEnd": 1490,
-      "frozenAtEnd": 214,
-      "goneAtEnd": 221,
-      "damage": 8738332,
-      "glassBroken": 1192,
+      "looseAtEnd": 1489,
+      "frozenAtEnd": 308,
+      "goneAtEnd": 231,
+      "damage": 8891743,
+      "glassBroken": 1184,
       "buildingsDown": 0,
       "tally": {
         "takeoffs": 2,
@@ -35,21 +35,21 @@
         "slams": 1,
         "landings": 0,
         "boosts": 1,
-        "waveGlass": 2912,
+        "waveGlass": 2968,
         "blasts": 4,
         "bumps": 0,
         "buildingsDown": [],
         "log": [
-          "2.51 takeoff",
-          "6.88 boost windup",
-          "7.08 boost dash",
-          "8.59 boost end",
-          "12.48 ram at 90 m/s into building 27",
-          "16.11 ram at 76 m/s into a street thing",
-          "16.14 slam at 70 m/s, shock radius 12.2 m",
-          "16.91 takeoff",
-          "17.81 blast at 59,48,31: 143 pieces, 67 panes",
-          "18.18 blast at 59,64,36: 183 pieces, 59 panes"
+          "2.49 takeoff",
+          "6.85 boost windup",
+          "7.06 boost dash",
+          "8.55 boost end",
+          "12.46 ram at 90 m/s into building 27",
+          "16.09 ram at 77 m/s into a street thing",
+          "16.11 slam at 70 m/s, shock radius 12.2 m",
+          "16.88 takeoff",
+          "17.79 blast at 59,48,31: 144 pieces, 61 panes",
+          "18.16 blast at 59,64,36: 182 pieces, 70 panes"
         ]
       },
       "adapter": {
@@ -66,11 +66,11 @@
         671,
         1
       ],
-      "query": "lock=0&sens=0.0066",
+      "query": "lock=0&sens=0.0066&hand=marked",
       "lookAsSent": true,
       "load": {
-        "readyMs": 3101,
-        "flowingMs": 10890
+        "readyMs": 2946,
+        "flowingMs": 11153
       }
     }
   }

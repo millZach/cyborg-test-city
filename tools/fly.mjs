@@ -17,15 +17,21 @@
 // One GPU job at a time on the machine: before it starts a browser this waits, checking every 30 s, while any other
 // Edge started with --remote-debugging-port is running. Every process it starts is in captures/pids.log.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { args, CAPTURES, flag, launch, logPid, needGpu, needMemory, serve } from './browser.mjs';
 import { BEATS, FPS, frames, ROUTE, SECONDS, SENSITIVITY, STEPS } from './fly-route.mjs';
 
 const mode = args[0];
-/** The page as the tools open it: no pointer lock (a window without the keyboard focus is refused it), the mouse three times as quick. */
-const PLAYED = `lock=0&sens=${SENSITIVITY}`;
+/**
+ * The page as the tools open it: no pointer lock (a window without the keyboard focus is refused it), the mouse three
+ * times as quick, and only mouse events marked as the tools mark theirs counted (a real mouse passing over the window
+ * during a run once sent her 900 m into the sky before the route began).
+ */
+const PLAYED = `lock=0&sens=${SENSITIVITY}&hand=marked`;
+/** The mark: Alt and Meta held, as the DevTools protocol numbers them. */
+const MARK = 1 | 4;
 /** `--route file.json`: another list of actions in place of the filmed route (for trying things). */
 const route = flag('route', '') ? JSON.parse(readFileSync(flag('route'), 'utf8')) : ROUTE;
 
@@ -74,11 +80,11 @@ function hands(page, width, height) {
       mouse.y += dy;
       mouse.sent[0] += dx;
       mouse.sent[1] += dy;
-      await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mouse.x, y: mouse.y, button: 'none', buttons: 0 });
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mouse.x, y: mouse.y, button: 'none', buttons: 0, modifiers: MARK });
     },
     click: async () => {
-      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: mouse.x, y: mouse.y, button: 'left', buttons: 1, clickCount: 1 });
-      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mouse.x, y: mouse.y, button: 'left', buttons: 0, clickCount: 1 });
+      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: mouse.x, y: mouse.y, button: 'left', buttons: 1, clickCount: 1, modifiers: MARK });
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mouse.x, y: mouse.y, button: 'left', buttons: 0, clickCount: 1, modifiers: MARK });
     },
   };
 }
@@ -97,6 +103,13 @@ async function open(page, url) {
   const err = await page.evaluate('window.__fly.error ?? null');
   if (err) throw new Error(err);
   return page.evaluate('window.__fly.adapter');
+}
+
+/** The line of sight before a run begins, which must be the one every run starts with (anything else: something has already moved it). */
+async function lookAtStart(page) {
+  const look = await page.evaluate('window.__fly.state().look');
+  if (Math.abs(look.yaw + Math.PI / 2) > 1e-3 || Math.abs(look.pitch) > 1e-3) throw new Error(`her view had already been turned before the route began (yaw ${look.yaw}, pitch ${look.pitch}): not a run`);
+  return look;
 }
 
 /** Did the page turn by what the mouse was moved, and nothing else? (Somebody else's hand on the real mouse would show here.) */
@@ -163,6 +176,8 @@ async function film() {
   const seconds = Number(flag('seconds', SECONDS));
   const name = flag('name', 'fly');
   const clip = resolve(CAPTURES, `${name}.mp4`);
+  // (filmed under another name, and given its own only when the run was good: a bad run leaves the last good clip and sheets alone)
+  const part = resolve(CAPTURES, `${name}.part.mp4`);
   needMemory();
   await gpuTurn();
   const server = await serve(Number(flag('port', 5350)));
@@ -176,11 +191,11 @@ async function film() {
     const hand = hands(page, 1280, 720);
     await hand.move(0, 0);
     console.log(`adapter ${adapter.vendor} ${adapter.architecture} (${adapter.webglRenderer})`);
-    const before = await page.evaluate('window.__fly.state().look');
+    const before = await lookAtStart(page);
     hand.mouse.sent = [0, 0];
     // (the first frame builds every pipeline: several seconds, once)
     await page.evaluate('window.__fly.filmStep(0)', 180);
-    const ffmpeg = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(FPS), '-i', '-', '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', clip], { stdio: ['pipe', 'inherit', 'inherit'] });
+    const ffmpeg = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(FPS), '-i', '-', '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', part], { stdio: ['pipe', 'inherit', 'inherit'] });
     logPid('ffmpeg', ffmpeg.pid, `encoding ${name}.mp4`);
     const done = new Promise((r) => ffmpeg.on('close', r));
     const list = routeFrames(seconds, 1280, 720);
@@ -197,10 +212,11 @@ async function film() {
     logPid('ffmpeg', ffmpeg.pid, `finished (exit ${code})`);
     const end = await page.evaluate('window.__fly.state()');
     const check = await lookCheck(page, hand, before);
-    failed = !check.ok;
     console.log(`${list.length} frames in ${((Date.now() - t0) / 1000).toFixed(0)} s. ${check.text}`);
     console.log('log:\n  ' + end.tally.log.join('\n  '));
     if (end.errors.length) console.log('GPU errors:\n  ' + end.errors.join('\n  '));
+    if (!check.ok || code !== 0) throw new Error(`not a good run: the clip is left at ${part}, and the last good clip and sheets are untouched`);
+    renameSync(part, clip);
     writeFileSync(resolve(CAPTURES, `${name}.film.json`), JSON.stringify({ when: new Date().toISOString(), seconds, fps: FPS, adapter, query: PLAYED, lookAsSent: check.ok, end: { ...end, held: undefined }, beats: BEATS }, null, 2));
     // a frame a second from half a second in; and the ram, a frame every fifteenth of a second from just before it
     sheetOf(clip, resolve(CAPTURES, `${name}.sheet.jpg`), FPS / 2, FPS, Math.floor(seconds));
@@ -239,7 +255,7 @@ async function time() {
     await hand.move(0, 0);
     console.log(`adapter ${adapter.vendor} ${adapter.architecture} (${adapter.webglRenderer}); viewport ${viewport.join(' x ')}; ready at ${(load.readyMs / 1000).toFixed(1)} s, frames flowing at ${(load.flowingMs / 1000).toFixed(1)} s`);
     await sleep(1500);
-    const before = await page.evaluate('window.__fly.state().look');
+    const before = await lookAtStart(page);
     hand.mouse.sent = [0, 0];
     const list = routeFrames(Number(flag('seconds', SECONDS)), viewport[0], viewport[1]);
     await page.evaluate('window.__fly.startTiming()');
@@ -267,7 +283,8 @@ async function time() {
   if (problems.length) console.log('page problems:\n' + problems.slice(0, 8).join('\n'));
   await page.close();
   await server.close();
-  if (result) {
+  if (result && failed) console.log('not a good run: nothing written');
+  if (result && !failed) {
     const note = 'The filmed route (tools/fly-route.mjs) played free-running by real key and mouse input, nothing captured. Frame times are requestAnimationFrame intervals, so a frame cannot read faster than the display refresh. cpuWork* is the page\'s own work in a frame (script only).';
     const all = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { note, sets: {} };
     all.sets[set] = { when: new Date().toISOString(), mode: headless ? 'headless' : 'windowed', size: [width, height], ...result };
