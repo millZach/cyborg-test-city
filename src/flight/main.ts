@@ -1,0 +1,336 @@
+// fly.html: the district with the pilot in it, flown from a chase camera with the keyboard and
+// the mouse. This file is the page: input, the frame loop, the camera, the readout, and what the
+// tools drive (tools/fly.mjs). How she moves is controller.ts, the camera's motion is chase.ts,
+// how she is drawn is pilot.ts; the world is reached only through src/world/api.ts.
+//
+// URL: ?seed=7 &dust=0 &hud=0 &lock=0 (no pointer lock: the mouse always looks, every click fires)
+//      &sens=0.0022 (radians of look per pixel of mouse) &zoom=0.4 (the camera that much nearer her)
+//      &film=1 (fixed steps, driven by tools/fly.mjs)
+// Keys: W A S D move, Space up, C or Ctrl down, Shift boost, X cut thrust, R reset the district,
+//       H hide the readout. Mouse looks; click fires a blast at what the crosshair is on.
+
+import * as THREE from 'three/webgpu';
+import { createWorld, type Vec3, type World } from '../world/api.ts';
+import { type ChaseView, newChase, shake, stepChase } from './chase.ts';
+import { blastPoint, BOOST, FLIGHT, type FlightEvent, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
+import { codeOf, GAME_KEYS, inputFrom, KEYS, SENSITIVITY, turnLook } from './input.ts';
+import { Pilot } from './pilot.ts';
+
+const q = new URLSearchParams(location.search);
+const num = (k: string, d: number) => (q.has(k) && q.get(k) !== '' && Number.isFinite(Number(q.get(k))) ? Number(q.get(k)) : d);
+const opt = {
+  seed: num('seed', 7),
+  dust: q.get('dust') !== '0',
+  hud: q.get('hud') !== '0',
+  lock: q.get('lock') !== '0',
+  film: q.get('film') === '1',
+  sens: num('sens', SENSITIVITY),
+  zoom: num('zoom', 1),
+};
+
+/** The blast a click fires: its radius and power, seconds between shots, and how long its flash is drawn. */
+const BLAST = { radius: 8, power: 1, every: 0.3, flash: 0.14 };
+const DT = 1 / 60;
+
+const canvas = document.getElementById('view') as HTMLCanvasElement;
+const el = (id: string) => document.getElementById(id) as HTMLElement;
+const dollars = (v: number) => '$' + Math.round(v).toLocaleString('en-US');
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Loose = any;
+
+async function start(): Promise<void> {
+  const world: World = await createWorld({ canvas, seed: opt.seed, dust: opt.dust });
+  const pilot = await Pilot.load(world.scene, import.meta.env.BASE_URL);
+  const errors: string[] = [];
+  ((world.renderer.backend as Loose).device as GPUDevice | undefined)?.addEventListener('uncapturederror', (e) => {
+    if (errors.length < 20) errors.push(String((e as GPUUncapturedErrorEvent).error?.message ?? e).slice(0, 400));
+  });
+  const { district } = world;
+  const camera = new THREE.PerspectiveCamera(56, 16 / 9, 0.25, 14000);
+  camera.up.set(0, 0, 1);
+
+  const from = startOf(district);
+  const state = startOnGround(from.x, from.y);
+  const look = { yaw: from.yaw, pitch: from.pitch };
+  const chase = newChase(opt.zoom);
+  let view: ChaseView = stepChase(chase, state, look, 0, (a, b, r) => world.sweep(a, b, r));
+
+  const size = () => {
+    const w = canvas.clientWidth || innerWidth, h = canvas.clientHeight || innerHeight;
+    world.resize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  };
+  size();
+  addEventListener('resize', size);
+
+  // --- the blast's flash: a thin bright line from her chest to where it lands, for a moment
+  const flash = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 6, 1, true), new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 2.4, 1.3), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+  flash.visible = false;
+  flash.frustumCulled = false;
+  world.scene.add(flash);
+  let flashFor = 0;
+  const showFlash = (from: Vec3, to: Vec3) => {
+    const a = new THREE.Vector3(...from), b = new THREE.Vector3(...to);
+    const d = b.clone().sub(a);
+    flash.position.copy(a).addScaledVector(d, 0.5);
+    flash.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize());
+    flash.scale.set(0.07, d.length(), 0.07);
+    flashFor = BLAST.flash;
+  };
+
+  // --- what has happened, for the readout and the tools
+  const tally = { takeoffs: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, buildingsDown: [] as string[], log: [] as string[] };
+  const note = (text: string) => {
+    tally.log.push(`${state.time.toFixed(2)} ${text}`);
+    if (tally.log.length > 80) tally.log.shift();
+  };
+  world.on('buildingDown', (e) => {
+    tally.buildingsDown.push(e.number);
+    note(`building ${e.number} down`);
+  });
+  let lastRam = -9;
+  const happened = (events: FlightEvent[]) => {
+    for (const e of events) {
+      if (e.type === 'takeoff') {
+        tally.takeoffs++;
+        note('takeoff');
+      } else if (e.type === 'ram') {
+        // (one pass through a building is several tubes: count it once)
+        if (state.time - lastRam > 0.4) {
+          tally.rams++;
+          note(`ram at ${e.speed.toFixed(0)} m/s into ${e.building >= 0 ? 'building ' + district.buildings[e.building].number : 'a street thing'}`);
+        }
+        lastRam = state.time;
+        tally.ramPieces += e.pieces;
+        shake(chase, 0.3 + Math.min(0.3, e.pieces * 0.03));
+      } else if (e.type === 'slam') {
+        tally.slams++;
+        note(`slam at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)} m`);
+        shake(chase, 1);
+      } else if (e.type === 'land') {
+        tally.landings++;
+        note(`landed at ${e.speed.toFixed(1)} m/s`);
+        shake(chase, Math.min(0.3, e.speed / 60));
+      } else if (e.type === 'boost') {
+        if (e.phase === 'dash') {
+          tally.boosts++;
+          shake(chase, 0.3);
+        }
+        note(`boost ${e.phase}`);
+      } else if (e.type === 'wave') tally.waveGlass += e.glass;
+      else if (e.type === 'bump') {
+        tally.bumps++;
+        shake(chase, Math.min(0.35, e.speed / 70));
+      }
+    }
+  };
+
+  // --- keys and the mouse
+  const held = new Set<string>();
+  const locked = () => document.pointerLockElement === canvas;
+  const looking = () => !opt.lock || locked();
+  let wantFire = false;
+  let fireIn = 0;
+  const reset = () => {
+    world.reset();
+    Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, buildingsDown: [] });
+    note('district reset');
+  };
+  addEventListener('keydown', (e) => {
+    const code = codeOf(e);
+    // (the browser keeps Ctrl+W, Ctrl+T and Ctrl+N for itself; the rest of what the game uses is the game's)
+    if (GAME_KEYS.has(code)) e.preventDefault();
+    if (e.repeat) return;
+    held.add(code);
+    if (KEYS.reset.includes(code)) reset();
+    else if (KEYS.hide.includes(code)) document.body.classList.toggle('bare');
+  });
+  addEventListener('keyup', (e) => held.delete(codeOf(e)));
+  addEventListener('blur', () => held.clear());
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (opt.lock && !locked()) {
+      // (raw mouse movement where the browser has it, plain pointer lock where it has not; a window
+      // without the keyboard focus is refused both, and the next click asks again)
+      const plain = () => Promise.resolve(canvas.requestPointerLock()).catch(() => {});
+      try {
+        Promise.resolve(canvas.requestPointerLock({ unadjustedMovement: true })).catch(plain);
+      } catch {
+        plain();
+      }
+      return;
+    }
+    wantFire = true;
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!looking()) return;
+    turnLook(look, e.movementX, e.movementY, opt.sens);
+  });
+  document.addEventListener('pointerlockchange', () => {
+    if (!locked()) held.clear();
+    el('hint').style.display = locked() ? 'none' : '';
+  });
+  // (Ctrl+W would close the tab mid-flight: ask first, while she is being flown)
+  addEventListener('beforeunload', (e) => {
+    if (locked()) e.preventDefault();
+  });
+
+  const fire = () => {
+    const f = lookDirection(look.yaw, look.pitch);
+    const target = blastPoint(world, view.eye, f, state.pos);
+    const from = pilot.chest();
+    if (target) {
+      const r = world.blast(target.at, BLAST.radius, BLAST.power);
+      showFlash(from, target.hit.point);
+      note(`blast at ${target.at.map((v) => v.toFixed(0)).join(',')}: ${r.pieces} pieces, ${r.glass} panes`);
+      shake(chase, 0.18 + 0.4 * Math.max(0, 1 - target.hit.distance / 60));
+    } else showFlash(from, [view.eye[0] + f[0] * 600, view.eye[1] + f[1] * 600, view.eye[2] + f[2] * 600]);
+    tally.blasts++;
+    fireIn = BLAST.every;
+  };
+
+  /** One step of the pilot and the camera. */
+  const step = (dt: number) => {
+    happened(stepFlight(state, inputFrom(held, look), dt, world));
+    fireIn -= dt;
+    if (wantFire && fireIn <= 0) fire();
+    wantFire = false;
+    view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r));
+  };
+
+  /** Pose her and the camera for drawing, `dt` seconds after the last time. */
+  const present = (dt: number) => {
+    const b = state.boost;
+    const speed = length(state.vel);
+    const thrust = state.mode === 'falling' ? 0 : state.mode === 'landed' ? 0.05 : b.phase === 'dash' ? 2 : b.phase === 'windup' ? 1.4 : 0.3 + 0.7 * Math.min(1, speed / FLIGHT.cruiseSpeed);
+    pilot.update(dt, state, look.yaw, thrust);
+    pilot.setVisible(view.distance > 1.1 * Math.min(1, opt.zoom));
+    flashFor -= dt;
+    flash.visible = flashFor > 0;
+    (flash.material as THREE.MeshBasicMaterial).opacity = Math.max(0, flashFor / BLAST.flash);
+    const f = lookDirection(view.yaw, view.pitch);
+    camera.position.set(...view.eye);
+    camera.lookAt(view.eye[0] + f[0], view.eye[1] + f[1], view.eye[2] + f[2]);
+    camera.rotateZ(view.roll);
+    if (Math.abs(camera.fov - view.fov) > 0.01) {
+      camera.fov = view.fov;
+      camera.updateProjectionMatrix();
+    }
+  };
+
+  // --- the readout: the damage total rolls up to what the world says
+  let shown = 0;
+  const readout = (dt: number) => {
+    const s = world.stats();
+    shown = s.damage < shown ? s.damage : shown + (s.damage - shown) * Math.min(1, dt * 7);
+    if (s.damage - shown < 1) shown = s.damage;
+    const speed = length(state.vel);
+    el('damage').textContent = dollars(shown);
+    el('speed').textContent = `${speed.toFixed(0).padStart(3)} m/s   ${(speed * 3.6).toFixed(0).padStart(4)} km/h   alt ${Math.max(0, state.pos[2] - FLIGHT.radius).toFixed(0)} m`;
+    const charge = state.boost.phase === 'dash' ? 1 - state.boost.t / BOOST.seconds : state.boost.charge;
+    (el('boost').firstElementChild as HTMLElement).style.transform = `scaleX(${Math.max(0, Math.min(1, charge)).toFixed(3)})`;
+    el('boost').classList.toggle('ready', state.boost.phase === 'ready' && state.boost.charge >= 1);
+    el('note').textContent = `${state.mode === 'landed' ? 'on the ground' : state.mode === 'falling' ? 'thrust cut' : state.boost.phase === 'dash' ? 'BOOST' : speed > FLIGHT.hoverSpeed + 0.5 ? 'cruise' : 'hover'}${tally.buildingsDown.length ? `   down: ${tally.buildingsDown.join(' ')}` : ''}`;
+  };
+  if (!opt.hud) document.body.classList.add('bare');
+
+  // --- the loop
+  const frames: number[] = [];
+  const timing = { active: false, t0: 0, frames: [] as number[], work: [] as number[] };
+  const quant = (xs: number[], p: number) => {
+    if (!xs.length) return 0;
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.floor(s.length * p))];
+  };
+  let last = performance.now();
+  let drawn = 0;
+  function frame(now: number): void {
+    requestAnimationFrame(frame);
+    const dtMs = now - last;
+    last = now;
+    // (the GPU builds every pipeline during the first few frames: thirty frames in, they are flowing)
+    if (++drawn === 30) api.load.flowingMs = Math.round(performance.now());
+    const t0 = performance.now();
+    const dt = Math.min(0.05, dtMs / 1000);
+    world.update(dtMs / 1000);
+    // (the pilot in steps of a sixtieth of a second or less, so a slow frame cannot carry her through a wall untested)
+    const n = Math.max(1, Math.ceil(dt / DT - 1e-6));
+    for (let k = 0; k < n; k++) step(dt / n);
+    present(dt);
+    world.render(camera);
+    if (opt.hud) readout(dt);
+    frames.push(dtMs);
+    if (frames.length > 240) frames.shift();
+    if (timing.active) {
+      timing.frames.push(dtMs);
+      timing.work.push(performance.now() - t0);
+    }
+  }
+
+  /** Film: `steps` fixed steps of a sixtieth of a second and one drawn frame per call, no clock. */
+  async function filmStep(steps = 1): Promise<number> {
+    for (let k = 0; k < steps; k++) {
+      await world.stepOnce();
+      step(DT);
+    }
+    await new Promise((r) => requestAnimationFrame(r));
+    present(steps * DT);
+    world.render(camera);
+    readout(steps * DT);
+    await new Promise((r) => requestAnimationFrame(r));
+    return state.time;
+  }
+
+  const r2 = (x: number) => +x.toFixed(2);
+  const api = {
+    ready: true,
+    error: null as string | null,
+    /** Milliseconds from the page being asked for: when the district and the pilot were ready, and when the thirtieth frame began. */
+    load: { readyMs: Math.round(performance.now()), flowingMs: 0 },
+    adapter: world.adapter,
+    opt,
+    world,
+    /** Where she is and what she is doing, for the tools. */
+    state: () => ({
+      time: r2(state.time), pos: state.pos.map(r2), vel: state.vel.map(r2), speed: r2(length(state.vel)), mode: state.mode, landing: state.landing, brace: state.brace,
+      boost: { phase: state.boost.phase, charge: r2(state.boost.charge) }, look: { yaw: +look.yaw.toFixed(4), pitch: +look.pitch.toFixed(4) },
+      camera: { eye: view.eye.map(r2), distance: r2(view.distance), fov: r2(view.fov) }, locked: locked(), held: [...held],
+      stats: world.stats(), tally: { ...tally, log: tally.log.slice(-30) }, errors, fps: frames.length > 1 ? r2(1000 / (frames.reduce((a, b) => a + b, 0) / frames.length)) : 0,
+    }),
+    filmStep,
+    /** Time the frames from now until `stopTiming` (free-running only). */
+    startTiming: () => {
+      Object.assign(timing, { active: true, t0: performance.now(), frames: [], work: [] });
+    },
+    stopTiming: () => {
+      timing.active = false;
+      const f = timing.frames.slice(1);
+      const s = world.stats();
+      return {
+        seconds: r2((performance.now() - timing.t0) / 1000), frames: f.length,
+        medianMs: r2(quant(f, 0.5)), p95Ms: r2(quant(f, 0.95)), p99Ms: r2(quant(f, 0.99)), worstMs: r2(Math.max(...f)), over20msShare: +(f.filter((x) => x > 20).length / Math.max(1, f.length)).toFixed(4),
+        cpuWorkMedianMs: r2(quant(timing.work, 0.5)), cpuWorkP95Ms: r2(quant(timing.work, 0.95)), cpuWorkWorstMs: r2(Math.max(...timing.work)),
+        // every frame over 25 ms: [seconds after the start, ms]
+        hitches: timing.frames.map((ms, k) => [k, ms]).filter(([k, ms]) => k > 0 && ms > 25).map(([k, ms]) => [r2(timing.frames.slice(0, k + 1).reduce((a, b) => a + b, 0) / 1000), +ms.toFixed(1)]),
+        pieces: s.pieces, peakLoose: s.peakLoose, looseCap: s.looseCap, looseAtEnd: s.loose, frozenAtEnd: s.frozen, goneAtEnd: s.gone, damage: s.damage, glassBroken: s.glassBroken, buildingsDown: s.buildingsDown,
+        tally: { ...tally, log: tally.log.slice(-40) }, adapter: world.adapter, gpuErrors: errors,
+      };
+    },
+  };
+  (window as Loose).__fly = api;
+
+  if (opt.film) {
+    document.body.classList.add('film');
+    present(0);
+    world.render(camera);
+    readout(0);
+  } else requestAnimationFrame(frame);
+}
+
+start().catch((e) => {
+  el('speed').textContent = `Could not start: ${e?.message ?? e}`;
+  (window as { __fly?: unknown }).__fly = { error: String(e?.message ?? e) };
+  console.error(e);
+});

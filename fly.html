@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Test city: test flight</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #1a1611; overflow: hidden; }
+      #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+      .panel {
+        position: fixed; margin: 0; padding: 8px 12px; pointer-events: none; white-space: pre;
+        font: 12px/1.45 Consolas, "Cascadia Mono", Menlo, monospace; color: #f2ead9; letter-spacing: 0.01em;
+        background: rgba(18, 15, 11, 0.62); border: 1px solid rgba(242, 234, 217, 0.18); border-radius: 3px;
+      }
+      #hud { left: 10px; top: 8px; min-width: 190px; }
+      #hud .label { font-size: 10px; letter-spacing: 0.14em; opacity: 0.7; }
+      #damage { font-size: 26px; line-height: 1.15; font-variant-numeric: tabular-nums; }
+      #speed { font-size: 15px; font-variant-numeric: tabular-nums; }
+      #boost { margin-top: 6px; height: 4px; width: 100%; background: rgba(242, 234, 217, 0.18); }
+      #boost i { display: block; height: 100%; width: 100%; background: #f2ead9; transform-origin: left; }
+      #boost.ready i { background: #7fd4ff; }
+      #hint { left: 50%; bottom: 12px; transform: translateX(-50%); text-align: center; }
+      #aim { position: fixed; left: 50%; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px; pointer-events: none; opacity: 0.8; }
+      #aim::before, #aim::after { content: ""; position: absolute; background: #f2ead9; box-shadow: 0 0 0 1px rgba(18, 15, 11, 0.45); }
+      #aim::before { left: 7px; top: 0; width: 2px; height: 16px; }
+      #aim::after { left: 0; top: 7px; width: 16px; height: 2px; }
+      body.bare #hud, body.bare #hint, body.bare #aim { display: none; }
+      body.film #hint { display: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="hud" class="panel"><div class="label">DAMAGE</div><div id="damage">$0</div><div id="speed">starting...</div><div id="boost"><i></i></div><div id="note"></div></div>
+    <div id="aim"></div>
+    <div id="hint" class="panel">Click to fly.  Mouse looks.  W A S D move, Space up, C or Ctrl down.
+Shift boost.  Click blast.  X cut thrust.  R reset the district.  H hide this.</div>
+    <script type="module" src="/src/flight/main.ts"></script>
+  </body>
+</html>
