@@ -41,7 +41,7 @@ export interface WorldOptions {
   dust?: boolean;
   /**
    * Broken pieces collide as the convex hull of the chunk that is drawn, instead of as a box a
-   * little inside it. Default off: hulls cost three to four times the solver step (measured:
+   * little inside it. Default off: hulls cost two to three times the solver step (measured:
    * README, "Budgets") for a difference that does not show from ten metres.
    */
   hulls?: boolean;
