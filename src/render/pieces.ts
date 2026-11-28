@@ -10,7 +10,7 @@
 
 import {
   abs, attribute, cameraPosition, clamp, dot, float, floor, fract, fwidth, instanceIndex, length, max, min, mix, mod, mx_fractal_noise_float, mx_noise_float, normalGeometry, normalize,
-  positionGeometry, positionWorld, pow, reflect, select, smoothstep, step, storage, texture, uniformArray, varying, vec2, vec3, vec4,
+  positionGeometry, positionWorld, pow, reflect, select, sin, smoothstep, step, storage, texture, uniformArray, varying, vec2, vec3, vec4,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import { BODY_FLOATS } from 'three-avbd/advanced';
@@ -157,10 +157,11 @@ export class PieceMeshes {
     const row = floor(course);
     const along = faceBuilt.x.div(0.225).add(mod(row, 2).mul(0.5));
     const mortar = max(step(fract(course), 0.14), step(fract(along), 0.05));
-    const each = mx_noise_float(vec3(floor(along).mul(1.7), row.mul(2.3), vHome.y)).mul(0.5).add(0.5);
+    // (a tone of its own per brick: a hash of which brick it is, not noise, which bands when it is sampled brick by brick)
+    const each = fract(sin(floor(along).mul(12.9898).add(row.mul(78.233)).add(vHome.y.mul(3.7))).mul(43758.5453));
     // (how many courses a pixel covers: past about half a course a pixel, the pattern is only shimmer)
     const near = smoothstep(0.55, 0.2, fwidth(course)).mul(smoothstep(150, 40, range));
-    const brickCol = mix(tones.xyz.mul(each.mul(0.42).mul(near).add(0.8)), vec3(0.6, 0.57, 0.52), mortar.mul(0.75).mul(near)).mul(cloud.mul(0.2).add(0.86)).mul(worn);
+    const brickCol = mix(tones.xyz.mul(each.sub(0.5).mul(0.26).mul(near).add(1)), vec3(0.6, 0.57, 0.52), mortar.mul(0.7).mul(near)).mul(cloud.mul(0.3).add(0.8)).mul(worn);
     const bricked = is(Kind.Panel).and(tones.w.greaterThan(0.5)).and(upright);
     let col: N = select(bricked, brickCol, finish);
     // a wall panel's window: the dark opening behind its pane, a pale reveal round it

@@ -30,7 +30,7 @@ export const TUNING = {
   /** Seconds a big part hangs, cut off from the ground, before it starts down. */
   hang: 0.55,
   /** Most pieces handed to the solver in one step (each is a write to the GPU: 240 a step cost 33 ms frames). */
-  batch: 110,
+  batch: 70,
   /** Read the solver back every this many steps. */
   readEvery: 3,
   /** Seconds a piece lies still before it is frozen: when there is room, and when the cap is near. */
@@ -374,7 +374,7 @@ export class DistrictWorld implements World {
       if (Math.abs(c[0] - at[0]) > radius + 16 || Math.abs(c[1] - at[1]) > radius + 16) continue;
       const d = state === State.Fixed ? this.boxDistance(id, at) : Math.hypot(c[0] - at[0], c[1] - at[1], c[2] - at[2]);
       // what stands just outside the radius is left damaged: the hole's edge is ragged, not cut
-      if (d > radius && d < radius * 1.3 && state === State.Fixed && p.prop < 0 && scarred.length < 60) scarred.push(id);
+      if (d > radius && d < radius * 1.3 && state === State.Fixed && p.prop < 0 && scarred.length < 36) scarred.push(id);
       if (d > radius) continue;
       const dir = normalize([c[0] - at[0], c[1] - at[1], c[2] - at[2] + 0.01]);
       const fall = 1 - 0.7 * (d / radius);
@@ -429,7 +429,7 @@ export class DistrictWorld implements World {
       const on: Vec3 = [from[0] + (to[0] - from[0]) * s.t, from[1] + (to[1] - from[1]) * s.t, from[2] + (to[2] - from[2]) * s.t];
       const d = state === State.Fixed ? this.boxDistance(id, on) : s.d;
       // what stands just beside the path is left damaged: the hole's edge is ragged, not cut
-      if (d > radius && d < radius + 1.1 && state === State.Fixed && p.prop < 0 && scarred.length < 40) scarred.push(id);
+      if (d > radius && d < radius + 1.1 && state === State.Fixed && p.prop < 0 && scarred.length < 24) scarred.push(id);
       if (d > radius) continue;
       // pushed along the path, and a little out of its way
       const out = normalize([c[0] - on[0] + rand(-0.3, 0.3), c[1] - on[1] + rand(-0.3, 0.3), c[2] - on[2] + rand(-0.3, 0.3)]);
@@ -871,7 +871,8 @@ export class DistrictWorld implements World {
       const id = h.piece;
       const p = this.pieces[id];
       const at = bodies.pos.subarray(3 * id, 3 * id + 3);
-      if (at[2] < 14 && Math.random() < 0.45) this.effects.surge(at, Math.min(1.4, 0.5 + h.lost / 14));
+      // (dust where something heavy stops: a slab raises a cloud, a brick a puff)
+      if (at[2] < 14 && Math.random() < 0.4) this.effects.surge(at, Math.min(1.4, (0.5 + h.lost / 14) * Math.min(1, 0.25 + p.mass / 5)));
       if (p.kind === Kind.Car || p.prop >= 0 || bodies.broken[id] || breaking.length >= this.tuning.breaksPerRead) continue;
       if (Math.max(p.size[0], p.size[1], p.size[2]) < 0.9) continue;
       // it lands and breaks again: what is left is an irregular chunk; what came off it flies as fragments

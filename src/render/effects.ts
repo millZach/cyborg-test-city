@@ -442,7 +442,7 @@ export class Effects {
       const sp = rand(0.6, 1.8) * radius;
       const c = Math.sqrt(1 - Math.min(0.99, up * up));
       this.dust.puff([at[0] + rand(-1, 1), at[1] + rand(-1, 1), Math.max(0.6, at[2] + rand(-1, 1))], [Math.cos(a) * c * sp, Math.sin(a) * c * sp, up * sp * 0.6], {
-        size: rand(0.9, 1.7) * (0.6 + radius / 10), growth: rand(2.5, 4.5), life: rand(7, 13), alpha: rand(0.34, 0.5), drag: 2.2, lift: 0.22, tint,
+        size: rand(0.9, 1.7) * (0.6 + radius / 10), growth: rand(2.5, 4.5), life: rand(5, 9), alpha: rand(0.34, 0.5), drag: 2.2, lift: 0.22, tint,
       });
     }
     if (at[2] < radius) {
@@ -461,7 +461,7 @@ export class Effects {
       const dx = out[0] * Math.cos(a) - out[1] * Math.sin(a);
       const dy = out[0] * Math.sin(a) + out[1] * Math.cos(a);
       this.dust.puff([at[0] + dx * 1.5, at[1] + dy * 1.5, Math.max(0.8, at[2] + rand(-1, 1))], [dx * speed, dy * speed, vz * 0.55 + rand(-0.5, 1)], {
-        size: rand(1.2, 2.2), growth: rand(2.2, 4.2), life: rand(10, 18), alpha: rand(0.36, 0.52), drag: 1.5, lift: rand(0.02, 0.2), tint,
+        size: rand(1.2, 2.2), growth: rand(2.2, 4.2), life: rand(6, 10), alpha: rand(0.36, 0.52), drag: 1.5, lift: rand(0.02, 0.2), tint,
       });
     }
   }
@@ -474,7 +474,8 @@ export class Effects {
       const sp = rand(3, 11) * strength;
       const sand = Math.random() < 0.4;
       this.dust.puff([at[0] + rand(-2, 2), at[1] + rand(-2, 2), Math.max(0.8, at[2] + rand(-0.4, 1.4))], [Math.cos(a) * sp, Math.sin(a) * sp, rand(0.2, 2.2)], {
-        size: rand(1.8, 3.4), growth: rand(2.4, 5), life: rand(14, 26), alpha: rand(0.34, 0.5), drag: 0.75, lift: rand(0.05, 0.55), tint: sand ? DUST.sand : DUST.concrete,
+        size: rand(1.8, 3.4) * (0.45 + 0.55 * Math.min(1, strength)), growth: rand(2.4, 5) * Math.min(1, strength), life: rand(7, 12), alpha: rand(0.34, 0.5), drag: 0.75, lift: rand(0.05, 0.55),
+        tint: sand ? DUST.sand : DUST.concrete,
       });
     }
   }

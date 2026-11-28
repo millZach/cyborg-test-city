@@ -13,10 +13,17 @@
 //     requestAnimationFrame(frame);
 //   }
 //
-// Units: metres, seconds, tonnes, dollars. z is up. The ground is z = 0. Points are [x, y, z].
-// The district is centred on the origin and `world.district.extent` metres to each side.
+// Units: metres, seconds, tonnes, dollars. z is up (give the camera `up.set(0, 0, 1)`). The
+// ground is z = 0. Points are [x, y, z]. The district is centred on the origin and
+// `world.district.extent` metres to each side; streets run along x and along y.
 //
-// Nothing here needs a player: every call works from code (debug.html and tools/ drive it so).
+// Nothing here needs a player: every call works from code. src/debug/main.ts is a working
+// example of everything below (a camera, the loop, each call, the events, the stats).
+//
+// The player is not a solver body. The solver has no continuous collision and its results come
+// back a frame or two late, so move the player on the CPU and ask `sweep` what it would hit.
+// To go through a building, call `tube` along the way the player went; to push loose rubble
+// aside, a small `tube` or a weak `blast` does it.
 
 import type * as THREE from 'three/webgpu';
 import type { District, MaterialName, Vec3 } from './types.ts';
@@ -59,7 +66,7 @@ export interface SweepHit {
   normal: Vec3;
   /** Metres travelled from `from` to the touch (0: it started touching). */
   distance: number;
-  /** Index into `district.buildings`, or -1 for the ground, street things and rubble that lies in the street. */
+  /** Index into `district.buildings` of the building the thing hit belongs to (rubble keeps the building it came from), or -1 for the ground and street things. */
   building: number;
   /** What was hit. 'ground' is the desert floor and the road. */
   material: MaterialName | 'ground';

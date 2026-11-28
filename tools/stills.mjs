@@ -3,6 +3,7 @@
 //   node tools/stills.mjs --name standing --query "cam=corner"
 //   node tools/stills.mjs --name blast --query "scene=midblast" --at 0.5,2,4,6,9
 //   node tools/stills.mjs --name close --query "eye=-70,-80,30&look=-58,-58,25" --at 0.1
+//   node tools/stills.mjs --name slam --query "cam=tall" --do "window.__city.calls.groundShock([-66,-68,0], 12, 1)" --at 1,3,6
 // Frames go to captures/stills/<name>-<seconds>s.jpg. Fixed steps: worthless for timing.
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -23,6 +24,8 @@ try {
   console.log('adapter', JSON.stringify(adapter));
   // (the first frame builds every pipeline: several seconds, once)
   await page.evaluate('window.__city.filmStep(1)', 180);
+  // --do: something to run in the page before the first still, such as a damage call of your own
+  if (flag('do', '')) console.log('do ->', JSON.stringify(await page.evaluate(flag('do', ''), 60)));
   let t = await page.evaluate('window.__city.world.stats().time');
   for (const at of times) {
     const steps = Math.max(0, Math.round((at - t) * 60));

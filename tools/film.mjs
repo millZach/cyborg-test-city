@@ -20,6 +20,13 @@ const names = flag('only', 'midblast,tube,shock,wave').split(',');
 const FPS = 60;
 const SCENES = ['midblast', 'tube', 'shock', 'wave', 'worst', 'stress'];
 
+/** A contact sheet of `clip`: `count` frames, 4 across, from frame `first`, every `every` frames. */
+function sheetOf(clip, sheet, first, every, count) {
+  const last = first + every * (count - 1);
+  const r = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-i', clip, '-vf', `select='between(n\\,${first}\\,${last})*not(mod(n-${first}\\,${every}))',scale=640:360,tile=4x${Math.ceil(count / 4)}`, '-frames:v', '1', '-q:v', '3', sheet]);
+  if (r.status !== 0) console.log('contact sheet failed:', r.stderr?.toString().slice(0, 300));
+}
+
 needMemory();
 const server = await serve(Number(flag('port', 5341)));
 const page = await launch({ headless: true });
@@ -49,8 +56,9 @@ try {
     const end = await page.evaluate('window.__city.stats()');
     console.log(`${file}: ${total} frames in ${((Date.now() - t0) / 1000).toFixed(0)} s on ${adapter.vendor} ${adapter.architecture}; ended`, JSON.stringify({ loose: end.loose, frozen: end.frozen, gone: end.gone, peakLoose: end.peakLoose, damage: end.damage, glass: end.glassBroken, bad: end.bad, errors: end.errors, log: end.tally.log }));
     // a frame a second, from half a second in: 12 frames, 4 across
-    const r = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-i', clip, '-vf', `select='not(mod(n-30\\,${FPS}))',scale=640:360,tile=4x${Math.ceil(seconds / 4)}`, '-frames:v', '1', '-q:v', '3', sheet]);
-    if (r.status !== 0) console.log('contact sheet failed:', r.stderr?.toString().slice(0, 300));
+    sheetOf(clip, sheet, 30, FPS, Math.ceil(seconds));
+    // the pressure wave is over in half a second: a second sheet of it, a frame every twentieth of a second from the call
+    if (name === 'wave') sheetOf(clip, resolve(CAPTURES, `${file}.detail.sheet.jpg`), 60, 3, 12);
     console.log(`${file}: ${existsSync(clip) ? (statSync(clip).size / 1e6).toFixed(1) + ' MB clip' : 'NO CLIP'}, ${existsSync(sheet) ? 'sheet written' : 'NO SHEET'}`);
     const problems = page.problems();
     if (problems.length) console.log('page problems:\n' + problems.slice(0, 8).join('\n'));
