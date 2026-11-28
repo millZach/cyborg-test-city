@@ -333,10 +333,13 @@ async function start(): Promise<void> {
 
   // --- the loop
   let last = performance.now();
+  let drawn = 0;
   function frame(now: number): void {
     requestAnimationFrame(frame);
     const dtMs = now - last;
     last = now;
+    // (the GPU builds every pipeline during the first few frames and no frame is shown meanwhile: thirty frames in, they are flowing)
+    if (++drawn === 30) api.load.flowingMs = Math.round(performance.now());
     frames.push({ t: now, dt: dtMs });
     const t0 = performance.now();
     fly(Math.min(0.1, dtMs / 1000));
@@ -391,6 +394,8 @@ async function start(): Promise<void> {
   const api = {
     ready: true,
     error: null as string | null,
+    /** Milliseconds from the page being asked for: when the district was ready, and when its thirtieth frame began. */
+    load: { readyMs: Math.round(performance.now()), flowingMs: 0 },
     adapter: world.adapter,
     opt,
     result: null as Record<string, unknown> | null,

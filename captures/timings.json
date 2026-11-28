@@ -476,6 +476,124 @@
           ]
         }
       ]
+    },
+    "headless-stress-cap6000": {
+      "when": "2026-11-28T05:22:20.516Z",
+      "mode": "headless",
+      "uncapped": false,
+      "query": "cap=6000",
+      "seconds": 16,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "scene": "stress",
+          "seed": 7,
+          "seconds": 16,
+          "pieces": 16255,
+          "bodies": 12363,
+          "panes": 3892,
+          "frames": 961,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "p99Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 4.4,
+          "cpuWorkP95Ms": 6.2,
+          "cpuWorkWorstMs": 23.3,
+          "physicsGpuMedianMs": 2.21,
+          "physicsGpuP95Ms": 2.9,
+          "physicsGpuWorstMs": 3.29,
+          "physicsSamples": 320,
+          "looseCap": 6000,
+          "peakLoose": 4805,
+          "looseAtEnd": 6,
+          "frozenAtEnd": 6846,
+          "goneAtEnd": 754,
+          "carriedAtEnd": 20,
+          "standingAtEnd": 4737,
+          "damage": 22848605,
+          "glassBroken": 2336,
+          "tally": {
+            "piecesDestroyed": 7606,
+            "storeysFailed": 4,
+            "storeysCrushed": 18,
+            "buildingsDown": [
+              "37",
+              "16",
+              "23"
+            ],
+            "glassBroken": 2336,
+            "log": [
+              "1.00 four towers at once",
+              "1.57 storey 7 of 23 overload",
+              "1.57 storey 5 of 37 overload",
+              "1.57 storey 5 of 16 overload",
+              "2.67 storey 3 of 37 crushed",
+              "2.67 storey 3 of 16 crushed",
+              "2.95 storey 4 of 23 crushed",
+              "2.95 storey 2 of 16 crushed",
+              "2.97 storey 2 of 37 crushed",
+              "3.20 storey 3 of 23 crushed",
+              "3.20 storey 1 of 16 crushed",
+              "3.22 storey 1 of 37 crushed",
+              "3.40 storey 5 of 27 overload",
+              "3.42 storey 2 of 23 crushed",
+              "3.43 storey 0 of 16 crushed",
+              "3.45 storey 0 of 37 crushed",
+              "3.62 storey 1 of 23 crushed",
+              "3.80 storey 0 of 23 crushed",
+              "4.28 storey 4 of 27 crushed",
+              "4.77 storey 3 of 27 crushed",
+              "5.12 storey 2 of 27 crushed",
+              "5.40 storey 1 of 27 crushed",
+              "5.65 storey 0 of 27 crushed",
+              "6.10 building 37 down",
+              "6.28 building 16 down",
+              "6.63 building 23 down"
+            ]
+          },
+          "hulls": false,
+          "dust": true,
+          "dustPuffsAtEnd": 788,
+          "solverStopped": 0,
+          "solverSteps": 962,
+          "contacts": {
+            "pairs": 13,
+            "contacts": 28,
+            "manifolds": 11,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 1
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
     }
   }
 }

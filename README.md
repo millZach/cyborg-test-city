@@ -76,7 +76,22 @@ Broken pieces are drawn as irregular chunks (the box's 26 surface points pulled 
 
 ## Budgets
 
-BUDGETS_PLACEHOLDER
+All measured on Zach's laptop (NVIDIA GeForce RTX 5070 Laptop GPU; WebGPU reports `nvidia`, `blackwell`, not a fallback adapter), Edge, 2026-11-27, seed 7, free-running with nothing captured. Source: `captures/timings.json`. Frame times are the gaps between animation frames, so they cannot read below the display's 16.7 ms. "Physics" is one solver step timed on the GPU by timestamp queries. "Script" is the page's own work in a frame.
+
+The worst case is `scene=worst`: one tower brought down at 1 s, then the 20-storey tower by a mid-height blast at 9 s while the first heap still lies there, 24 s in all. `scene=stress` is more than the game should ask for: the four tallest towers cut at once.
+
+| Run | Frames | Median ms | 95th | 99th | Worst | Over 20 ms | Physics ms (median / 95th / worst) | Script ms (median / worst) | Peak loose | Frozen at the end | To fragments |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Worst case, headless 1280x720 | 1,441 | 16.7 | 16.8 | 16.8 | 17.1 | 0.0% | 1.88 / 2.65 / 3.21 | 3.1 / 14.6 | 1,661 | 3,509 | 465 |
+| Worst case, real window 1256x671 | 1,441 | 16.7 | 16.8 | 16.8 | 17.0 | 0.0% | 1.80 / 2.39 / 2.84 | 3.6 / 14.1 | 1,652 | 3,535 | 440 |
+| Stress, headless | 961 | 16.7 | 16.8 | 16.8 | 16.9 | 0.0% | 1.90 / 2.80 / 3.10 | 3.6 / 17.4 | 3,000 (the cap) | 5,923 | 1,675 |
+| Worst case with hull colliders (`hulls=1`), headless | 1,435 | 16.7 | 16.8 | 16.9 | 33.4 | 0.4% | 3.75 / 5.87 / 8.07 | 4.0 / 44.6 | 1,740 | 3,535 | 433 |
+
+- **The cap on loose bodies is 3,000.** In the worst case the brief names, 1,661 are loose at the peak, so the cap leaves room for a player adding blasts to a collapse in progress; only the four-towers stress reaches it, and there the frame holds (worst 16.9 ms) with 1,675 pieces turned to drawn fragments instead of bodies. The solver has room for more on this laptop (the same stress at a cap of 6,000 had 4,805 loose and cost 2.21 ms a step at the median, 3.29 at worst), but the script cost of a frame grows with what is loose (4.4 ms at the median there, 23.3 at worst), and the weakest device this has to run on is a phone, where the prototype's 2,867 loose bodies are the most anybody has seen run smoothly. 3,000 stays inside that. Nothing here has been measured on a phone.
+- **Holding the cap.** Pieces are handed to the solver 70 a step at most (in earlier builds today, 240 a step cost 33 ms frames at the moment of a blast, and 110 a step still cost five of them in a real window). Rubble lying still is frozen after 1.5 s, or 0.45 s when four fifths of the cap is in use. Past the cap, a released piece becomes drawn fragments and dust (cars and street things excepted).
+- **Hull colliders** work and are off by default: three to four times the solver step, late frames when many are first built, and no difference that shows from ten metres.
+- **Load is slow.** In a fresh browser profile (no shader cache), unbundled from the dev server, the district is ready 2.4 s after the page is asked for, but frames are not flowing until 9.7 s in a real window (12.7 s headless): the GPU builds every pipeline in the first few frames and shows nothing meanwhile. `npm run play` prints both figures. The tower prototype took 4.4 s. Nothing in the timings above includes this: they start at the first damage call.
+- Another Edge with its own GPU process (a different job on this laptop, not started here) was running throughout. One windowed timing run before these never became ready and was repeated.
 
 ## Layout
 
