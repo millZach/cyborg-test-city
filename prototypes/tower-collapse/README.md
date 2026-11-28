@@ -86,3 +86,11 @@ laptop.
 | `THIRD-PARTY-NOTICES.md` | What it stands on, and which methods came from which reference |
 
 No tests, no saved state, no abstractions meant to last.
+
+## Review link (2026-11-27)
+
+- Laptop: http://localhost:8076/ (review page with the four clips, two stills and a playable static build under `live/`).
+- Phone: opened over a private link during the test.
+- Serves the `review/` folder (not in git). Rebuild the playable copy with `node node_modules/vite/bin/vite.js build . --base ./ --outDir review/live --emptyOutDir`.
+- Bring it back: `preview.ps1 up tower-collapse "<this folder>\review" -Phone` from the checkpoint skill's scripts. Stop it: `preview.ps1 down tower-collapse`.
+- `node tools/leadcheck.mjs [--url ...]` drives the page in a real window: keys 2, R, D, 1, C, frame timing and stills.

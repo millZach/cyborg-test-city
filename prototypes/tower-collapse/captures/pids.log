@@ -258,3 +258,7 @@
 2026-11-28T03:19:29.757Z edge (headless) pid 76632 started
 2026-11-28T03:20:11.926Z edge (headless) pid 76632 stopped
 2026-11-27T19:20:15.1307837-08:00 npm run dev (second check): node pid 27228 stopped (cmd pid 60224 exits with it)
+2026-11-28T03:23:13.551Z edge (windowed) pid 75656 started
+2026-11-28T03:24:02.265Z edge (windowed) pid 75656 stopped
+2026-11-28T03:25:21.605Z edge (windowed) pid 89384 started
+2026-11-28T03:26:09.858Z edge (windowed) pid 89384 stopped
