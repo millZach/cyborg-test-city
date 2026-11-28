@@ -67,7 +67,9 @@ async function start(): Promise<void> {
 
   // --- the blast's flash: a thin bright line from her chest to where it lands, for a moment
   const flash = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 6, 1, true), new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 2.4, 1.3), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
-  flash.visible = false;
+  // (drawn from the first frame at no strength, so the GPU builds what draws it at load and not on the first shot)
+  (flash.material as THREE.MeshBasicMaterial).opacity = 0;
+  flash.scale.setScalar(0.001);
   flash.frustumCulled = false;
   world.scene.add(flash);
   let flashFor = 0;
@@ -197,7 +199,7 @@ async function start(): Promise<void> {
     fireIn -= dt;
     if (wantFire && fireIn <= 0) fire();
     wantFire = false;
-    view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r));
+    view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r), state.boost.phase !== 'ready');
   };
 
   /** Pose her and the camera for drawing, `dt` seconds after the last time. */
@@ -208,7 +210,6 @@ async function start(): Promise<void> {
     pilot.update(dt, state, look.yaw, thrust);
     pilot.setVisible(view.distance > 1.1 * Math.min(1, opt.zoom));
     flashFor -= dt;
-    flash.visible = flashFor > 0;
     (flash.material as THREE.MeshBasicMaterial).opacity = Math.max(0, flashFor / BLAST.flash);
     const f = lookDirection(view.yaw, view.pitch);
     camera.position.set(...view.eye);

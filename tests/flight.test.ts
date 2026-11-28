@@ -102,7 +102,9 @@ describe('speed limits', () => {
     const waves = world.calls.pressureWave;
     expect(waves.length).toBeGreaterThan(10);
     expect(waves[0].from[0]).toBeLessThan(from![0] + 0.01);
-    expect(waves[waves.length - 1].to[0]).toBeCloseTo(to![0], 6);
+    // (each stretch is sent as she reaches it, so the last may run a little past where the dash ends)
+    expect(waves[waves.length - 1].to[0]).toBeGreaterThan(to![0] - 0.01);
+    expect(waves[waves.length - 1].to[0]).toBeLessThan(to![0] + BOOST.waveEvery + 5);
     for (let k = 1; k < waves.length; k++) expect(waves[k].from).toEqual(waves[k - 1].to);
     expect(world.calls.tube.length + world.calls.groundShock.length).toBe(0);
     // no second dash until it has charged
@@ -125,8 +127,9 @@ describe('the ram', () => {
     expect(rams('piece', RAM.commitSpeed - 0.01, true)).toBe(false);
   });
 
-  it('costs speed by the piece, never below the floor, and never adds any', () => {
-    expect(speedAfterRam(90, 10)).toBeCloseTo(90 - 10 * RAM.lossPerPiece, 9);
+  it('costs speed by the hit, the piece and the pane, never below the floor, and never adds any', () => {
+    expect(speedAfterRam(90, 0)).toBeCloseTo(90 - RAM.loss, 9);
+    expect(speedAfterRam(90, 10, 4)).toBeCloseTo(90 - RAM.loss - 10 * RAM.lossPerPiece - 4 * RAM.lossPerPane, 9);
     expect(speedAfterRam(90, 1000)).toBe(RAM.floor);
     expect(speedAfterRam(10, 5)).toBe(10);
   });
@@ -372,7 +375,8 @@ describe('the chase camera', () => {
   it('widens and lengthens with speed', () => {
     expect(fovFor(0)).toBe(CHASE.fov[0]);
     expect(fovFor(FLIGHT.cruiseSpeed)).toBeCloseTo(CHASE.fov[1], 9);
-    expect(fovFor(boostSpeed(0.7))).toBeCloseTo(CHASE.fov[2], 9);
+    expect(fovFor(boostSpeed(0.7), true)).toBe(CHASE.fov[2]);
+    expect(armFor(0, true)).toBe(CHASE.arm[2]);
     expect(armFor(FLIGHT.cruiseSpeed)).toBeGreaterThan(armFor(0));
     expect(liftFor(FLIGHT.cruiseSpeed)).toBeGreaterThan(liftFor(0));
     expect(settle(open(), [0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]).fov).toBeCloseTo(CHASE.fov[1], 3);
@@ -396,10 +400,11 @@ describe('the chase camera', () => {
     for (let k = 0; k < 60; k++) stepChase(c, { pos: [0, 0, 50], vel: [0, 0, 0] }, { yaw: 0, pitch: 0 }, DT, sweep);
     let behind = 0;
     for (let k = 0; k < 30; k++) {
-      const view = stepChase(c, { pos: [0, 0, 50], vel: [200, 0, 0] }, { yaw: 0, pitch: 0 }, DT, sweep);
-      behind = Math.max(behind, -view.eye[0]);
+      stepChase(c, { pos: [0, 0, 50], vel: [200, 0, 0] }, { yaw: 0, pitch: 0 }, DT, sweep);
+      behind = Math.max(behind, -c.lag[0]);
     }
-    expect(behind).toBeGreaterThan(armFor(200) + 1);
+    expect(behind).toBeGreaterThan(2);
+    expect(behind).toBeLessThanOrEqual(CHASE.lagMost);
     for (let k = 0; k < 400; k++) stepChase(c, { pos: [0, 0, 50], vel: [200, 0, 0] }, { yaw: 0, pitch: 0 }, DT, sweep);
     expect(length(c.lag)).toBeLessThan(0.01);
   });

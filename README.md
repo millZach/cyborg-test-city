@@ -2,7 +2,7 @@
 
 A browser game, working title: fly a cyborg through a purpose-built test city and break it, and the buildings fail the way buildings fail. Population 0: the city is a test range, every structure a numbered test article.
 
-**Where it stands.** The world exists; the player does not yet. This build is a small district of the test city whose buildings can be damaged at any point and answer by two rules. The cyborg, flight, the powers, the damage counter and sound come next, built on one interface file: [`src/world/api.ts`](src/world/api.ts).
+**Where it stands.** The world exists, and a first test flight through it. This build is a small district of the test city whose buildings can be damaged at any point and answer by two rules, and `fly.html`, where the pilot is flown through it from a chase camera with the keyboard and the mouse: flight, a ram, a dive slam, a boost, a blast and the damage total. Sound, touch controls, goals and the game's own page come next. Everything outside the world is built on one interface file: [`src/world/api.ts`](src/world/api.ts).
 
 `AGENTS.md` says what is expensive to get wrong and how to prove a change. This file says what is here and how it works.
 
@@ -15,6 +15,8 @@ npm install
 npm run dev          # http://127.0.0.1:5340/debug.html
 ```
 
+`fly.html` (http://127.0.0.1:5340/fly.html) is the test flight: see "The test flight" below.
+
 `debug.html` is the district on its own with a free camera. Keys: `1` blast, `2` tube, `3` ground shock, `4` pressure wave, `B` big blast, each fired at what the camera looks at; `R` reset; `F` dust; `C` next camera; `H` hide the readout; `W A S D Q E` fly (Shift: fast), drag or arrow keys to look.
 
 With no input: `debug.html?scene=midblast` (or `tube`, `shock`, `wave`, `worst`, `stress`). Other parameters: `seed=7`, `dust=0`, `hud=0`, `cam=range|corner|street|over|tall`, `eye=x,y,z&look=x,y,z`, `cap=3000`, `hulls=1`, `iterations=8`.
@@ -26,6 +28,9 @@ npm run build        # dist/
 npm run play         # the harness by real key presses in a real window
 npm run film         # four clips and contact sheets into captures/
 npm run time         # the worst case, free-running, into captures/timings.json
+npm run fly:film     # the test flight along a fixed route, by real keys and mouse: captures/fly.mp4 and contact sheets
+npm run fly:time     # the same route free-running, nothing captured: captures/fly-timings.json
+npm run fly:plan     # where that route goes, worked out with no browser and no GPU
 ```
 
 ## The district
@@ -93,6 +98,33 @@ The worst case is `scene=worst`: one tower brought down at 1 s, then the 20-stor
 - **Load is slow.** In a fresh browser profile (no shader cache), unbundled from the dev server, the district is ready 2.4 s after the page is asked for, but frames are not flowing until 9.7 s in a real window (12.7 s headless): the GPU builds every pipeline in the first few frames and shows nothing meanwhile. `npm run play` prints both figures. The tower prototype took 4.4 s. Nothing in the timings above includes this: they start at the first damage call.
 - Another Edge with its own GPU process (a different job on this laptop, not started here) was running throughout. One windowed timing run before these never became ready and was repeated.
 
+## The test flight
+
+`fly.html` puts the pilot in the district. Click the page to take the mouse (Esc gives it back).
+
+| Input | What it does |
+| --- | --- |
+| Mouse | Looks. The crosshair is the middle of the view. |
+| `W` | Thrust along the line of sight: up to cruise, 90 m/s. Her heading swings round to where you look. |
+| `A` `S` `D`, `Space`, `C` or `Ctrl` | Sideways, back, up, down at hover speed, 15 m/s. Use `C`: the browser keeps `Ctrl+W` (close the tab) for itself, and the page can only ask before it goes. |
+| `Shift` | Boost: a 0.2 s wind-up, then a dash of 400 m in 1.5 s (294 m/s at its top) that sends the glass-only pressure wave along its path. 3.5 s to charge again (the bar under the speed). |
+| Click | A blast (radius 8 m) 3 m into whatever the crosshair is on. |
+| `X` | Cuts the thrust: she drops. A thrust key relights it. |
+| `R`, `H` | Reset the district; hide the readout. |
+
+- **Ram.** Into a building or a street thing at 30 m/s or more (the speed into the surface, so a glancing touch slides): a tube of radius 1.3 m is punched along her path, a few metres at a time, and each punch costs her speed. Slower than that she slides along the wall. A ram, once begun, goes on to the far side.
+- **Dive slam.** Onto the ground at 35 m/s downwards or more: the ground shock where she lands (radius 8 to 16 m by speed), and she lands hard. She turns feet first a third of a second before.
+- **Landing.** Hold descend onto a floor at low speed and she sets down; from the ground any thrust key takes off. She never walks.
+- She is not a physics body: she is moved on the CPU and swept through `world.sweep` every step (`src/flight/controller.ts`, which has no three.js in it and is what the unit tests cover). She passes through rubble in flight and falling blocks, which the swept test does not see.
+- The camera (`src/flight/chase.ts`) is an arm behind and above her along the line of sight, sprung against her changes of speed, wider with speed, and pulled in along the arm whenever something is in the way. In a dash it drops 28 m behind, because the glass the wave breaks goes behind her.
+- The model (`src/flight/pilot.ts`, `MODEL`) is one file, `public/character/pilot.glb`, four clip names and a few bone names. `Floating` and `Flying` are mixed by speed; `Hard Landing` plays for a slam and `Falling To Landing` for a set-down or a fall. Thruster glows sit on the calf and spine bones.
+
+Parameters: `seed=7`, `dust=0`, `hud=0`, `zoom=0.5` (the camera nearer), `sens=0.0022` (radians of look per pixel), `lock=0` (no pointer lock: the mouse always looks and every click fires).
+
+**Proving it.** `node tools/fly.mjs film` plays a fixed route (`tools/fly-route.mjs`: take off, cruise down the west street, turn, boost up the east street, turn, ram through building 27, climb, dive slam in the parking lot, blast building 27) into a real Edge window with real key, mouse-move and click events, stepping the game a fixed sixtieth of a second and grabbing every other step: `captures/fly.mp4`, `fly.sheet.jpg` (a frame a second) and `fly.ram.sheet.jpg` (the ram, a frame every fifteenth of a second). `node tools/fly.mjs time` plays the same route free-running with nothing captured, into `captures/fly-timings.json`. `node tools/fly.mjs plan` works out where the route goes against a stand-in for the district with no browser, which is how the route is changed. The tools play with `lock=0` and the mouse three times as quick: a window that does not have the keyboard focus is refused pointer lock, the tools do not take the focus from whoever is at the machine, and without the lock the mouse has only the window's width to move in. They wait while any other Edge with a debugging port is running, and use ports 5350 to 5352.
+
+Measured on the laptop (RTX 5070 Laptop GPU, Edge in a real window 1256 by 671, 60 Hz), the 24 s route with building 27 coming down at the end: 1,439 frames, median 16.7 ms, 95th percentile 16.8 ms, worst 17.8 ms, none over 20 ms; the page's own work in a frame 3.3 ms at the median and 9.4 ms at worst; 1,490 pieces loose at the peak.
+
 ## Layout
 
 | Path | What |
@@ -107,8 +139,11 @@ The worst case is `scene=worst`: one tower brought down at 1 s, then the 20-stor
 | `src/world/district.ts` | The world at run time: the four calls, the rules on the clock, the cap, events |
 | `src/render/` | The renderer, sky, ground and streets; pieces, glass and cars; dust, shards and fragments |
 | `src/debug/main.ts`, `debug.html` | The harness |
+| `src/flight/controller.ts`, `chase.ts`, `input.ts` | The pilot's motion, the chase camera and the key mapping: pure |
+| `src/flight/pilot.ts`, `main.ts`, `fly.html` | The character model and its clips; the test flight page |
+| `public/character/pilot.glb` | The character: one skinned mesh, four clips |
 | `tests/` | Unit tests (Vitest) for everything marked pure |
-| `tools/` | Edge driven over the DevTools protocol: `film.mjs`, `time.mjs`, `play.mjs`, `stills.mjs` |
+| `tools/` | Edge driven over the DevTools protocol: `film.mjs`, `time.mjs`, `play.mjs`, `stills.mjs`; and for the test flight `fly.mjs` and its route `fly-route.mjs` |
 | `captures/` | Contact sheets and `timings.json` (clips, stills and logs stay local) |
 
 Licences and what was learned from where: `THIRD-PARTY-NOTICES.md`.

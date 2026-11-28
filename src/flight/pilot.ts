@@ -25,6 +25,11 @@ export const MODEL = {
     ankles: ['LeftFoot', 'RightFoot'],
     toes: ['LeftToeBase', 'RightToeBase'],
   },
+  /**
+   * A share of her own colour that she gives off, so she reads in a street's shadow and inside a
+   * building, where the world lights her only from the sky (it has no reflections for her metal).
+   */
+  fill: 0.2,
 };
 
 /** Thruster glows: [metres along the bone from its joint, metres out of her back, size in metres]. */
@@ -67,6 +72,10 @@ export class Pilot {
   private readonly toeHeight: number;
   private readonly glows: { sprite: THREE.Sprite; size: number; phase: number }[] = [];
   private readonly glowMaterial: THREE.SpriteMaterial;
+  /** The dash: a glow about her and a streak down the way she came, so she can be found when the camera has dropped far behind. */
+  private readonly halo: THREE.Sprite;
+  private readonly trail: THREE.Mesh;
+  private readonly dashMaterials: (THREE.SpriteMaterial | THREE.MeshBasicMaterial)[];
   private readonly offset = new THREE.Vector3();
   private readonly right = new THREE.Vector3(0, -1, 0);
   private readonly lastVel = new THREE.Vector3();
@@ -97,6 +106,12 @@ export class Pilot {
       if (!m.isMesh) return;
       m.castShadow = true;
       m.receiveShadow = true;
+      const skin = m.material as THREE.MeshStandardMaterial;
+      if (skin.isMeshStandardMaterial && skin.map) {
+        skin.emissive.set(1, 1, 1);
+        skin.emissiveMap = skin.map;
+        skin.emissiveIntensity = MODEL.fill;
+      }
       // (her bounds are the rest pose's: a pose far from it would have her culled while in view)
       m.frustumCulled = false;
     });
@@ -148,7 +163,20 @@ export class Pilot {
     for (const name of MODEL.bones.calves) for (const n of NOZZLES.calf) nozzle(bone(name), n);
     for (const n of NOZZLES.spine) nozzle(bone(MODEL.bones.spine), n);
 
-    this.rig.add(model);
+    const haloMaterial = new THREE.SpriteMaterial({ map: this.glowMaterial.map, color: new THREE.Color(0.9, 1.7, 2.4), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false });
+    this.halo = new THREE.Sprite(haloMaterial);
+    // (a cone along the rig's -z: wide at her, to a point behind)
+    const cone = new THREE.CylinderGeometry(0.02, 1, 1, 10, 1, true).rotateX(-Math.PI / 2).translate(0, 0, -0.5);
+    const trailMaterial = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 0.7, 1.2), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, side: THREE.DoubleSide, fog: false });
+    this.trail = new THREE.Mesh(cone, trailMaterial);
+    this.trail.frustumCulled = false;
+    this.dashMaterials = [haloMaterial, trailMaterial];
+    // (both are drawn from the first frame, at no size and no strength, so the GPU builds what draws them at load and not in the first dash)
+    haloMaterial.opacity = trailMaterial.opacity = 0;
+    this.halo.scale.setScalar(0.001);
+    this.trail.scale.setScalar(0.001);
+
+    this.rig.add(model, this.halo, this.trail);
     scene.add(this.rig);
   }
 
@@ -240,6 +268,12 @@ export class Pilot {
     const bright = 0.3 + 1.5 * this.glow;
     this.glowMaterial.color.setRGB(0.45 * bright, 0.8 * bright, 1.0 * bright);
     this.glowMaterial.opacity = Math.min(1, 0.15 + this.glow);
+    // (the thrust is over 1 only in a dash and its wind-up)
+    const dash = Math.max(0, Math.min(1, this.glow - 1));
+    this.halo.scale.setScalar(Math.max(0.001, 2.4 * dash));
+    this.trail.scale.set(0.11, 0.11, Math.max(0.001, speed * 0.032 * dash));
+    this.dashMaterials[0].opacity = 0.8 * dash;
+    this.dashMaterials[1].opacity = 0.5 * dash;
     this.started = true;
   }
 }

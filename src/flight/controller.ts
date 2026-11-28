@@ -57,7 +57,7 @@ export const BOOST = {
   /** Seconds to reach the top speed, and to come back down to cruise at the end. */
   rise: 0.1,
   fall: 0.3,
-  /** The pressure wave: its reach to each side of the path, and how often along the path it is sent. */
+  /** The pressure wave: its reach to each side of the path, and the length of each stretch of path it is sent along. */
   waveRadius: 32,
   waveEvery: 15,
 };
@@ -71,8 +71,11 @@ export const RAM = {
   /** The tube: its radius, and how far ahead of her it is cut each time. */
   radius: 1.3,
   lead: 3,
-  /** What each piece knocked out costs her (m/s), and the speed a ram never takes her below. */
-  lossPerPiece: 1.2,
+  /** What a punch costs her, m/s: for the hit, and for each piece and each pane knocked out (she gains none back while the ram lasts). */
+  loss: 4,
+  lossPerPiece: 2,
+  lossPerPane: 0.5,
+  /** The speed a ram never takes her below. */
   floor: 22,
 };
 
@@ -105,7 +108,7 @@ export interface FlightState {
     /** Seconds into the wind-up or the dash. */
     t: number;
     dir: Vec3;
-    /** Where the pressure wave was last sent from. */
+    /** How far along her way the pressure wave has been sent. */
     mark: Vec3;
     /** What rams during the dash have left of its speed (1: all of it). */
     scale: number;
@@ -146,7 +149,7 @@ export const NO_INPUT: FlightInput = { forward: 0, strafe: 0, climb: 0, boost: f
 
 /** Where a run starts: standing at the north end of the west street, looking down it. */
 export function startOf(district: { streets: { xs: number[] }; extent: number }): { x: number; y: number; yaw: number; pitch: number } {
-  return { x: district.streets.xs[0], y: district.extent + 34, yaw: -Math.PI / 2, pitch: -0.06 };
+  return { x: district.streets.xs[0], y: district.extent + 34, yaw: -Math.PI / 2, pitch: 0 };
 }
 
 /** She stands on the ground at (x, y). */
@@ -259,8 +262,8 @@ export function rams(kind: SweepHit['kind'], into: number, committed = false): b
   return into >= (committed ? RAM.commitSpeed : RAM.speed);
 }
 
-/** Her speed after knocking out `pieces` pieces. */
-export const speedAfterRam = (speed: number, pieces: number): number => Math.min(speed, Math.max(RAM.floor, speed - RAM.lossPerPiece * pieces));
+/** Her speed after a punch that knocked out `pieces` pieces and `panes` panes. */
+export const speedAfterRam = (speed: number, pieces: number, panes = 0): number => Math.min(speed, Math.max(RAM.floor, speed - RAM.loss - RAM.lossPerPiece * pieces - RAM.lossPerPane * panes));
 
 /** Is a touch on the ground at `into` m/s downwards a slam? */
 export const slams = (kind: SweepHit['kind'], into: number): boolean => kind === 'ground' && into >= SLAM.speed;
@@ -362,7 +365,7 @@ function advance(s: FlightState, input: FlightInput, dt: number, world: WorldPor
     if (punched < 2 && rams(hit.kind, into, s.ramFor > 0)) {
       // through it: a tube from just behind her to as far as she goes this step and a little on
       const report = world.tube(sub(s.pos, dir), add(s.pos, scale(dir, speed * left + RAM.lead)), RAM.radius, speed);
-      const after = speedAfterRam(speed, report.pieces);
+      const after = speedAfterRam(speed, report.pieces, report.glass);
       s.vel = scale(dir, after);
       if (s.boost.phase === 'dash') s.boost.scale *= after / speed;
       s.ramFor = RAM.commit;
@@ -440,19 +443,26 @@ export function stepFlight(s: FlightState, input: FlightInput, dt: number, world
       s.vel = scale(b.dir, boostSpeed(b.t + dt / 2) * b.scale);
       b.t += dt;
       ended = b.t >= BOOST.seconds;
-    } else s.vel = steer(s.vel, targetVelocity(input), dt);
+    } else {
+      const before = length(s.vel);
+      s.vel = steer(s.vel, targetVelocity(input), dt);
+      // (in the middle of a ram the thrusters do not win back what the wall takes)
+      const after = length(s.vel);
+      if (s.ramFor > 0 && after > before) s.vel = scale(s.vel, before / after);
+    }
   }
 
   advance(s, input, dt, world, events);
 
-  if (wasDash) {
-    // the pressure wave, sent along what she has covered since the last time
+  if (wasDash || b.phase === 'dash') {
     const over = ended || s.mode !== 'flying';
-    const covered = length(sub(s.pos, b.mark));
-    if (covered >= BOOST.waveEvery || (over && covered > 0.5)) {
-      const report = world.pressureWave(b.mark, [s.pos[0], s.pos[1], s.pos[2]], BOOST.waveRadius, Math.max(FLIGHT.cruiseSpeed, length(s.vel)));
+    // the pressure wave: as she comes to the end of the stretch it was last sent along, it is sent
+    // along the next (the world times each pane from the call: the source is at the stretch's start now)
+    if (!over && dot(sub(b.mark, s.pos), b.dir) <= 0) {
+      const next = add(b.mark, scale(b.dir, BOOST.waveEvery));
+      const report = world.pressureWave(b.mark, next, BOOST.waveRadius, Math.max(FLIGHT.cruiseSpeed, length(s.vel)));
       events.push({ type: 'wave', glass: report.glass });
-      b.mark = [s.pos[0], s.pos[1], s.pos[2]];
+      b.mark = next;
     }
     if (over) {
       b.phase = 'ready';

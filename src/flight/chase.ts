@@ -5,15 +5,20 @@
 
 import type { SweepHit, Vec3 } from '../world/api.ts';
 import { add, dot, length, lookDirection, rightOf, scale, smoothstep, sub } from './controller.ts';
-import { BOOST, FLIGHT, boostSpeed } from './controller.ts';
+import { FLIGHT } from './controller.ts';
 
 export const CHASE = {
-  /** Metres behind her: hovering, at cruise speed, at the top of the dash. */
-  arm: [5.6, 6.8, 9.5],
-  /** Metres the camera sits above the line through her, so she is below the crosshair: at the same three speeds. */
-  lift: [1.5, 2.1, 2.6],
-  /** Vertical field of view, degrees: hovering, at cruise speed, at the top of the dash. */
-  fov: [56, 68, 82],
+  /**
+   * Metres behind her: hovering, at cruise speed, and in a dash. The dash leaves the camera a
+   * long way behind: the glass it breaks goes 12 to 17 m behind her (the wave crosses the street
+   * at the speed of sound while she covers that), and a camera on her heels would have all of it
+   * out of frame.
+   */
+  arm: [5.2, 5.8, 28],
+  /** Metres the camera sits above the line through her, so she is below the crosshair: in the same three states. */
+  lift: [1.4, 1.8, 3],
+  /** Vertical field of view, degrees: hovering, at cruise speed, in a dash. */
+  fov: [56, 68, 88],
   /** The spring: how much of a change in her velocity the camera feels, its rate (rad/s), the most it may trail (m). */
   lagGain: 0.28,
   lagRate: 6,
@@ -59,13 +64,12 @@ export interface ChaseView {
 
 export const newChase = (zoom = 1): ChaseState => ({ lag: [0, 0, 0], lagVel: [0, 0, 0], lastVel: [0, 0, 0], arm: CHASE.arm[0], lift: CHASE.lift[0], zoom, reach: CHASE.arm[0] * zoom, fov: CHASE.fov[0], trauma: 0, t: 0 });
 
-const TOP = boostSpeed(BOOST.seconds / 2);
-const blend = (v: number[], speed: number) => v[0] + (v[1] - v[0]) * smoothstep(FLIGHT.hoverSpeed, FLIGHT.cruiseSpeed, speed) + (v[2] - v[1]) * smoothstep(FLIGHT.cruiseSpeed, TOP, speed);
+const blend = (v: number[], speed: number, dash: boolean) => (dash ? v[2] : v[0] + (v[1] - v[0]) * smoothstep(FLIGHT.hoverSpeed, FLIGHT.cruiseSpeed, speed));
 
-/** The field of view (degrees), the arm's length and the lift (metres) at a speed. */
-export const fovFor = (speed: number): number => blend(CHASE.fov, speed);
-export const armFor = (speed: number): number => blend(CHASE.arm, speed);
-export const liftFor = (speed: number): number => blend(CHASE.lift, speed);
+/** The field of view (degrees), the arm's length and the lift (metres) at a speed, or in a dash (from its wind-up on). */
+export const fovFor = (speed: number, dash = false): number => blend(CHASE.fov, speed, dash);
+export const armFor = (speed: number, dash = false): number => blend(CHASE.arm, speed, dash);
+export const liftFor = (speed: number, dash = false): number => blend(CHASE.lift, speed, dash);
 
 /** An impact: `amount` 0 to 1. */
 export function shake(c: ChaseState, amount: number): void {
@@ -74,10 +78,10 @@ export function shake(c: ChaseState, amount: number): void {
 
 const wobble = (t: number, a: number, b: number, c: number) => (Math.sin(t * a) + Math.sin(t * b + 1.3) + Math.sin(t * c + 4.1)) / 3;
 
-/** Advance the camera by `dt` and say where it is. `sweep` is the world's swept test. */
+/** Advance the camera by `dt` and say where it is. `sweep` is the world's swept test; `dash` is true from a dash's wind-up to its end. */
 export function stepChase(
   c: ChaseState, pilot: { pos: Vec3; vel: Vec3 }, look: { yaw: number; pitch: number }, dt: number,
-  sweep: (from: Vec3, to: Vec3, radius: number) => SweepHit | null,
+  sweep: (from: Vec3, to: Vec3, radius: number) => SweepHit | null, dash = false,
 ): ChaseView {
   c.t += dt;
   const speed = length(pilot.vel);
@@ -91,9 +95,9 @@ export function stepChase(
   if (l > CHASE.lagMost) c.lag = scale(c.lag, CHASE.lagMost / l);
 
   const ease = (rate: number) => 1 - Math.exp(-rate * dt);
-  c.arm += (armFor(speed) - c.arm) * ease(4);
-  c.lift += (liftFor(speed) - c.lift) * ease(4);
-  c.fov += (fovFor(speed) - c.fov) * ease(6);
+  c.arm += (armFor(speed, dash) - c.arm) * ease(4);
+  c.lift += (liftFor(speed, dash) - c.lift) * ease(4);
+  c.fov += (fovFor(speed, dash) - c.fov) * ease(6);
   c.trauma = Math.max(0, c.trauma - CHASE.shakeDecay * dt);
 
   const f = lookDirection(look.yaw, look.pitch);
