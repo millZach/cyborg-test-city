@@ -1,0 +1,19 @@
+{
+  "name": "tower-collapse",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "PROTOTYPE - throwaway. A 20-storey tower collapsing in a browser tab.",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5330 --strictPort",
+    "film": "node tools/film.mjs",
+    "time": "node tools/time.mjs"
+  },
+  "dependencies": {
+    "three": "0.187.0",
+    "three-avbd": "0.3.0"
+  },
+  "devDependencies": {
+    "vite": "8.4.0"
+  }
+}

@@ -1,0 +1,224 @@
+2026-11-28T01:05:43.734Z vite-server (this node process) pid 98492 port 5332 started
+2026-11-28T01:05:43.769Z edge (headless) pid 26752 started
+2026-11-28T01:05:52.171Z edge (headless) pid 26752 stopped
+2026-11-28T01:05:52.402Z vite-server (this node process) pid 98492 port 5332 stopped
+2026-11-28T01:06:31.538Z vite-server (this node process) pid 84960 port 5332 started
+2026-11-28T01:06:31.547Z edge (headless) pid 87500 started
+2026-11-27T17:10:59.7709199-08:00 MANUAL stopped hung edge pid 87500 and node pid 84960 (probe hung at step ~340)
+2026-11-28T01:11:56.241Z vite-server (this node process) pid 540 port 5333 started
+2026-11-28T01:11:56.250Z edge (headless) pid 49324 started
+2026-11-28T01:30:15.374Z vite-server (this node process) pid 91800 port 5332 started
+2026-11-28T01:30:15.389Z edge (headless) pid 99080 started
+2026-11-28T01:30:20.326Z edge (headless) pid 99080 stopped
+2026-11-28T01:30:20.403Z vite-server (this node process) pid 91800 port 5332 stopped
+2026-11-28T01:30:25.820Z vite-server (this node process) pid 21676 port 5332 started
+2026-11-28T01:30:25.848Z edge (headless) pid 56560 started
+2026-11-28T01:32:10.079Z edge (headless) pid 56560 stopped
+2026-11-28T01:32:10.834Z vite-server (this node process) pid 21676 port 5332 stopped
+2026-11-28T01:32:46.224Z vite-server (this node process) pid 88968 port 5332 started
+2026-11-28T01:32:46.270Z edge (headless) pid 69796 started
+2026-11-28T01:33:39.280Z edge (headless) pid 69796 stopped
+2026-11-28T01:33:40.031Z vite-server (this node process) pid 88968 port 5332 stopped
+2026-11-28T01:34:14.515Z vite-server (this node process) pid 56356 port 5332 started
+2026-11-28T01:34:14.525Z edge (headless) pid 85496 started
+2026-11-28T01:34:53.475Z edge (headless) pid 85496 stopped
+2026-11-28T01:34:53.830Z vite-server (this node process) pid 56356 port 5332 stopped
+2026-11-28T01:34:55.336Z vite-server (this node process) pid 37244 port 5332 started
+2026-11-28T01:34:55.343Z edge (headless) pid 66620 started
+2026-11-28T01:35:33.417Z edge (headless) pid 66620 stopped
+2026-11-28T01:35:34.013Z vite-server (this node process) pid 37244 port 5332 stopped
+2026-11-28T01:35:49.532Z vite-server (this node process) pid 69252 port 5334 started
+2026-11-28T01:35:49.542Z edge (headless) pid 44816 started
+2026-11-28T01:35:59.972Z edge (headless) pid 44816 stopped
+2026-11-28T01:36:00.202Z vite-server (this node process) pid 69252 port 5334 stopped
+2026-11-28T01:36:12.586Z vite-server (this node process) pid 34772 port 5334 started
+2026-11-28T01:36:12.596Z edge (headless) pid 67720 started
+2026-11-28T01:36:42.088Z edge (headless) pid 67720 stopped
+2026-11-28T01:36:42.675Z vite-server (this node process) pid 34772 port 5334 stopped
+2026-11-28T01:36:59.477Z vite-server (this node process) pid 48568 port 5334 started
+2026-11-28T01:36:59.485Z edge (headless) pid 87916 started
+2026-11-28T01:37:29.380Z edge (headless) pid 87916 stopped
+2026-11-28T01:37:29.439Z vite-server (this node process) pid 48568 port 5334 stopped
+2026-11-28T01:37:41.231Z vite-server (this node process) pid 78904 port 5332 started
+2026-11-28T01:37:41.238Z edge (headless) pid 90116 started
+2026-11-28T01:37:59.452Z edge (headless) pid 90116 stopped
+2026-11-28T01:37:59.511Z vite-server (this node process) pid 78904 port 5332 stopped
+2026-11-28T01:39:07.334Z vite-server (this node process) pid 236 port 5332 started
+2026-11-28T01:39:07.344Z edge (headless) pid 64972 started
+2026-11-28T01:39:22.400Z edge (headless) pid 64972 stopped
+2026-11-28T01:39:22.459Z vite-server (this node process) pid 236 port 5332 stopped
+2026-11-28T01:39:56.771Z vite-server (this node process) pid 4572 port 5334 started
+2026-11-28T01:39:56.781Z edge (headless) pid 60572 started
+2026-11-28T01:40:10.050Z edge (headless) pid 60572 stopped
+2026-11-28T01:40:10.122Z vite-server (this node process) pid 4572 port 5334 stopped
+2026-11-28T01:42:23.417Z vite-server (this node process) pid 74692 port 5332 started
+2026-11-28T01:42:23.425Z edge (headless) pid 71044 started
+2026-11-28T01:43:56.476Z edge (headless) pid 71044 stopped
+2026-11-28T01:43:56.553Z vite-server (this node process) pid 74692 port 5332 stopped
+2026-11-28T01:44:04.633Z vite-server (this node process) pid 83540 port 5332 started
+2026-11-28T01:44:04.641Z edge (headless) pid 51788 started
+2026-11-28T01:44:22.495Z edge (headless) pid 51788 stopped
+2026-11-28T01:44:22.553Z vite-server (this node process) pid 83540 port 5332 stopped
+2026-11-28T01:44:38.126Z vite-server (this node process) pid 39140 port 5332 started
+2026-11-28T01:44:38.135Z edge (headless) pid 59964 started
+2026-11-28T01:44:55.703Z edge (headless) pid 59964 stopped
+2026-11-28T01:44:55.755Z vite-server (this node process) pid 39140 port 5332 stopped
+2026-11-28T01:45:07.958Z vite-server (this node process) pid 33680 port 5332 started
+2026-11-28T01:45:07.965Z edge (headless) pid 95312 started
+2026-11-28T01:45:26.117Z edge (headless) pid 95312 stopped
+2026-11-28T01:45:26.197Z vite-server (this node process) pid 33680 port 5332 stopped
+2026-11-28T01:46:37.416Z vite-server (this node process) pid 27228 port 5331 started
+2026-11-28T01:46:37.462Z edge (headless) pid 79860 started
+2026-11-28T01:47:49.441Z edge (headless) pid 79860 stopped
+2026-11-28T01:47:49.534Z vite-server (this node process) pid 27228 port 5331 stopped
+2026-11-28T01:47:58.195Z vite-server (this node process) pid 95396 port 5331 started
+2026-11-28T01:47:58.204Z edge (headless) pid 87716 started
+2026-11-28T01:48:05.886Z ffmpeg pid 38068 encoding trigger1-dust-on.mp4
+2026-11-28T01:49:23.131Z ffmpeg pid 38068 finished (exit 0)
+2026-11-28T01:49:23.883Z ffmpeg pid 39784 encoding trigger1-dust-off.mp4
+2026-11-28T01:50:39.986Z ffmpeg pid 39784 finished (exit 0)
+2026-11-28T01:50:40.839Z ffmpeg pid 92760 encoding trigger2-dust-on.mp4
+2026-11-28T01:51:56.878Z ffmpeg pid 92760 finished (exit 0)
+2026-11-28T01:51:57.599Z ffmpeg pid 10880 encoding trigger2-dust-off.mp4
+2026-11-28T01:53:13.867Z ffmpeg pid 10880 finished (exit 0)
+2026-11-28T01:53:16.689Z edge (headless) pid 87716 stopped
+2026-11-28T01:53:16.768Z vite-server (this node process) pid 95396 port 5331 stopped
+2026-11-28T01:53:50.632Z vite-server (this node process) pid 79696 port 5332 started
+2026-11-28T01:53:50.638Z edge (headless) pid 58412 started
+2026-11-28T01:54:07.141Z edge (headless) pid 58412 stopped
+2026-11-28T01:54:07.231Z vite-server (this node process) pid 79696 port 5332 stopped
+2026-11-28T01:54:19.269Z vite-server (this node process) pid 85564 port 5332 started
+2026-11-28T01:54:19.278Z edge (headless) pid 22460 started
+2026-11-28T01:54:31.968Z edge (headless) pid 22460 stopped
+2026-11-28T01:54:32.048Z vite-server (this node process) pid 85564 port 5332 stopped
+2026-11-28T01:54:42.211Z vite-server (this node process) pid 90744 port 5331 started
+2026-11-28T01:54:42.219Z edge (headless) pid 30604 started
+2026-11-28T01:54:49.756Z ffmpeg pid 54936 encoding trigger1-dust-on.mp4
+2026-11-28T01:56:06.298Z ffmpeg pid 54936 finished (exit 0)
+2026-11-28T01:56:07.014Z ffmpeg pid 82788 encoding trigger1-dust-off.mp4
+2026-11-28T01:57:22.452Z ffmpeg pid 82788 finished (exit 0)
+2026-11-28T01:57:23.212Z ffmpeg pid 88252 encoding trigger2-dust-on.mp4
+2026-11-28T01:58:37.699Z ffmpeg pid 88252 finished (exit 0)
+2026-11-28T01:58:38.421Z ffmpeg pid 57468 encoding trigger2-dust-off.mp4
+2026-11-28T01:59:52.203Z ffmpeg pid 57468 finished (exit 0)
+2026-11-28T01:59:55.109Z edge (headless) pid 30604 stopped
+2026-11-28T01:59:55.176Z vite-server (this node process) pid 90744 port 5331 stopped
+2026-11-28T01:59:56.856Z vite-server (this node process) pid 67604 port 5331 started
+2026-11-28T01:59:56.863Z edge (headless) pid 21324 started
+2026-11-28T02:00:02.765Z ffmpeg pid 73292 encoding trigger1-dust-off-detail0.mp4
+2026-11-28T02:01:17.822Z ffmpeg pid 73292 finished (exit 0)
+2026-11-28T02:01:18.574Z ffmpeg pid 72060 encoding trigger1-dust-on-detail0.mp4
+2026-11-28T02:02:32.958Z ffmpeg pid 72060 finished (exit 0)
+2026-11-28T02:02:35.897Z edge (headless) pid 21324 stopped
+2026-11-28T02:02:35.968Z vite-server (this node process) pid 67604 port 5331 stopped
+2026-11-28T02:02:37.879Z vite-server (this node process) pid 30916 port 5331 started
+2026-11-28T02:02:37.885Z edge (headless) pid 21144 started
+2026-11-28T02:02:43.723Z ffmpeg pid 71532 encoding trigger1-dust-off-detail2.mp4
+2026-11-28T02:04:00.365Z ffmpeg pid 71532 finished (exit 0)
+2026-11-28T02:04:01.348Z ffmpeg pid 42636 encoding trigger1-dust-on-detail2.mp4
+2026-11-28T02:05:17.209Z ffmpeg pid 42636 finished (exit 0)
+2026-11-28T02:05:20.105Z edge (headless) pid 21144 stopped
+2026-11-28T02:05:20.183Z vite-server (this node process) pid 30916 port 5331 stopped
+2026-11-28T02:05:34.409Z vite-server (this node process) pid 8824 port 5331 started
+2026-11-28T02:05:34.418Z edge (headless) pid 25988 started
+2026-11-28T02:06:44.537Z edge (headless) pid 25988 stopped
+2026-11-28T02:06:44.612Z vite-server (this node process) pid 8824 port 5331 stopped
+2026-11-28T02:06:51.754Z vite-server (this node process) pid 45180 port 5331 started
+2026-11-28T02:06:51.763Z edge (headless) pid 54672 started
+2026-11-28T02:07:30.439Z edge (headless) pid 54672 stopped
+2026-11-28T02:07:30.484Z vite-server (this node process) pid 45180 port 5331 stopped
+2026-11-28T02:07:32.223Z vite-server (this node process) pid 72804 port 5331 started
+2026-11-28T02:07:32.231Z edge (headless) pid 81624 started
+2026-11-28T02:08:12.088Z edge (headless) pid 81624 stopped
+2026-11-28T02:08:12.182Z vite-server (this node process) pid 72804 port 5331 stopped
+2026-11-28T02:08:14.094Z vite-server (this node process) pid 41520 port 5331 started
+2026-11-28T02:08:14.103Z edge (headless) pid 95900 started
+2026-11-28T02:08:52.297Z edge (headless) pid 95900 stopped
+2026-11-28T02:08:52.352Z vite-server (this node process) pid 41520 port 5331 stopped
+2026-11-28T02:08:54.263Z vite-server (this node process) pid 9804 port 5331 started
+2026-11-28T02:08:54.270Z edge (headless) pid 74844 started
+2026-11-28T02:09:33.813Z edge (headless) pid 74844 stopped
+2026-11-28T02:09:33.862Z vite-server (this node process) pid 9804 port 5331 stopped
+2026-11-28T02:09:35.680Z vite-server (this node process) pid 88336 port 5331 started
+2026-11-28T02:09:35.689Z edge (headless) pid 44180 started
+2026-11-28T02:09:58.992Z edge (headless) pid 44180 stopped
+2026-11-28T02:09:59.036Z vite-server (this node process) pid 88336 port 5331 stopped
+2026-11-28T02:48:13.725Z vite-server (this node process) pid 2940 port 5332 started
+2026-11-28T02:48:13.734Z edge (headless) pid 29428 started
+2026-11-28T02:48:24.521Z edge (headless) pid 29428 stopped
+2026-11-28T02:48:24.594Z vite-server (this node process) pid 2940 port 5332 stopped
+2026-11-28T02:48:32.727Z vite-server (this node process) pid 27348 port 5331 started
+2026-11-28T02:48:32.732Z edge (headless) pid 5944 started
+2026-11-28T02:48:38.241Z ffmpeg pid 30076 encoding trigger1-dust-on.mp4
+2026-11-28T02:49:53.940Z ffmpeg pid 30076 finished (exit 0)
+2026-11-28T02:49:54.737Z ffmpeg pid 70688 encoding trigger1-dust-off.mp4
+2026-11-28T02:51:08.856Z ffmpeg pid 70688 finished (exit 0)
+2026-11-28T02:51:09.579Z ffmpeg pid 37232 encoding trigger2-dust-on.mp4
+2026-11-28T02:52:23.556Z ffmpeg pid 37232 finished (exit 0)
+2026-11-28T02:52:24.383Z ffmpeg pid 64432 encoding trigger2-dust-off.mp4
+2026-11-28T02:53:39.503Z ffmpeg pid 64432 finished (exit 0)
+2026-11-28T02:53:42.371Z edge (headless) pid 5944 stopped
+2026-11-28T02:53:42.434Z vite-server (this node process) pid 27348 port 5331 stopped
+2026-11-28T02:53:44.247Z vite-server (this node process) pid 71604 port 5331 started
+2026-11-28T02:53:44.292Z edge (headless) pid 66952 started
+2026-11-28T02:53:49.558Z ffmpeg pid 92868 encoding trigger1-dust-off-detail0.mp4
+2026-11-28T02:55:04.786Z ffmpeg pid 92868 finished (exit 0)
+2026-11-28T02:55:05.560Z ffmpeg pid 12752 encoding trigger1-dust-on-detail0.mp4
+2026-11-28T02:56:18.345Z ffmpeg pid 12752 finished (exit 0)
+2026-11-28T02:56:21.186Z edge (headless) pid 66952 stopped
+2026-11-28T02:56:21.247Z vite-server (this node process) pid 71604 port 5331 stopped
+2026-11-28T02:56:23.212Z vite-server (this node process) pid 5672 port 5331 started
+2026-11-28T02:56:23.221Z edge (headless) pid 56736 started
+2026-11-28T02:56:28.287Z ffmpeg pid 6512 encoding trigger1-dust-off-detail2.mp4
+2026-11-28T02:57:44.476Z ffmpeg pid 6512 finished (exit 0)
+2026-11-28T02:57:45.454Z ffmpeg pid 59836 encoding trigger1-dust-on-detail2.mp4
+2026-11-28T02:59:00.194Z ffmpeg pid 59836 finished (exit 0)
+2026-11-28T02:59:02.924Z edge (headless) pid 56736 stopped
+2026-11-28T02:59:02.988Z vite-server (this node process) pid 5672 port 5331 stopped
+2026-11-28T02:59:04.861Z vite-server (this node process) pid 37420 port 5331 started
+2026-11-28T02:59:04.871Z edge (headless) pid 48328 started
+2026-11-28T03:00:13.837Z edge (headless) pid 48328 stopped
+2026-11-28T03:00:13.892Z vite-server (this node process) pid 37420 port 5331 stopped
+2026-11-28T03:00:15.850Z vite-server (this node process) pid 68532 port 5331 started
+2026-11-28T03:00:15.859Z edge (headless) pid 60152 started
+2026-11-28T03:00:53.569Z edge (headless) pid 60152 stopped
+2026-11-28T03:00:53.628Z vite-server (this node process) pid 68532 port 5331 stopped
+2026-11-28T03:00:55.517Z vite-server (this node process) pid 88160 port 5331 started
+2026-11-28T03:00:55.526Z edge (headless) pid 37476 started
+2026-11-28T03:01:34.417Z edge (headless) pid 37476 stopped
+2026-11-28T03:01:34.475Z vite-server (this node process) pid 88160 port 5331 stopped
+2026-11-28T03:01:36.357Z vite-server (this node process) pid 91044 port 5331 started
+2026-11-28T03:01:36.365Z edge (headless) pid 93932 started
+2026-11-28T03:02:14.904Z edge (headless) pid 93932 stopped
+2026-11-28T03:02:14.952Z vite-server (this node process) pid 91044 port 5331 stopped
+2026-11-28T03:02:16.690Z vite-server (this node process) pid 41956 port 5331 started
+2026-11-28T03:02:16.696Z edge (headless) pid 4536 started
+2026-11-28T03:02:39.572Z edge (headless) pid 4536 stopped
+2026-11-28T03:02:39.634Z vite-server (this node process) pid 41956 port 5331 stopped
+2026-11-28T03:02:59.409Z vite-server (this node process) pid 79504 port 5331 started
+2026-11-28T03:02:59.418Z edge (windowed) pid 62476 started
+2026-11-28T03:03:38.298Z edge (windowed) pid 62476 stopped
+2026-11-28T03:03:38.346Z vite-server (this node process) pid 79504 port 5331 stopped
+2026-11-28T03:03:54.391Z vite-server (this node process) pid 92980 port 5333 started
+2026-11-28T03:03:54.400Z edge (headless) pid 34060 started
+2026-11-28T03:04:02.932Z edge (headless) pid 34060 stopped
+2026-11-28T03:04:02.991Z vite-server (this node process) pid 92980 port 5333 stopped
+2026-11-28T03:04:15.781Z vite-server (this node process) pid 3228 port 5334 started
+2026-11-28T03:04:15.787Z edge (headless) pid 40872 started
+2026-11-28T03:05:08.541Z edge (headless) pid 40872 stopped
+2026-11-28T03:05:08.597Z vite-server (this node process) pid 3228 port 5334 stopped
+2026-11-27T19:05:59.5494002-08:00 npm run dev: cmd pid 61700, node (vite) listening on 5330 pid 85016 started
+2026-11-28T03:06:03.802Z edge (headless) pid 60404 started
+2026-11-28T03:06:45.582Z edge (headless) pid 60404 stopped
+2026-11-27T19:06:56.5990605-08:00 npm run dev: node pid 85016 and cmd pid 61700 stopped
+2026-11-28T03:07:30.191Z vite-server (this node process) pid 66336 port 5334 started
+2026-11-28T03:07:30.201Z edge (headless) pid 68316 started
+2026-11-28T03:07:37.714Z edge (headless) pid 68316 stopped
+2026-11-28T03:07:37.766Z edge (headless) pid 26744 started
+2026-11-28T03:07:45.169Z edge (headless) pid 26744 stopped
+2026-11-28T03:07:45.217Z vite-server (this node process) pid 66336 port 5334 stopped
+2026-11-28T03:08:11.775Z vite-server (this node process) pid 64108 port 5332 started
+2026-11-28T03:08:11.780Z edge (headless) pid 14792 started
+2026-11-28T03:08:21.684Z edge (headless) pid 14792 stopped
+2026-11-28T03:08:21.764Z vite-server (this node process) pid 64108 port 5332 stopped
+2026-11-28T03:08:40Z NOTE edge pid 49324 and node pid 540 (the first loads.mjs run) were ended by a shell timeout, not by the tool: checked afterwards, neither is running

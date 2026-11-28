@@ -1,0 +1,138 @@
+free memory 10.0 GB
+[pid] vite-server (this node process) 27348 port 5331 started
+[pid] edge (headless) 5944 started
+[pid] ffmpeg 30076 encoding trigger1-dust-on.mp4
+trigger1-dust-on: frame 120/720 {"time":2,"phase":"falling","loose":2867,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-on: frame 240/720 {"time":4,"phase":"falling","loose":2867,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-on: frame 360/720 {"time":6,"phase":"falling","loose":2815,"frozen":52,"carried":0,"bad":0}
+trigger1-dust-on: frame 480/720 {"time":8,"phase":"falling","loose":2340,"frozen":527,"carried":0,"bad":0}
+trigger1-dust-on: frame 600/720 {"time":10,"phase":"falling","loose":683,"frozen":2184,"carried":0,"bad":0}
+trigger1-dust-on: frame 720/720 {"time":12,"phase":"falling","loose":41,"frozen":2826,"carried":0,"bad":0}
+[pid] ffmpeg 30076 finished (exit 0)
+trigger1-dust-on: 720 frames in 76 s, ended {"phase":"falling","loose":41,"frozen":2826,"bad":0,"errors":[]}
+trigger1-dust-on: 1.3 MB clip, sheet written
+[pid] ffmpeg 70688 encoding trigger1-dust-off.mp4
+trigger1-dust-off: frame 120/720 {"time":2,"phase":"falling","loose":2867,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-off: frame 240/720 {"time":4,"phase":"falling","loose":2865,"frozen":2,"carried":0,"bad":0}
+trigger1-dust-off: frame 360/720 {"time":6,"phase":"falling","loose":2807,"frozen":60,"carried":0,"bad":0}
+trigger1-dust-off: frame 480/720 {"time":8,"phase":"falling","loose":2463,"frozen":404,"carried":0,"bad":0}
+trigger1-dust-off: frame 600/720 {"time":10,"phase":"falling","loose":932,"frozen":1935,"carried":0,"bad":0}
+trigger1-dust-off: frame 720/720 {"time":12,"phase":"falling","loose":88,"frozen":2779,"carried":0,"bad":0}
+[pid] ffmpeg 70688 finished (exit 0)
+trigger1-dust-off: 720 frames in 74 s, ended {"phase":"falling","loose":88,"frozen":2779,"bad":0,"errors":[]}
+trigger1-dust-off: 2.4 MB clip, sheet written
+[pid] ffmpeg 37232 encoding trigger2-dust-on.mp4
+trigger2-dust-on: frame 120/720 {"time":2,"phase":"failing","loose":60,"frozen":0,"carried":2777,"bad":0}
+trigger2-dust-on: frame 240/720 {"time":4,"phase":"tipping","loose":46,"frozen":34,"carried":2777,"bad":0}
+trigger2-dust-on: frame 360/720 {"time":6,"phase":"falling","loose":2793,"frozen":74,"carried":0,"bad":0}
+trigger2-dust-on: frame 480/720 {"time":8,"phase":"falling","loose":2788,"frozen":79,"carried":0,"bad":0}
+trigger2-dust-on: frame 600/720 {"time":10,"phase":"falling","loose":2246,"frozen":621,"carried":0,"bad":0}
+trigger2-dust-on: frame 720/720 {"time":12,"phase":"falling","loose":439,"frozen":2428,"carried":0,"bad":0}
+[pid] ffmpeg 37232 finished (exit 0)
+trigger2-dust-on: 720 frames in 74 s, ended {"phase":"falling","loose":439,"frozen":2428,"bad":0,"errors":[]}
+trigger2-dust-on: 1.9 MB clip, sheet written
+[pid] ffmpeg 64432 encoding trigger2-dust-off.mp4
+trigger2-dust-off: frame 120/720 {"time":2,"phase":"failing","loose":60,"frozen":0,"carried":2777,"bad":0}
+trigger2-dust-off: frame 240/720 {"time":4,"phase":"tipping","loose":48,"frozen":32,"carried":2777,"bad":0}
+trigger2-dust-off: frame 360/720 {"time":6,"phase":"falling","loose":2800,"frozen":67,"carried":0,"bad":0}
+trigger2-dust-off: frame 480/720 {"time":8,"phase":"falling","loose":2793,"frozen":74,"carried":0,"bad":0}
+trigger2-dust-off: frame 600/720 {"time":10,"phase":"falling","loose":2267,"frozen":600,"carried":0,"bad":0}
+trigger2-dust-off: frame 720/720 {"time":12,"phase":"falling","loose":706,"frozen":2161,"carried":0,"bad":0}
+[pid] ffmpeg 64432 finished (exit 0)
+trigger2-dust-off: 720 frames in 75 s, ended {"phase":"falling","loose":706,"frozen":2161,"bad":0,"errors":[]}
+trigger2-dust-off: 2.7 MB clip, sheet written
+[pid] edge (headless) 5944 stopped
+[pid] vite-server (this node process) 27348 port 5331 stopped
+free memory 10.8 GB
+[pid] vite-server (this node process) 71604 port 5331 started
+[pid] edge (headless) 66952 started
+[pid] ffmpeg 92868 encoding trigger1-dust-off-detail0.mp4
+trigger1-dust-off-detail0: frame 120/720 {"time":2,"phase":"falling","loose":1079,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-off-detail0: frame 240/720 {"time":4,"phase":"falling","loose":1078,"frozen":1,"carried":0,"bad":0}
+trigger1-dust-off-detail0: frame 360/720 {"time":6,"phase":"falling","loose":1048,"frozen":31,"carried":0,"bad":0}
+trigger1-dust-off-detail0: frame 480/720 {"time":8,"phase":"falling","loose":879,"frozen":200,"carried":0,"bad":0}
+trigger1-dust-off-detail0: frame 600/720 {"time":10,"phase":"falling","loose":515,"frozen":564,"carried":0,"bad":0}
+trigger1-dust-off-detail0: frame 720/720 {"time":12,"phase":"falling","loose":53,"frozen":1026,"carried":0,"bad":0}
+[pid] ffmpeg 92868 finished (exit 0)
+trigger1-dust-off-detail0: 720 frames in 75 s, ended {"phase":"falling","loose":53,"frozen":1026,"bad":0,"errors":[]}
+trigger1-dust-off-detail0: 2.6 MB clip, sheet written
+[pid] ffmpeg 12752 encoding trigger1-dust-on-detail0.mp4
+trigger1-dust-on-detail0: frame 120/720 {"time":2,"phase":"falling","loose":1079,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-on-detail0: frame 240/720 {"time":4,"phase":"falling","loose":1079,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-on-detail0: frame 360/720 {"time":6,"phase":"falling","loose":1046,"frozen":33,"carried":0,"bad":0}
+trigger1-dust-on-detail0: frame 480/720 {"time":8,"phase":"falling","loose":877,"frozen":202,"carried":0,"bad":0}
+trigger1-dust-on-detail0: frame 600/720 {"time":10,"phase":"falling","loose":511,"frozen":568,"carried":0,"bad":0}
+trigger1-dust-on-detail0: frame 720/720 {"time":12,"phase":"falling","loose":130,"frozen":949,"carried":0,"bad":0}
+[pid] ffmpeg 12752 finished (exit 0)
+trigger1-dust-on-detail0: 720 frames in 73 s, ended {"phase":"falling","loose":130,"frozen":949,"bad":0,"errors":[]}
+trigger1-dust-on-detail0: 1.4 MB clip, sheet written
+[pid] edge (headless) 66952 stopped
+[pid] vite-server (this node process) 71604 port 5331 stopped
+free memory 11.1 GB
+[pid] vite-server (this node process) 5672 port 5331 started
+[pid] edge (headless) 56736 started
+[pid] ffmpeg 6512 encoding trigger1-dust-off-detail2.mp4
+trigger1-dust-off-detail2: frame 120/720 {"time":2,"phase":"falling","loose":7287,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-off-detail2: frame 240/720 {"time":4,"phase":"falling","loose":7283,"frozen":4,"carried":0,"bad":0}
+trigger1-dust-off-detail2: frame 360/720 {"time":6,"phase":"falling","loose":7184,"frozen":103,"carried":0,"bad":0}
+trigger1-dust-off-detail2: frame 480/720 {"time":8,"phase":"falling","loose":5242,"frozen":2045,"carried":0,"bad":0}
+trigger1-dust-off-detail2: frame 600/720 {"time":10,"phase":"falling","loose":900,"frozen":6387,"carried":0,"bad":0}
+trigger1-dust-off-detail2: frame 720/720 {"time":12,"phase":"falling","loose":157,"frozen":7130,"carried":0,"bad":0}
+[pid] ffmpeg 6512 finished (exit 0)
+trigger1-dust-off-detail2: 720 frames in 76 s, ended {"phase":"falling","loose":157,"frozen":7130,"bad":0,"errors":[]}
+trigger1-dust-off-detail2: 2.3 MB clip, sheet written
+[pid] ffmpeg 59836 encoding trigger1-dust-on-detail2.mp4
+trigger1-dust-on-detail2: frame 120/720 {"time":2,"phase":"falling","loose":7287,"frozen":0,"carried":0,"bad":0}
+trigger1-dust-on-detail2: frame 240/720 {"time":4,"phase":"falling","loose":7285,"frozen":2,"carried":0,"bad":0}
+trigger1-dust-on-detail2: frame 360/720 {"time":6,"phase":"falling","loose":7200,"frozen":87,"carried":0,"bad":0}
+trigger1-dust-on-detail2: frame 480/720 {"time":8,"phase":"falling","loose":5124,"frozen":2163,"carried":0,"bad":0}
+trigger1-dust-on-detail2: frame 600/720 {"time":10,"phase":"falling","loose":2074,"frozen":5213,"carried":0,"bad":0}
+trigger1-dust-on-detail2: frame 720/720 {"time":12,"phase":"falling","loose":1421,"frozen":5866,"carried":0,"bad":0}
+[pid] ffmpeg 59836 finished (exit 0)
+trigger1-dust-on-detail2: 720 frames in 75 s, ended {"phase":"falling","loose":1421,"frozen":5866,"bad":0,"errors":[]}
+trigger1-dust-on-detail2: 1.2 MB clip, sheet written
+[pid] edge (headless) 56736 stopped
+[pid] vite-server (this node process) 5672 port 5331 stopped
+FILMDONE
+free memory 11.0 GB
+[pid] vite-server (this node process) 37420 port 5331 started
+[pid] edge (headless) 48328 started
+trigger 1 dust on : 721 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 4.59 ms p95 5.32 ms worst 5.71 ms, CPU work median 2.8 ms worst 24.3 ms, peak loose 2867, adapter nvidia blackwell
+trigger 2 dust on : 721 frames, median 16.7 ms, p95 16.8 ms, worst 17.3 ms, over 20 ms 0.0%, physics GPU median 2.37 ms p95 3.87 ms worst 4.3 ms, CPU work median 2.5 ms worst 9.9 ms, peak loose 2811, adapter nvidia blackwell
+trigger 1 dust off: 721 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 4.67 ms p95 5.2 ms worst 5.61 ms, CPU work median 1.6 ms worst 19.5 ms, peak loose 2867, adapter nvidia blackwell
+trigger 2 dust off: 721 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 2.62 ms p95 3.76 ms worst 4 ms, CPU work median 1.6 ms worst 8.8 ms, peak loose 2805, adapter nvidia blackwell
+[pid] edge (headless) 48328 stopped
+[pid] vite-server (this node process) 37420 port 5331 stopped
+wrote set "headless" (4 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 11.4 GB
+[pid] vite-server (this node process) 68532 port 5331 started
+[pid] edge (headless) 60152 started
+trigger 1 dust on : 721 frames, median 16.7 ms, p95 16.8 ms, worst 16.8 ms, over 20 ms 0.0%, physics GPU median 2.51 ms p95 3.27 ms worst 3.61 ms, CPU work median 2.9 ms worst 17.3 ms, peak loose 1079, adapter nvidia blackwell
+trigger 2 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 1.62 ms p95 2.43 ms worst 2.92 ms, CPU work median 2.2 ms worst 6.7 ms, peak loose 1052, adapter nvidia blackwell
+[pid] edge (headless) 60152 stopped
+[pid] vite-server (this node process) 68532 port 5331 stopped
+wrote set "detail0" (2 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 11.3 GB
+[pid] vite-server (this node process) 88160 port 5331 started
+[pid] edge (headless) 37476 started
+trigger 1 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 33.2 ms, over 20 ms 0.1%, physics GPU median 4.71 ms p95 5.68 ms worst 6.26 ms, CPU work median 3.2 ms worst 42.2 ms, peak loose 7287, adapter nvidia blackwell
+trigger 2 dust on : 720 frames, median 16.7 ms, p95 16.8 ms, worst 16.9 ms, over 20 ms 0.0%, physics GPU median 2.77 ms p95 4.06 ms worst 4.21 ms, CPU work median 2.9 ms worst 15.6 ms, peak loose 7205, adapter nvidia blackwell
+[pid] edge (headless) 37476 stopped
+[pid] vite-server (this node process) 88160 port 5331 stopped
+wrote set "detail2" (2 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 11.4 GB
+[pid] vite-server (this node process) 91044 port 5331 started
+[pid] edge (headless) 93932 started
+trigger 1 dust on : 3658 frames, median 2.7 ms, p95 8.5 ms, worst 19.5 ms, over 20 ms 0.0%, physics GPU median 5.88 ms p95 7.43 ms worst 8.48 ms, CPU work median 2.3 ms worst 18.5 ms, peak loose 2867, adapter nvidia blackwell
+trigger 1 dust off: 5987 frames, median 1.4 ms, p95 5.8 ms, worst 25.6 ms, over 20 ms 0.0%, physics GPU median 5.95 ms p95 7.41 ms worst 8.38 ms, CPU work median 1.1 ms worst 26.5 ms, peak loose 2867, adapter nvidia blackwell
+[pid] edge (headless) 93932 stopped
+[pid] vite-server (this node process) 91044 port 5331 stopped
+wrote set "headless-uncapped" (2 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+free memory 11.4 GB
+[pid] vite-server (this node process) 41956 port 5331 started
+[pid] edge (headless) 4536 started
+trigger 1 dust on : 2936 frames, median 3.1 ms, p95 10.4 ms, worst 19.5 ms, over 20 ms 0.0%, physics GPU median 5.26 ms p95 8.28 ms worst 8.99 ms, CPU work median 2.7 ms worst 33.2 ms, peak loose 7287, adapter nvidia blackwell
+[pid] edge (headless) 4536 stopped
+[pid] vite-server (this node process) 41956 port 5331 stopped
+wrote set "detail2-uncapped" (1 runs) to D:\Cyborg Test City\prototypes\tower-collapse\captures\timings.json
+ALLDONE

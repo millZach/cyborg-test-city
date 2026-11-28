@@ -1,0 +1,284 @@
+{
+  "note": "An earlier pass, kept for one comparison only: the same page, the same hour, on the solver vendored from Small Magic (three-avbd 0.4.0-rc, upstream commit cd3ce90, with Small Magic's heap-sort kernel) and on three-avbd 0.3.0 from npm. This was before the solver was warmed at load, so both sets carry a 50 to 67 ms frame at the cut; compare the two with each other, not with timings.json.",
+  "sets": {
+    "vendored-0.4.0-rc": {
+      "when": "2026-11-28T02:06:44.612Z",
+      "mode": "headless",
+      "uncapped": false,
+      "solver": "three-avbd 0.4.0-rc (vendored from Small Magic)",
+      "detail": 1,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 717,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 50,
+          "over20msShare": 0.0042,
+          "cpuWorkMedianMs": 3.1,
+          "cpuWorkP95Ms": 4.4,
+          "cpuWorkWorstMs": 27.7,
+          "physicsGpuMedianMs": 5.4,
+          "physicsGpuP95Ms": 6.41,
+          "physicsGpuWorstMs": 8.92,
+          "physicsSamples": 238,
+          "peakLoose": 2867,
+          "looseAtEnd": 84,
+          "frozenAtEnd": 2783,
+          "weldsBroken": 4953,
+          "crushed": 1168,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4902,
+          "contacts": {
+            "tailBodies": 0,
+            "pairs": 225,
+            "contacts": 348,
+            "manifolds": 181,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 7
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false
+          },
+          "timestampQuery": true,
+          "hitches": [
+            [
+              0.1,
+              50
+            ],
+            [
+              0.17,
+              33.4
+            ],
+            [
+              0.25,
+              33.2
+            ]
+          ],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 720,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 33.4,
+          "over20msShare": 0.0014,
+          "cpuWorkMedianMs": 2.6,
+          "cpuWorkP95Ms": 4.4,
+          "cpuWorkWorstMs": 11.9,
+          "physicsGpuMedianMs": 2.8,
+          "physicsGpuP95Ms": 4.41,
+          "physicsGpuWorstMs": 5.42,
+          "physicsSamples": 238,
+          "peakLoose": 2820,
+          "looseAtEnd": 610,
+          "frozenAtEnd": 2257,
+          "weldsBroken": 5036,
+          "crushed": 1161,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4924,
+          "contacts": {
+            "tailBodies": 0,
+            "pairs": 1435,
+            "contacts": 2438,
+            "manifolds": 1238,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 7
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false
+          },
+          "timestampQuery": true,
+          "hitches": [
+            [
+              0.18,
+              33.4
+            ]
+          ],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    },
+    "npm-0.3.0": {
+      "when": "2026-11-28T02:08:52.353Z",
+      "mode": "headless",
+      "uncapped": false,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 1,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 716,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 66.7,
+          "over20msShare": 0.0042,
+          "cpuWorkMedianMs": 2.9,
+          "cpuWorkP95Ms": 4.3,
+          "cpuWorkWorstMs": 24.5,
+          "physicsGpuMedianMs": 4.64,
+          "physicsGpuP95Ms": 5.65,
+          "physicsGpuWorstMs": 6.35,
+          "physicsSamples": 237,
+          "peakLoose": 2867,
+          "looseAtEnd": 147,
+          "frozenAtEnd": 2720,
+          "weldsBroken": 4943,
+          "crushed": 1168,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4900,
+          "contacts": {
+            "pairs": 330,
+            "contacts": 563,
+            "manifolds": 280,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 8
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false
+          },
+          "timestampQuery": true,
+          "hitches": [
+            [
+              0.12,
+              66.7
+            ],
+            [
+              0.18,
+              33.3
+            ],
+            [
+              0.25,
+              33.4
+            ]
+          ],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.6,
+          "cpuWorkP95Ms": 4.4,
+          "cpuWorkWorstMs": 8.3,
+          "physicsGpuMedianMs": 2.64,
+          "physicsGpuP95Ms": 4.15,
+          "physicsGpuWorstMs": 4.41,
+          "physicsSamples": 240,
+          "peakLoose": 2814,
+          "looseAtEnd": 542,
+          "frozenAtEnd": 2325,
+          "weldsBroken": 5108,
+          "crushed": 1185,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4910,
+          "contacts": {
+            "pairs": 1274,
+            "contacts": 2252,
+            "manifolds": 1103,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 8
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    }
+  }
+}

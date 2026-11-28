@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Test Article 07 - tower collapse (prototype)</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #1a1611; overflow: hidden; }
+      #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+      #hud {
+        position: fixed; left: 10px; top: 8px; margin: 0; padding: 7px 10px; white-space: pre;
+        font: 12px/1.45 Consolas, "Cascadia Mono", Menlo, monospace; color: #f2ead9;
+        background: rgba(18, 15, 11, 0.62); border: 1px solid rgba(242, 234, 217, 0.18); border-radius: 3px;
+        pointer-events: none; letter-spacing: 0.01em;
+      }
+      #bar { position: fixed; left: 10px; bottom: 10px; display: flex; gap: 6px; }
+      #bar button {
+        font: 12px/1 Consolas, "Cascadia Mono", Menlo, monospace; color: #f2ead9; background: rgba(18, 15, 11, 0.7);
+        border: 1px solid rgba(242, 234, 217, 0.3); border-radius: 3px; padding: 8px 10px; cursor: pointer;
+      }
+      #bar button:hover { background: rgba(120, 60, 20, 0.8); }
+      body.film #bar, body.bare #bar, body.bare #hud { display: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <pre id="hud">starting...</pre>
+    <div id="bar">
+      <button data-do="1">1  Cut every ground-floor column</button>
+      <button data-do="2">2  Cut the east side</button>
+      <button data-do="reset">R  Reset</button>
+      <button data-do="dust">D  Dust on/off</button>
+      <button data-do="cam">C  Camera</button>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

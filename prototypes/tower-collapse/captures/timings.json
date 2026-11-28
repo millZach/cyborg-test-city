@@ -1,0 +1,823 @@
+{
+  "note": "Frame times are requestAnimationFrame intervals, so a frame cannot read faster than the display refresh unless the set is marked uncapped. physicsGpu* is one solver step timed on the GPU by timestamp queries; cpuWork* is the page's own work in a frame (script only).",
+  "sets": {
+    "headless": {
+      "when": "2026-11-28T03:00:13.893Z",
+      "mode": "headless",
+      "uncapped": false,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 1,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.8,
+          "cpuWorkP95Ms": 4.1,
+          "cpuWorkWorstMs": 24.3,
+          "physicsGpuMedianMs": 4.59,
+          "physicsGpuP95Ms": 5.32,
+          "physicsGpuWorstMs": 5.71,
+          "physicsSamples": 240,
+          "peakLoose": 2867,
+          "looseAtEnd": 222,
+          "frozenAtEnd": 2645,
+          "weldsBroken": 4927,
+          "crushed": 1152,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4882,
+          "contacts": {
+            "pairs": 486,
+            "contacts": 805,
+            "manifolds": 408,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 9
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 17.3,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.5,
+          "cpuWorkP95Ms": 3.7,
+          "cpuWorkWorstMs": 9.9,
+          "physicsGpuMedianMs": 2.37,
+          "physicsGpuP95Ms": 3.87,
+          "physicsGpuWorstMs": 4.3,
+          "physicsSamples": 240,
+          "peakLoose": 2811,
+          "looseAtEnd": 340,
+          "frozenAtEnd": 2527,
+          "weldsBroken": 5003,
+          "crushed": 1175,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4876,
+          "contacts": {
+            "pairs": 774,
+            "contacts": 1318,
+            "manifolds": 678,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 8
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 1,
+          "dust": false,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 1.6,
+          "cpuWorkP95Ms": 2.3,
+          "cpuWorkWorstMs": 19.5,
+          "physicsGpuMedianMs": 4.67,
+          "physicsGpuP95Ms": 5.2,
+          "physicsGpuWorstMs": 5.61,
+          "physicsSamples": 240,
+          "peakLoose": 2867,
+          "looseAtEnd": 111,
+          "frozenAtEnd": 2756,
+          "weldsBroken": 4930,
+          "crushed": 1170,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 0,
+          "contacts": {
+            "pairs": 278,
+            "contacts": 428,
+            "manifolds": 228,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 11
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": false,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 1.6,
+          "cpuWorkP95Ms": 2.5,
+          "cpuWorkWorstMs": 8.8,
+          "physicsGpuMedianMs": 2.62,
+          "physicsGpuP95Ms": 3.76,
+          "physicsGpuWorstMs": 4,
+          "physicsSamples": 240,
+          "peakLoose": 2805,
+          "looseAtEnd": 565,
+          "frozenAtEnd": 2302,
+          "weldsBroken": 4989,
+          "crushed": 1165,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 0,
+          "contacts": {
+            "pairs": 1265,
+            "contacts": 2263,
+            "manifolds": 1095,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 9
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    },
+    "detail0": {
+      "when": "2026-11-28T03:00:53.630Z",
+      "mode": "headless",
+      "uncapped": false,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 0,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 0,
+          "pieces": 1631,
+          "bodies": 1079,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.8,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.9,
+          "cpuWorkP95Ms": 4.1,
+          "cpuWorkWorstMs": 17.3,
+          "physicsGpuMedianMs": 2.51,
+          "physicsGpuP95Ms": 3.27,
+          "physicsGpuWorstMs": 3.61,
+          "physicsSamples": 240,
+          "peakLoose": 1079,
+          "looseAtEnd": 55,
+          "frozenAtEnd": 1024,
+          "weldsBroken": 2424,
+          "crushed": 525,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4617,
+          "contacts": {
+            "pairs": 117,
+            "contacts": 175,
+            "manifolds": 100,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 7
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": true,
+          "detail": 0,
+          "pieces": 1631,
+          "bodies": 1079,
+          "seconds": 12,
+          "frames": 720,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.2,
+          "cpuWorkP95Ms": 3.8,
+          "cpuWorkWorstMs": 6.7,
+          "physicsGpuMedianMs": 1.62,
+          "physicsGpuP95Ms": 2.43,
+          "physicsGpuWorstMs": 2.92,
+          "physicsSamples": 239,
+          "peakLoose": 1052,
+          "looseAtEnd": 90,
+          "frozenAtEnd": 989,
+          "weldsBroken": 2457,
+          "crushed": 528,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4445,
+          "contacts": {
+            "pairs": 201,
+            "contacts": 344,
+            "manifolds": 178,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 5
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    },
+    "detail2": {
+      "when": "2026-11-28T03:01:34.476Z",
+      "mode": "headless",
+      "uncapped": false,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 2,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 2,
+          "pieces": 8391,
+          "bodies": 7287,
+          "seconds": 12,
+          "frames": 720,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 33.2,
+          "over20msShare": 0.0014,
+          "cpuWorkMedianMs": 3.2,
+          "cpuWorkP95Ms": 4.5,
+          "cpuWorkWorstMs": 42.2,
+          "physicsGpuMedianMs": 4.71,
+          "physicsGpuP95Ms": 5.68,
+          "physicsGpuWorstMs": 6.26,
+          "physicsSamples": 240,
+          "peakLoose": 7287,
+          "looseAtEnd": 23,
+          "frozenAtEnd": 7264,
+          "weldsBroken": 12788,
+          "crushed": 2433,
+          "glassBroken": 1104,
+          "dustPuffsAtEnd": 4941,
+          "contacts": {
+            "pairs": 91,
+            "contacts": 126,
+            "manifolds": 77,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 5
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [
+            [
+              0.87,
+              33.2
+            ]
+          ],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": true,
+          "detail": 2,
+          "pieces": 8391,
+          "bodies": 7287,
+          "seconds": 12,
+          "frames": 720,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.9,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.9,
+          "cpuWorkP95Ms": 4.4,
+          "cpuWorkWorstMs": 15.6,
+          "physicsGpuMedianMs": 2.77,
+          "physicsGpuP95Ms": 4.06,
+          "physicsGpuWorstMs": 4.21,
+          "physicsSamples": 239,
+          "peakLoose": 7205,
+          "looseAtEnd": 1957,
+          "frozenAtEnd": 5330,
+          "weldsBroken": 13128,
+          "crushed": 2257,
+          "glassBroken": 1104,
+          "dustPuffsAtEnd": 4981,
+          "contacts": {
+            "pairs": 5221,
+            "contacts": 8498,
+            "manifolds": 4473,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 9
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    },
+    "headless-uncapped": {
+      "when": "2026-11-28T03:02:14.953Z",
+      "mode": "headless",
+      "uncapped": true,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 1,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 3658,
+          "medianMs": 2.7,
+          "p95Ms": 8.5,
+          "worstMs": 19.5,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.3,
+          "cpuWorkP95Ms": 8,
+          "cpuWorkWorstMs": 18.5,
+          "physicsGpuMedianMs": 5.88,
+          "physicsGpuP95Ms": 7.43,
+          "physicsGpuWorstMs": 8.48,
+          "physicsSamples": 126,
+          "peakLoose": 2867,
+          "looseAtEnd": 50,
+          "frozenAtEnd": 2817,
+          "weldsBroken": 4980,
+          "crushed": 1172,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4437,
+          "contacts": {
+            "pairs": 128,
+            "contacts": 189,
+            "manifolds": 104,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 7
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        },
+        {
+          "trigger": 1,
+          "dust": false,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 5987,
+          "medianMs": 1.4,
+          "p95Ms": 5.8,
+          "worstMs": 25.6,
+          "over20msShare": 0.0002,
+          "cpuWorkMedianMs": 1.1,
+          "cpuWorkP95Ms": 5.3,
+          "cpuWorkWorstMs": 26.5,
+          "physicsGpuMedianMs": 5.95,
+          "physicsGpuP95Ms": 7.41,
+          "physicsGpuWorstMs": 8.38,
+          "physicsSamples": 188,
+          "peakLoose": 2867,
+          "looseAtEnd": 70,
+          "frozenAtEnd": 2797,
+          "weldsBroken": 4945,
+          "crushed": 1172,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 0,
+          "contacts": {
+            "pairs": 190,
+            "contacts": 329,
+            "manifolds": 165,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 7
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [
+            [
+              0.12,
+              25.6
+            ]
+          ],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    },
+    "detail2-uncapped": {
+      "when": "2026-11-28T03:02:39.636Z",
+      "mode": "headless",
+      "uncapped": true,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 2,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 2,
+          "pieces": 8391,
+          "bodies": 7287,
+          "seconds": 12,
+          "frames": 2936,
+          "medianMs": 3.1,
+          "p95Ms": 10.4,
+          "worstMs": 19.5,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.7,
+          "cpuWorkP95Ms": 9.8,
+          "cpuWorkWorstMs": 33.2,
+          "physicsGpuMedianMs": 5.26,
+          "physicsGpuP95Ms": 8.28,
+          "physicsGpuWorstMs": 8.99,
+          "physicsSamples": 126,
+          "peakLoose": 7287,
+          "looseAtEnd": 30,
+          "frozenAtEnd": 7257,
+          "weldsBroken": 12882,
+          "crushed": 2493,
+          "glassBroken": 1104,
+          "dustPuffsAtEnd": 4928,
+          "contacts": {
+            "pairs": 89,
+            "contacts": 131,
+            "manifolds": 75,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 5
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1280,
+            720,
+            1
+          ]
+        }
+      ]
+    },
+    "windowed": {
+      "when": "2026-11-28T03:03:38.347Z",
+      "mode": "windowed",
+      "uncapped": false,
+      "solver": "three-avbd 0.3.0 (npm)",
+      "detail": 1,
+      "seconds": 12,
+      "size": [
+        1280,
+        720
+      ],
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "runs": [
+        {
+          "trigger": 1,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 17.1,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.8,
+          "cpuWorkP95Ms": 3.6,
+          "cpuWorkWorstMs": 19.3,
+          "physicsGpuMedianMs": 4.47,
+          "physicsGpuP95Ms": 5.27,
+          "physicsGpuWorstMs": 5.55,
+          "physicsSamples": 240,
+          "peakLoose": 2867,
+          "looseAtEnd": 112,
+          "frozenAtEnd": 2755,
+          "weldsBroken": 4944,
+          "crushed": 1162,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4900,
+          "contacts": {
+            "pairs": 285,
+            "contacts": 447,
+            "manifolds": 254,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 8
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1256,
+            671,
+            1
+          ]
+        },
+        {
+          "trigger": 2,
+          "dust": true,
+          "detail": 1,
+          "pieces": 3419,
+          "bodies": 2867,
+          "seconds": 12,
+          "frames": 721,
+          "medianMs": 16.7,
+          "p95Ms": 16.8,
+          "worstMs": 16.8,
+          "over20msShare": 0,
+          "cpuWorkMedianMs": 2.4,
+          "cpuWorkP95Ms": 3.3,
+          "cpuWorkWorstMs": 10,
+          "physicsGpuMedianMs": 2.6,
+          "physicsGpuP95Ms": 3.51,
+          "physicsGpuWorstMs": 3.89,
+          "physicsSamples": 240,
+          "peakLoose": 2813,
+          "looseAtEnd": 614,
+          "frozenAtEnd": 2253,
+          "weldsBroken": 5013,
+          "crushed": 1155,
+          "glassBroken": 552,
+          "dustPuffsAtEnd": 4909,
+          "contacts": {
+            "pairs": 1369,
+            "contacts": 2373,
+            "manifolds": 1178,
+            "overflow": 0,
+            "clashes": 0,
+            "colors": 8
+          },
+          "adapter": {
+            "vendor": "nvidia",
+            "architecture": "blackwell",
+            "device": "",
+            "description": "",
+            "fallback": false,
+            "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+          },
+          "timestampQuery": true,
+          "hitches": [],
+          "gpuErrors": [],
+          "pageWentHidden": false,
+          "viewport": [
+            1256,
+            671,
+            1
+          ]
+        }
+      ]
+    }
+  }
+}

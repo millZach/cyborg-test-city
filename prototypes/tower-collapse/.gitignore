@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.edge-profile*/
+captures/_frames/
+tools/_scratch/
+*.tmp
