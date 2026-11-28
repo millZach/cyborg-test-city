@@ -47,7 +47,7 @@ The commands, from the repo root (`README.md` says what each writes and how to r
 | `npm run fly:time` | The same route free-running, nothing captured, into `captures/fly-timings.json`. |
 | `npm run fly:plan` | Where the route goes, with no browser and no GPU. Run it after changing the route or the flight's numbers, before filming. |
 
-The tools serve the page themselves on ports 5341 to 5344 (the flight tools on 5350 to 5352) and write every process ID they start to `captures/pids.log`. The flight tools wait while another Edge with a debugging port is running.
+The tools serve the page themselves on ports 5341 to 5344 (the flight tools on 5350 to 5353) and write every process ID they start to `captures/pids.log`. The flight tools wait while another Edge with a debugging port is running.
 
 ## Merge bar
 

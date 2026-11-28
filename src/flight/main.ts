@@ -135,6 +135,8 @@ async function start(): Promise<void> {
   const looking = () => !opt.lock || locked();
   let wantFire = false;
   let fireIn = 0;
+  /** Why the browser would not lock the pointer, each time it would not (for the tools). */
+  const lockRefused: string[] = [];
   const reset = () => {
     world.reset();
     Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, buildingsDown: [] });
@@ -156,11 +158,17 @@ async function start(): Promise<void> {
     if (opt.lock && !locked()) {
       // (raw mouse movement where the browser has it, plain pointer lock where it has not; a window
       // without the keyboard focus is refused both, and the next click asks again)
-      const plain = () => Promise.resolve(canvas.requestPointerLock()).catch(() => {});
+      const refused = (e: unknown) => {
+        lockRefused.push(String((e as Error)?.name ?? e) + ': ' + String((e as Error)?.message ?? ''));
+      };
+      const plain = (e: unknown) => {
+        refused(e);
+        return Promise.resolve(canvas.requestPointerLock()).catch(refused);
+      };
       try {
         Promise.resolve(canvas.requestPointerLock({ unadjustedMovement: true })).catch(plain);
-      } catch {
-        plain();
+      } catch (e) {
+        plain(e);
       }
       return;
     }
@@ -297,7 +305,7 @@ async function start(): Promise<void> {
     state: () => ({
       time: r2(state.time), pos: state.pos.map(r2), vel: state.vel.map(r2), speed: r2(length(state.vel)), mode: state.mode, landing: state.landing, brace: state.brace,
       boost: { phase: state.boost.phase, charge: r2(state.boost.charge) }, look: { yaw: +look.yaw.toFixed(4), pitch: +look.pitch.toFixed(4) },
-      camera: { eye: view.eye.map(r2), distance: r2(view.distance), fov: r2(view.fov) }, locked: locked(), held: [...held],
+      camera: { eye: view.eye.map(r2), distance: r2(view.distance), fov: r2(view.fov) }, locked: locked(), lockRefused: lockRefused.slice(-4), held: [...held],
       stats: world.stats(), tally: { ...tally, log: tally.log.slice(-30) }, errors, fps: frames.length > 1 ? r2(1000 / (frames.reduce((a, b) => a + b, 0) / frames.length)) : 0,
     }),
     filmStep,

@@ -9,7 +9,11 @@
 //   node tools/fly.mjs plan     no browser and no GPU: where the route takes her through a stand-in for the district
 //                               (what she hits, where she slams, what the blasts land on). For changing the route.
 //   node tools/fly.mjs look --at 3,8.5,12     stills of the route at those seconds into captures/stills/fly-*.jpg (headless)
+//   node tools/fly.mjs lock     the page as a player has it: takes the keyboard focus and the real mouse pointer for about
+//                               three seconds to check that a click locks the pointer and the locked mouse turns her view
 //
+// film, time and look play with ?lock=0 and the mouse three times as quick: a window without the keyboard focus is
+// refused pointer lock, they do not take the focus, and without the lock the mouse has only the window's width to move in.
 // One GPU job at a time on the machine: before it starts a browser this waits, checking every 30 s, while any other
 // Edge started with --remote-debugging-port is running. Every process it starts is in captures/pids.log.
 import { spawn, spawnSync } from 'node:child_process';
@@ -311,11 +315,72 @@ async function look() {
   process.exit(0);
 }
 
+/**
+ * The page as a player has it, pointer lock and all. Pointer lock needs the window to have the
+ * keyboard focus, so this takes it (and the real mouse pointer) for about three seconds: the
+ * one check here that reaches outside its own window.
+ */
+async function lock() {
+  needMemory();
+  await gpuTurn();
+  const server = await serve(Number(flag('port', 5353)));
+  const page = await launch({ headless: false, width: 1280, height: 720 });
+  let ok = true;
+  const say = (pass, text) => {
+    ok = ok && pass;
+    console.log(`${pass ? 'ok  ' : 'FAIL'} ${text}`);
+  };
+  try {
+    await open(page, `${server.url}fly.html`);
+    await page.until('window.__fly.load.flowingMs', 120, 50);
+    const viewport = await page.evaluate('[innerWidth, innerHeight]');
+    const hand = hands(page, viewport[0], viewport[1]);
+    await hand.move(0, 0);
+    await page.evaluate(`(window.__moves = [], document.addEventListener('mousemove', (e) => window.__moves.push(e.movementX)), 1)`);
+    const t0 = Date.now();
+    const front = spawnSync('powershell', ['-NoProfile', '-Command', `(New-Object -ComObject WScript.Shell).AppActivate(${page.pid})`]).stdout?.toString().trim();
+    // (the window to the front, then the page itself: a new window's focus is in its address bar)
+    await page.send('Page.bringToFront');
+    await sleep(300);
+    say(front === 'True', `the window was brought to the front (AppActivate said ${front})`);
+    await hand.click();
+    await sleep(400);
+    let s = await page.evaluate('window.__fly.state()');
+    say(s.locked, `a click on the page takes the pointer (pointer lock ${s.locked ? 'on' : 'refused: ' + s.lockRefused.join(' | ')})`);
+    say(s.tally.blasts === 0, 'that first click fires nothing');
+    // further than the window is wide, one way: only a locked pointer can turn this far
+    const before = s.look.yaw;
+    for (let k = 0; k < 40; k++) await hand.move(50, 0);
+    await sleep(200);
+    s = await page.evaluate('window.__fly.state()');
+    const seen = await page.evaluate('window.__moves.reduce((a, b) => a + b, 0)');
+    say(Math.abs(before - s.look.yaw - 2000 * 0.0022) < 0.02, `2000 px of mouse to the right turned her view ${(((before - s.look.yaw) * 180) / Math.PI).toFixed(0)} degrees right (the page saw ${seen} px; ${((2000 * 0.0022 * 180) / Math.PI).toFixed(0)} degrees is what 2000 px should give)`);
+    await hand.key('Space', true);
+    await sleep(500);
+    await hand.key('Space', false);
+    await hand.click();
+    await sleep(300);
+    s = await page.evaluate('window.__fly.state()');
+    say(s.mode === 'flying' && s.pos[2] > 3, `Space lifts her off (${s.mode}, ${s.pos[2].toFixed(1)} m up)`);
+    say(s.tally.blasts === 1, `a click with the pointer locked fires a blast (${s.tally.blasts})`);
+    console.log(`the focus was held for ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  } catch (e) {
+    ok = false;
+    console.log('FAILED:', e.message);
+  }
+  const problems = page.problems();
+  if (problems.length) console.log('page problems:\n' + problems.slice(0, 8).join('\n'));
+  await page.close();
+  await server.close();
+  process.exit(ok ? 0 : 1);
+}
+
 if (mode === 'plan') await plan();
 else if (mode === 'film') await film();
 else if (mode === 'time') await time();
 else if (mode === 'look') await look();
+else if (mode === 'lock') await lock();
 else {
-  console.log('usage: node tools/fly.mjs film | time | plan | look --at 3,8.5   (see the top of the file)');
+  console.log('usage: node tools/fly.mjs film | time | plan | look --at 3,8.5 | lock   (see the top of the file)');
   process.exit(2);
 }
