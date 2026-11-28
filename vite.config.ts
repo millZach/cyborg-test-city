@@ -5,6 +5,8 @@ import { defineConfig } from 'vitest/config';
 // (the district on its own, with a free camera and keys that fire each damage call) and
 // fly.html (the pilot flown through the district from a chase camera).
 export default defineConfig({
+  // Relative paths, so the built pages work from any folder: GitHub Pages serves them under /cyborg-test-city/.
+  base: './',
   server: { host: '127.0.0.1', port: 5340, strictPort: true },
   build: {
     target: 'esnext',

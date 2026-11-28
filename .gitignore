@@ -9,6 +9,10 @@ captures/stills/
 captures/*.mp4
 captures/*.log
 
+# The character file. Its animation clips are Mixamo's, so it is kept out of the repository and copied into the
+# published game at deploy time from a private repository (.github/workflows/pages.yml). Put a copy here to run locally.
+public/character/*.glb
+
 # Agent run files (briefs, results)
 .zstack/
 

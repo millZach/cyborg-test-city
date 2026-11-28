@@ -1,0 +1,46 @@
+# Publish the game to GitHub Pages on every push to main.
+# The character file is not in this repository (its animation clips are Mixamo's), so the job copies it
+# from a private repository with a read-only deploy key before building.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: millZach/cyborg-test-city-assets
+          ssh-key: ${{ secrets.ASSETS_DEPLOY_KEY }}
+          path: private-assets
+      - run: mkdir -p public/character && cp private-assets/pilot.glb public/character/pilot.glb
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
