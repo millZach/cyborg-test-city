@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-28T06:52:23.009Z",
+  "when": "2026-11-28T06:59:07.945Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -51,14 +51,14 @@
       "bodies": 12363,
       "panes": 3892,
       "fixed": 10210,
-      "loose": 1434,
-      "frozen": 349,
-      "carried": 125,
-      "gone": 245,
+      "loose": 1426,
+      "frozen": 378,
+      "carried": 134,
+      "gone": 215,
       "looseCap": 3000,
-      "peakLoose": 1523,
+      "peakLoose": 1502,
       "glassBroken": 1170,
-      "damage": 8862863,
+      "damage": 8854696,
       "value": 39099952,
       "buildingsDown": 0,
       "blocks": 1,
@@ -83,7 +83,7 @@
         "10.38 ram at 90 m/s into building 27",
         "14.02 slam at 76 m/s, shock radius 12.9 m",
         "14.82 takeoff",
-        "15.72 blast at 60,48,30: 138 pieces, 71 panes",
+        "15.72 blast at 60,48,30: 138 pieces, 67 panes",
         "16.08 blast at 60,64,36: 178 pieces, 65 panes"
       ]
     },
