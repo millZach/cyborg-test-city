@@ -45,6 +45,21 @@ export const TUNING = {
   breaksPerRead: 48,
 };
 
+/** Cars: what sets one off, and what it does when it goes up. */
+export const CAR = {
+  /** Its own blast: radius (m) and power. Small: it takes out a shopfront, not a building. */
+  blast: 3.2,
+  power: 0.6,
+  /** Cars within this of one that goes up are set off (m), after between these many seconds. */
+  chain: 5.5,
+  chainAfter: [0.18, 0.5],
+  /** It is thrown up at between these speeds (m/s). */
+  toss: [5.5, 8.5],
+  /** Seconds the wreck burns, and seconds between its licks of flame. */
+  burns: [5, 8],
+  lick: 0.12,
+};
+
 const DT = 1 / 60;
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 type Cause = WorldEvents['glassBroken']['cause'];
@@ -98,6 +113,13 @@ export class DistrictWorld implements World {
   private readonly queued: Uint8Array;
   /** When each piece was last shoved (world time). */
   private readonly shoved: Float64Array;
+  /** Cars, by prop: the props that are cars, when each is due to go up (Infinity: not set off), whether another car set it off, and whether it has gone. */
+  private readonly cars: number[];
+  private readonly fuse: Float64Array;
+  private readonly chained: Uint8Array;
+  private readonly burnt: Uint8Array;
+  /** Wrecks burning now: the car's piece, when it stops, when it next gives off flame. */
+  private burning: { id: number; until: number; next: number }[] = [];
   private releases: Release[] = [];
   private glassQueue: { t: number; pane: number; cause: Cause; push: Vec3 }[] = [];
   private readonly blocks: (BlockRun | null)[] = new Array(MAX_BLOCKS).fill(null);
@@ -106,7 +128,7 @@ export class DistrictWorld implements World {
   private readonly fallAt: Float64Array;
   private readonly down: Uint8Array;
   private readonly touched = new Set<number>();
-  private readonly listeners: { [K in keyof WorldEvents]: Set<(e: WorldEvents[K]) => void> } = { pieceDestroyed: new Set(), storeyFailed: new Set(), buildingDown: new Set(), glassBroken: new Set() };
+  private readonly listeners: { [K in keyof WorldEvents]: Set<(e: WorldEvents[K]) => void> } = { pieceDestroyed: new Set(), storeyFailed: new Set(), buildingDown: new Set(), glassBroken: new Set(), carExploded: new Set() };
   private damage = 0;
   private glassBroken = 0;
   private stepIndex = 0;
@@ -158,6 +180,10 @@ export class DistrictWorld implements World {
     }
     this.queued = new Uint8Array(this.pieces.length);
     this.shoved = new Float64Array(this.pieces.length).fill(-Infinity);
+    this.cars = district.props.map((p, k) => (p.type === 'car' ? k : -1)).filter((k) => k >= 0);
+    this.fuse = new Float64Array(district.props.length).fill(Infinity);
+    this.chained = new Uint8Array(district.props.length);
+    this.burnt = new Uint8Array(district.props.length);
     this.waveAt = new Float64Array(district.buildings.length).fill(Infinity);
     this.fallAt = new Float64Array(district.buildings.length).fill(Infinity);
     this.down = new Uint8Array(district.buildings.length);
@@ -321,6 +347,72 @@ export class DistrictWorld implements World {
   }
 
   // ------------------------------------------------------------------------------------------
+  // Cars
+  // ------------------------------------------------------------------------------------------
+
+  /** Where a car is now: as built, or where the solver last had it and moved on from there. */
+  private carAt(id: number): Vec3 {
+    return this.bodies.state[id] === State.Loose ? this.bodies.estimate(id) : this.where(id);
+  }
+
+  /** Car prop `k` is set off: it goes up `after` seconds from now (sooner, if it was already due later). */
+  private ignite(k: number, after: number, chain = false): void {
+    if (this.burnt[k]) return;
+    const due = this.time + after;
+    if (due >= this.fuse[k]) return;
+    this.fuse[k] = due;
+    this.chained[k] = chain ? 1 : 0;
+  }
+
+  /** A piece a damage call has reached: if it is a car, it is set off. */
+  private touchCar(p: Piece, after: number): void {
+    if (p.kind === Kind.Car && p.prop >= 0) this.ignite(p.prop, after);
+  }
+
+  /** Car prop `k` goes up: thrown, burnt out, a small blast of its own, fire, and the cars beside it set off. */
+  private explode(k: number): void {
+    const id = this.district.props[k].pieces[0];
+    const state = this.bodies.state[id];
+    this.fuse[k] = Infinity;
+    if (this.burnt[k] || state === State.Gone || state === State.Carried) return;
+    this.burnt[k] = 1;
+    const p = this.pieces[id];
+    const at = this.carAt(id);
+    const now = this.time;
+    this.meshes.setCarBurnt(id, true);
+    const v: Vec3 = [rand(-3, 3), rand(-3, 3), rand(CAR.toss[0], CAR.toss[1])];
+    const w: Vec3 = [rand(-5, 5), rand(-5, 5), rand(-2, 2)];
+    if (state === State.Loose) {
+      this.bodies.place(id, at, this.bodies.rot.subarray(4 * id, 4 * id + 4));
+      this.bodies.rewrite([id], () => ({ v, w }));
+    } else this.release(id, 'loose', v, w);
+    // what stands and lies beside it, and the glass round about
+    this.blast([at[0], at[1], Math.max(0.8, at[2])], CAR.blast, CAR.power);
+    this.effects.fireball(at, now);
+    if (at[2] < 3) this.view.addCrater(at[0], at[1], 2.4);
+    for (const j of this.cars) {
+      if (this.burnt[j]) continue;
+      const c = this.carAt(this.district.props[j].pieces[0]);
+      if (Math.hypot(c[0] - at[0], c[1] - at[1], c[2] - at[2]) < CAR.chain) this.ignite(j, rand(CAR.chainAfter[0], CAR.chainAfter[1]), true);
+    }
+    this.burning.push({ id, until: now + rand(CAR.burns[0], CAR.burns[1]), next: now + CAR.lick });
+    this.emit('carExploded', { piece: id, value: p.value, at, chain: this.chained[k] === 1 });
+  }
+
+  /** The cars' clock: those whose time has come go up, and the wrecks burn. */
+  private stepCars(): void {
+    const now = this.time;
+    for (const k of this.cars) if (now >= this.fuse[k]) this.explode(k);
+    if (!this.burning.length) return;
+    this.burning = this.burning.filter((b) => now < b.until && this.bodies.state[b.id] !== State.Gone);
+    for (const b of this.burning) {
+      if (now < b.next) continue;
+      b.next = now + CAR.lick;
+      this.effects.flame(this.carAt(b.id), Math.min(1, (b.until - now) / 2));
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------
   // Glass
   // ------------------------------------------------------------------------------------------
 
@@ -394,6 +486,7 @@ export class DistrictWorld implements World {
       // what stands just outside the radius is left damaged: the hole's edge is ragged, not cut
       if (d > radius && d < radius * 1.3 && state === State.Fixed && p.prop < 0 && scarred.length < 36) scarred.push(id);
       if (d > radius) continue;
+      this.touchCar(p, 0.06 + 0.2 * (d / radius));
       const dir = normalize([c[0] - at[0], c[1] - at[1], c[2] - at[2] + 0.01]);
       const fall = 1 - 0.7 * (d / radius);
       const speed = (14 * power * fall) / Math.sqrt(1 + p.mass / 3);
@@ -449,6 +542,7 @@ export class DistrictWorld implements World {
       // what stands just beside the path is left damaged: the hole's edge is ragged, not cut
       if (d > radius && d < radius + 1.1 && state === State.Fixed && p.prop < 0 && scarred.length < 24) scarred.push(id);
       if (d > radius) continue;
+      this.touchCar(p, 0);
       // pushed along the path, and a little out of its way
       const out = normalize([c[0] - on[0] + rand(-0.3, 0.3), c[1] - on[1] + rand(-0.3, 0.3), c[2] - on[2] + rand(-0.3, 0.3)]);
       const push = (speed * rand(0.22, 0.4)) / Math.sqrt(1 + p.mass / 2);
@@ -472,7 +566,16 @@ export class DistrictWorld implements World {
     bodies.scar(scarred);
     let glass = 0;
     for (const p of this.panes) {
-      if (!this.paneAlive[p.id] || segmentDistance(p.pos, from, to).d > radius * 1.6 + 0.8) continue;
+      if (!this.paneAlive[p.id]) continue;
+      const s = segmentDistance(p.pos, from, to);
+      // glass breaks a little wider than the hole, by its middle; and any pane the hole itself reaches goes,
+      // however wide the pane (a wide one clipped at its edge is otherwise left standing in the way)
+      if (s.d > radius * 1.6 + 0.8) {
+        if (s.d > radius + Math.max(p.size[0], p.size[1], p.size[2]) / 2) continue;
+        let far = 0;
+        for (let a = 0; a < 3; a++) far += Math.max(0, Math.abs(from[a] + (to[a] - from[a]) * s.t - p.pos[a]) - p.size[a] / 2) ** 2;
+        if (far > radius * radius) continue;
+      }
       this.breakPane(p.id, 'tube', [dir[0] * speed * 0.2, dir[1] * speed * 0.2, dir[2] * speed * 0.2]);
       glass++;
     }
@@ -508,8 +611,9 @@ export class DistrictWorld implements World {
         continue;
       }
       if (p.prop >= 0) {
-        // cars are lifted, out to 1.6 radii; posts, signs and masts go over inside the radius
+        // cars are lifted, out to 1.6 radii, and the nearest are set off; posts, signs and masts go over inside the radius
         const car = p.kind === Kind.Car;
+        if (car && flat < radius * 0.7) this.touchCar(p, 0.05 + flat / 40);
         if (!car && flat > radius) continue;
         const lift = car ? 7 * power * fall + 1 : 2.5 * power * fall;
         n += this.releaseProp(p.prop, () => [out[0] * (car ? 3 : 5) * fall + rand(-0.5, 0.5), out[1] * (car ? 3 : 5) * fall + rand(-0.5, 0.5), lift]);
@@ -550,6 +654,50 @@ export class DistrictWorld implements World {
       glass++;
     }
     return { pieces: 0, glass, buildings: [] };
+  }
+
+  beam(at: Vec3, dir: Vec3, depth: number, radius: number): DamageReport {
+    this.cause = 'beam';
+    const { bodies, pieces } = this;
+    const to: Vec3 = [at[0] + dir[0] * depth, at[1] + dir[1] * depth, at[2] + dir[2] * depth];
+    let n = 0;
+    const scarred: number[] = [];
+    for (let id = 0; id < pieces.length; id++) {
+      const state = bodies.state[id];
+      if (state === State.Gone || state === State.Carried) continue;
+      const p = pieces[id];
+      const c = state === State.Fixed ? p.pos : this.carAt(id);
+      if (Math.abs(c[0] - at[0]) > depth + radius + 8 || Math.abs(c[1] - at[1]) > depth + radius + 8) continue;
+      const s = segmentDistance(c, at, to);
+      const on: Vec3 = [at[0] + (to[0] - at[0]) * s.t, at[1] + (to[1] - at[1]) * s.t, at[2] + (to[2] - at[2]) * s.t];
+      const d = state === State.Fixed ? this.boxDistance(id, on) : s.d - Math.min(p.size[0], p.size[1], p.size[2]) / 2;
+      if (d > radius && d < radius + 0.8 && state === State.Fixed && p.prop < 0 && scarred.length < 8) scarred.push(id);
+      if (d > radius) continue;
+      if (p.kind === Kind.Car) {
+        this.touchCar(p, 0.12);
+        continue;
+      }
+      if (state === State.Loose) continue;
+      // cut out: it comes away from the cut and drops; the smallest are burnt off
+      const out = normalize([c[0] - on[0] + rand(-0.3, 0.3), c[1] - on[1] + rand(-0.3, 0.3), 0]);
+      const v: Vec3 = [out[0] * rand(0.3, 1.5) - dir[0], out[1] * rand(0.3, 1.5) - dir[1], rand(-1, 0)];
+      if (state === State.Fixed && p.prop >= 0) n += this.releaseProp(p.prop, () => v);
+      else if (this.release(id, state !== State.Fixed ? 'loose' : p.mass < 1.2 ? 'gone' : 'chunk', v, [rand(-1.5, 1.5), rand(-1.5, 1.5), rand(-1, 1)])) n++;
+    }
+    bodies.scar(scarred);
+    let glass = 0;
+    for (const p of this.panes) {
+      if (!this.paneAlive[p.id] || segmentDistance(p.pos, at, to).d > radius * 1.2 + Math.max(p.size[0], p.size[1], p.size[2]) / 2) continue;
+      this.breakPane(p.id, 'beam', [dir[0] * 2, dir[1] * 2, dir[2] * 2]);
+      glass++;
+    }
+    this.effects.burn(at, dir, this.time);
+    this.cause = 'collapse';
+    return this.report(n, glass);
+  }
+
+  wash(at: Vec3, strength: number): void {
+    this.effects.wash(at, Math.max(0, Math.min(1, strength)));
   }
 
   shove(from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport {
@@ -938,6 +1086,7 @@ export class DistrictWorld implements World {
       if (now >= this.waveAt[b]) this.wave(b);
     }
     this.stepBlocks();
+    this.stepCars();
     this.settle();
     this.flush();
     const stepped = this.bodies.step(this.view.timestamps && this.stepIndex % 3 === 0);
@@ -1065,6 +1214,11 @@ export class DistrictWorld implements World {
     this.glassQueue = [];
     this.queued.fill(0);
     this.shoved.fill(-Infinity);
+    this.fuse.fill(Infinity);
+    this.chained.fill(0);
+    this.burnt.fill(0);
+    this.burning = [];
+    this.meshes.resetCars();
     this.waveAt.fill(Infinity);
     this.fallAt.fill(Infinity);
     this.down.fill(0);

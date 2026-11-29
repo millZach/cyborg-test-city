@@ -25,6 +25,10 @@
 // To go through a building, call `tube` along the way the player went. To fly through rubble
 // in the air, call `shove` every step with the stretch the player covered: it knocks loose
 // pieces aside, breaks nothing that stands, and says what momentum that took.
+//
+// Cars are full of fuel. A blast, a tube, a ground shock or a beam that reaches one sets it off:
+// it goes up a moment later (a small blast of its own, fire, the car thrown and left burnt out)
+// and sets off the cars beside it in turn. Nothing else in the district burns.
 
 import type * as THREE from 'three/webgpu';
 import type { District, MaterialName, Vec3 } from './types.ts';
@@ -119,7 +123,9 @@ export interface WorldEvents {
   /** Less than a quarter of the building still stands. Sent once per building per reset. */
   buildingDown: { building: number; number: string; value: number; at: Vec3 };
   /** A pane broke. `cause` is the call or rule that broke it. */
-  glassBroken: { pane: number; value: number; building: number; at: Vec3; cause: 'blast' | 'tube' | 'shock' | 'pressure' | 'collapse' };
+  glassBroken: { pane: number; value: number; building: number; at: Vec3; cause: 'blast' | 'tube' | 'shock' | 'pressure' | 'beam' | 'collapse' };
+  /** A car went up. `piece` is the car's piece id; `chain` is true when another car set it off. */
+  carExploded: { piece: number; value: number; at: Vec3; chain: boolean };
 }
 
 export interface World {
@@ -163,6 +169,21 @@ export interface World {
    * the source takes to come level with it, plus the time sound takes to cross to it.
    */
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
+
+  /**
+   * A cutting beam that strikes at `at`, coming along `dir` (unit), and cuts `depth` metres in:
+   * the pieces within `radius` of that stretch are cut out and drop (they are not thrown), the
+   * glass there breaks, a car it touches is set off, and where it struck is left with sparks and
+   * a scar that glows for a few seconds. On the ground it only scars. Call it a dozen times a
+   * second while the beam is held, with where the beam ends now.
+   */
+  beam(at: Vec3, dir: Vec3, depth: number, radius: number): DamageReport;
+
+  /**
+   * A jet blowing down on the ground at `at` (its z is ignored), `strength` 0 to 1: dust is
+   * lifted there and rolls outward. Drawn only: nothing is damaged. One puff a call.
+   */
+  wash(at: Vec3, strength: number): void;
 
   /**
    * A body that breaks nothing, flying from `from` to `to` at `velocity` (m/s) this step, a

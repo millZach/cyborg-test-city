@@ -44,6 +44,9 @@ export class PieceMeshes {
   private frame!: THREE.InstancedBufferAttribute;
   private link!: THREE.InstancedBufferAttribute;
   private paneDyn!: THREE.InstancedBufferAttribute;
+  /** Per car: its body, its paint, its heading, and 1 once it has burnt. Indexed as `carOf` says. */
+  private carDyn: THREE.InstancedBufferAttribute | null = null;
+  private readonly carOf = new Map<number, number>();
 
   constructor(renderer: THREE.WebGPURenderer, capacity: number) {
     this.capacity = capacity;
@@ -314,6 +317,20 @@ export class PieceMeshes {
     this.paneDyn.needsUpdate = true;
   }
 
+  /** Car piece `id` is drawn burnt out (or, `on` false, in its paint again). */
+  setCarBurnt(id: number, on: boolean): void {
+    const i = this.carOf.get(id);
+    if (i === undefined || !this.carDyn) return;
+    this.carDyn.array[4 * i + 3] = on ? 1 : 0;
+    this.carDyn.needsUpdate = true;
+  }
+
+  resetCars(): void {
+    if (!this.carDyn) return;
+    for (let i = 0; i < this.carDyn.count; i++) this.carDyn.array[4 * i + 3] = 0;
+    this.carDyn.needsUpdate = true;
+  }
+
   /** Cars: one solver body each (a box), drawn as a body, a cabin and four wheels. */
   attachCars(scene: THREE.Scene, district: District, bodies: Bodies): void {
     const cars = district.pieces.filter((p) => p.kind === Kind.Car);
@@ -351,7 +368,12 @@ export class PieceMeshes {
       o += src.count;
     }
     const inst = new Float32Array(cars.length * 4);
-    cars.forEach((c, i) => inst.set([bodies.body[c.id], c.tint, c.heading, 0], 4 * i));
+    cars.forEach((c, i) => {
+      inst.set([bodies.body[c.id], c.tint, c.heading, 0], 4 * i);
+      this.carOf.set(c.id, i);
+    });
+    this.carDyn = new THREE.InstancedBufferAttribute(inst, 4);
+    this.carDyn.setUsage(THREE.DynamicDrawUsage);
     const aCar: N = attribute('aCar', 'vec4');
     const aPart: N = attribute('aPart', 'float');
     const at = aCar.x.toInt().mul(BODY_FLOATS / 4);
@@ -370,14 +392,17 @@ export class PieceMeshes {
     const sill = smoothstep(-0.47, -0.4, vP.z);
     const body = mix(vec3(0.03, 0.03, 0.03), paint, sill);
     const glasshouse = mix(vec3(0.03, 0.04, 0.05), paint, step(0.655, vP.z));
-    material.colorNode = select(vPart.lessThan(0.5), body, select(vPart.lessThan(1.5), glasshouse, vec3(0.025, 0.025, 0.027)));
-    material.roughnessNode = select(vPart.greaterThan(1.5), float(0.9), float(0.35));
-    material.metalnessNode = select(vPart.greaterThan(1.5), float(0), float(0.25));
+    // (burnt out: paint, glass and tyres all gone to the same scorched black)
+    const vBurnt: N = varying(aCar.w);
+    const fresh = select(vPart.lessThan(0.5), body, select(vPart.lessThan(1.5), glasshouse, vec3(0.025, 0.025, 0.027)));
+    material.colorNode = mix(fresh, vec3(0.05, 0.044, 0.04), vBurnt.mul(0.88));
+    material.roughnessNode = mix(select(vPart.greaterThan(1.5), float(0.9), float(0.35)), float(0.95), vBurnt);
+    material.metalnessNode = select(vPart.greaterThan(1.5), float(0), float(0.25)).mul(float(1).sub(vBurnt));
     const geometry = new THREE.InstancedBufferGeometry();
     geometry.setIndex(index);
     geometry.setAttribute('position', new THREE.BufferAttribute(position, 3));
     geometry.setAttribute('aPart', new THREE.BufferAttribute(partCode, 1));
-    geometry.setAttribute('aCar', new THREE.InstancedBufferAttribute(inst, 4));
+    geometry.setAttribute('aCar', this.carDyn);
     geometry.instanceCount = cars.length;
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
