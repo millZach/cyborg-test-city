@@ -21,6 +21,7 @@ A browser game. You fly a cyborg through a purpose-built test city and break it,
 ## Read first
 
 - `CONTEXT.md` for the game's vocabulary, once it exists.
+- `src/world/api.ts` before writing code that touches the world. It is the whole interface between the district (buildings, damage, collapse) and everything else, with a comment on every call. `README.md` says what behind it is a rule and what is physics.
 - The tower prototype, on the tag `prototype/tower-collapse`, before touching how buildings stand, fail or are drawn. It proved a 20-storey, 3,419-piece collapse at 60 fps on a laptop and a phone, and its `README.md` and code record what worked: fixed pieces that cost nothing while standing, a support rule on the CPU, a falling section carried as one body, welds that take over once it comes apart. `git worktree add ../tower-proto prototype/tower-collapse` checks it out. On Zach's laptop a copy also sits in `prototypes/`, which git ignores.
 - On Zach's laptop, `D:\.zstack\cyborg-brainstorm\`, before a design-level change: `concepts.result.md` (the powers and how they combine, the taste rules), `tech-scout.result.md` (budgets, the realism ladder), `tower-spike.result.md` (what looks wrong in a collapse and the fixes, in order), `viral-teardown.result.md` (how the game will be shown).
 
@@ -31,9 +32,26 @@ A browser game. You fly a cyborg through a purpose-built test city and break it,
 - One GPU job at a time on a machine: one browser, one film or timing run.
 - Full test suites run on GitHub. On the laptop, run only the tests for the code you changed.
 
+The commands, from the repo root (`README.md` says what each writes and how to read it):
+
+| Command | What it proves |
+| --- | --- |
+| `npm run dev`, then http://127.0.0.1:5340/debug.html | The district on its own, by hand: keys 1 to 4 fire each damage call at what the camera looks at, R resets. `debug.html?scene=midblast` (or `tube`, `shock`, `wave`, `worst`, `stress`) runs a scripted scene with no input. |
+| `npm run play` | The harness played by real key presses in a real window: standing with the solver idle, each of the four damage keys, reset back to within a millimetre. `-- --headless` for no window. |
+| `npm run film` | The four clips (12 s, 1280 by 720, fixed steps) and a contact sheet each, in `captures/`. `-- --only midblast` for one. Look at the sheets. |
+| `npm run time` | The worst case (a 20-storey tower brought down at mid-height onto the rubble of an earlier collapse), free-running, into `captures/timings.json`. `-- --windowed` for a real window. It refuses any adapter but the NVIDIA one, and a run in which the solver stopped itself. |
+| `node tools/stills.mjs --name x --query "scene=midblast&dust=0" --at 2,6,12` | Stills at chosen times from any view, for looking at one thing closely. |
+| `npx vitest run tests/structure.test.ts` | One test file: the pure logic needs no GPU. |
+| `npm run dev`, then http://127.0.0.1:5340/fly.html | The test flight, by hand: click to take the mouse, W A S D, Space, C, Shift to boost, click to blast, R resets. |
+| `npm run fly:film` | The test flight along a fixed route (`tools/fly-route.mjs`) by real key, mouse and click events in a real window, fixed steps: `captures/fly.mp4`, `fly.sheet.jpg`, `fly.ram.sheet.jpg`. Look at the sheets. |
+| `npm run fly:time` | The same route free-running, nothing captured, into `captures/fly-timings.json`. |
+| `npm run fly:plan` | Where the route goes, with no browser and no GPU. Run it after changing the route or the flight's numbers, before filming. |
+
+The tools serve the page themselves on ports 5341 to 5344 (the flight tools on 5350 to 5353) and write every process ID they start to `captures/pids.log`. The flight tools wait while another Edge with a debugging port is running.
+
 ## Merge bar
 
-CI runs on GitHub, on pushes to `main` and on pull requests. Its runners have no GPU, so CI covers the typecheck, the unit tests of the pure logic (the support rules, the city generator) and the build. The GPU proof is the film and the timings from `tools/`, attached to the pull request. Name the CI jobs here when the workflow lands.
+CI runs on GitHub, on pushes to `main` and on pull requests. Its runners have no GPU, so CI covers the typecheck, the unit tests of the pure logic (the support rules, the city generator) and the build. The GPU proof is the film and the timings from `tools/`, attached to the pull request. The jobs, in `.github/workflows/ci.yml`, are `typecheck`, `unit-tests` and `build`; all three must pass.
 
 ## Agent skills
 

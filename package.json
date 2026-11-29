@@ -1,0 +1,32 @@
+{
+  "name": "cyborg-test-city",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A browser game: fly a cyborg through a purpose-built test city and break it. Working title.",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5340 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 5341 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "film": "node tools/film.mjs",
+    "time": "node tools/time.mjs",
+    "play": "node tools/play.mjs",
+    "fly:film": "node tools/fly.mjs film",
+    "fly:time": "node tools/fly.mjs time",
+    "fly:plan": "node tools/fly.mjs plan"
+  },
+  "dependencies": {
+    "three": "0.187.0",
+    "three-avbd": "0.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/three": "0.187.0",
+    "@webgpu/types": "0.1.74",
+    "typescript": "5.9.3",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
+  }
+}

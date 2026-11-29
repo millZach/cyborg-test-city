@@ -1,0 +1,135 @@
+{
+  "when": "2026-11-28T06:59:07.945Z",
+  "seconds": 24,
+  "fps": 30,
+  "adapter": {
+    "vendor": "nvidia",
+    "architecture": "blackwell",
+    "description": "",
+    "fallback": false,
+    "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "query": "lock=0&sens=0.0066&hand=marked",
+  "lookAsSent": true,
+  "end": {
+    "time": 24,
+    "pos": [
+      59.68,
+      3.05,
+      11.28
+    ],
+    "vel": [
+      0,
+      0,
+      0
+    ],
+    "speed": 0,
+    "mode": "flying",
+    "landing": "none",
+    "brace": false,
+    "boost": {
+      "phase": "ready",
+      "charge": 1
+    },
+    "look": {
+      "yaw": -4.7124,
+      "pitch": 0.365
+    },
+    "camera": {
+      "eye": [
+        59.68,
+        -2.31,
+        10.73
+      ],
+      "distance": 5.39,
+      "fov": 56
+    },
+    "locked": false,
+    "lockRefused": [],
+    "stats": {
+      "pieces": 16255,
+      "bodies": 12363,
+      "panes": 3892,
+      "fixed": 10210,
+      "loose": 1426,
+      "frozen": 378,
+      "carried": 134,
+      "gone": 215,
+      "looseCap": 3000,
+      "peakLoose": 1502,
+      "glassBroken": 1170,
+      "damage": 8854696,
+      "value": 39099952,
+      "buildingsDown": 0,
+      "blocks": 1,
+      "time": 24.14999999999991
+    },
+    "tally": {
+      "takeoffs": 2,
+      "rams": 1,
+      "ramPieces": 4,
+      "slams": 1,
+      "landings": 0,
+      "boosts": 1,
+      "waveGlass": 2921,
+      "blasts": 4,
+      "bumps": 0,
+      "buildingsDown": [],
+      "log": [
+        "0.42 takeoff",
+        "4.78 boost windup",
+        "5.00 boost dash",
+        "6.50 boost end",
+        "10.38 ram at 90 m/s into building 27",
+        "14.02 slam at 76 m/s, shock radius 12.9 m",
+        "14.82 takeoff",
+        "15.72 blast at 60,48,30: 138 pieces, 67 panes",
+        "16.08 blast at 60,64,36: 178 pieces, 65 panes"
+      ]
+    },
+    "errors": [],
+    "fps": 0
+  },
+  "beats": [
+    [
+      0.4,
+      "take off"
+    ],
+    [
+      1,
+      "cruise down the west street"
+    ],
+    [
+      4,
+      "turn back"
+    ],
+    [
+      5,
+      "boost up the east street"
+    ],
+    [
+      6.6,
+      "turn back"
+    ],
+    [
+      10.4,
+      "ram through building 27"
+    ],
+    [
+      10.8,
+      "climb"
+    ],
+    [
+      12.3,
+      "dive"
+    ],
+    [
+      14,
+      "slam in the parking lot"
+    ],
+    [
+      15.7,
+      "blast building 27"
+    ]
+  ]
+}
