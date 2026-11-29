@@ -85,6 +85,12 @@ export function unpackDebrisSeed(packed: number): number {
   return (packed >>> DEBRIS_SEED_SHIFT) & 0xff;
 }
 
+function estimatedLifetime(spawn: MicroDebrisSpawn): number {
+  if (spawn.life <= 0 || spawn.size <= 0) return 0;
+  const persistsAtRest = spawn.kind === DebrisKind.ConcreteChip || spawn.kind === DebrisKind.AsphaltGravel;
+  return spawn.life * (persistsAtRest ? 3.5 : 1);
+}
+
 function hashSpawnSeed(spawn: MicroDebrisSpawn, salt: number): number {
   let h =
     Math.imul(Math.round(spawn.pos[0] * 997), 374761393) ^
@@ -370,9 +376,7 @@ export class GpuDebrisSim {
       const sp = spawns[srcStart + i];
       const slot = this.writeHead + i;
       packDebrisParticle(sp, staging, i * DEBRIS_STRIDE_FLOATS);
-      const isShortLived = sp.kind === DebrisKind.Spark || sp.kind === DebrisKind.MoltenSlag;
-      const effectiveLife = sp.size > 0 && sp.life > 0 ? sp.life * (isShortLived ? 1.0 : 3.5) : 0;
-      this.slotExpireTime[slot] = this.simTime + effectiveLife;
+      this.slotExpireTime[slot] = this.simTime + estimatedLifetime(sp);
     }
     this.device.queue.writeBuffer(
       this.debrisBuffer,
@@ -385,9 +389,7 @@ export class GpuDebrisSim {
       for (let i = 0; i < secondCount; i++) {
         const sp = spawns[srcStart + firstCount + i];
         packDebrisParticle(sp, staging, i * DEBRIS_STRIDE_FLOATS);
-        const isShortLived = sp.kind === DebrisKind.Spark || sp.kind === DebrisKind.MoltenSlag;
-        const effectiveLife = sp.size > 0 && sp.life > 0 ? sp.life * (isShortLived ? 1.0 : 3.5) : 0;
-        this.slotExpireTime[i] = this.simTime + effectiveLife;
+        this.slotExpireTime[i] = this.simTime + estimatedLifetime(sp);
       }
       this.device.queue.writeBuffer(
         this.debrisBuffer,
@@ -527,6 +529,10 @@ export class GpuDebrisSim {
     this.simTime = 0;
     this.obstacleCount = 0;
     this.lastGpuDebrisMs = 0;
+  }
+
+  get instanceCount(): number {
+    return Math.min(this.emittedTotal, this.maxDebris);
   }
 
   getStats(): DebrisStats {

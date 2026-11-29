@@ -51,6 +51,8 @@ import {
   vec4,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
+import type { CarPartMeta } from '../destruction/cars-props.ts';
+import { glassPaneSeed } from '../destruction/glass.ts';
 import type { DeformableHeightfield } from '../physics/heightfield.ts';
 import {
   BODY_HEAT_SHIFT,
@@ -77,6 +79,9 @@ import {
   type ThermalScar,
   type Vec3,
 } from '../physics/types.ts';
+import { buildDeformedGround } from './deformed-ground.ts';
+import { buildVehicleMeshes, createVehicleEnvironment, VehicleSurface } from './vehicle-meshes.ts';
+import { createGlassDebrisMesh } from './glass-debris.ts';
 
 // TSL nodes have deeply nested generic types that obscure readable shader graphs.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -448,7 +453,10 @@ export class WorldV2Renderer {
   private readonly explosionLights: THREE.PointLight[] = [];
 
   private shapeGeometries: THREE.InstancedBufferGeometry[] = [];
+  private vehicleMeshes: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardNodeMaterial>[] = [];
+  private vehicleMaterial: THREE.MeshStandardNodeMaterial | null = null;
   private debrisGeometry: THREE.InstancedBufferGeometry | null = null;
+  private glassDebrisMesh: ReturnType<typeof createGlassDebrisMesh> | null = null;
   private puffGeometry: THREE.InstancedBufferGeometry | null = null;
   private puffMesh: THREE.Mesh | null = null;
   private fluidCloudTexture: THREE.DataTexture | null = null;
@@ -471,8 +479,6 @@ export class WorldV2Renderer {
   private rebarMesh: THREE.InstancedMesh | null = null;
   private readonly maxRebarHalves: number;
   private lastRebarVersion = -1;
-  private lastRebarExposedCount = -1;
-  private lastRebarHash = 0;
   private readonly tmpMat4 = new THREE.Matrix4();
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
@@ -610,8 +616,8 @@ export class WorldV2Renderer {
       near: 20,
       far: 600,
     });
-    sun.shadow.bias = -0.0005;
-    sun.shadow.normalBias = 0.05;
+    sun.shadow.bias = -0.00006;
+    sun.shadow.normalBias = 0.012;
 
     const hemi = new THREE.HemisphereLight(
       new THREE.Color(0.52, 0.68, 0.96),
@@ -688,8 +694,9 @@ export class WorldV2Renderer {
     }
   }
 
-  private createBodyMaterial(targetShapeId: number): THREE.MeshStandardNodeMaterial {
-    const at = instanceIndex.mul(BODY_VEC4_COUNT);
+  private createBodyMaterial(targetShapeId: number, vehicle = false): THREE.MeshStandardNodeMaterial {
+    const bodyId: N = vehicle ? uint(attribute('aVehicleBodyId', 'float')) : instanceIndex;
+    const at = bodyId.mul(BODY_VEC4_COUNT);
     const posAndInvMass = this.bodyNode.element(at);
     const quat = this.bodyNode.element(at.add(1));
     const angAndFlags = this.bodyNode.element(at.add(3));
@@ -704,12 +711,18 @@ export class WorldV2Renderer {
     // and the invisible cyborg proxy capsule never render or cast shadows.
     const hiddenMask = BodyFlag.Parked | BodyFlag.Kinematic;
     const isHidden: N = bitAnd(flagsU, uint(hiddenMask)).notEqual(uint(0));
-    const match: N = shapeIdU
+    let match: N = shapeIdU
       .equal(uint(targetShapeId))
       .and(halfExtents.x.greaterThan(1e-5))
       .and(isHidden.not());
 
-    const localScaled: N = positionGeometry.mul(halfExtents);
+    if (!vehicle) match = match.and(bitAnd(flagsU, uint(BodyFlag.Car)).equal(uint(0)));
+    let localScaled: N = positionGeometry.mul(halfExtents);
+    if (vehicle) {
+      const restHalfZ: N = attribute('aVehicleRestHalfZ', 'float');
+      // Crush the visible cabin toward its belt line while the solver keeps the weld pivot fixed.
+      localScaled = localScaled.add(vec3(0, 0, min(halfExtents.z.sub(restHalfZ), 0)));
+    }
     const worldPos: N = rotateByQuat(quat, localScaled).add(pos);
 
     const localNormal: N = normalize(normalGeometry.div(max(halfExtents, vec3(1e-4))));
@@ -746,7 +759,7 @@ export class WorldV2Renderer {
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Prop)).notEqual(uint(0)), float(7), matCode);
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Car)).notEqual(uint(0)), float(8), matCode);
 
-    const instF: N = float(instanceIndex);
+    const instF: N = float(bodyId);
     const shadeHash: N = fract(sin(instF.mul(12.9898).add(78.233)).mul(43758.5453));
 
     const vState: N = varying(vec4(staticF, matCode, shadeHash, paintF));
@@ -830,21 +843,49 @@ export class WorldV2Renderer {
     // Street props & multi-part cars (paintId 15 = rubber wheels, 14 = cabin glass, 0..5 = metallic car paint)
     const propCol: N = hexVec3('#4e5760').mul(grit.mul(0.14).add(0.92));
     const isCarWheel: N = isCar.and(vPaint.greaterThan(14.5));
-    const isCarGlass: N = isCar.and(abs(vPaint.sub(14.0)).lessThan(0.4));
+    const surface: N = vehicle ? varying(attribute('aVehicleSurface', 'float')) : float(VehicleSurface.Paint);
+    const isCarGlass: N = isCar.and(abs(surface.sub(VehicleSurface.Window)).lessThan(0.25));
     let carPaintCol: N = hexVec3('#b82424'); // 0: crimson red
     carPaintCol = select(abs(vPaint.sub(1.0)).lessThan(0.4), hexVec3('#2f557d'), carPaintCol); // 1: slate blue
     carPaintCol = select(abs(vPaint.sub(2.0)).lessThan(0.4), hexVec3('#b8bec7'), carPaintCol); // 2: metallic silver
     carPaintCol = select(abs(vPaint.sub(3.0)).lessThan(0.4), hexVec3('#d99e26'), carPaintCol); // 3: taxi ochre
     carPaintCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), hexVec3('#e2dfd7'), carPaintCol); // 4: pearl white
     carPaintCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), hexVec3('#2d3e36'), carPaintCol); // 5: forest charcoal
-    const carTireCol: N = hexVec3('#16171a').mul(grit.mul(0.18).add(0.90));
-    const carGlassCol: N = hexVec3('#1c2e38');
+    const carTireCol: N = hexVec3('#36383b').mul(grit.mul(0.18).add(0.90));
+    const carGlassCol: N = hexVec3('#213541');
     let carCol: N = carPaintCol.mul(grit.mul(0.06).add(0.97));
     carCol = select(isCarGlass, carGlassCol, carCol);
     carCol = select(isCarWheel, carTireCol, carCol);
 
-    // Charred blackened wreckage when BodyFlag.Burnt is set.
-    const burntCol: N = hexVec3('#181716').mul(cloud.mul(0.38).add(0.72));
+    let burntCol: N = hexVec3('#181716').mul(cloud.mul(0.38).add(0.72));
+    const isHub: N = abs(surface.sub(VehicleSurface.Hub)).lessThan(0.25);
+    const isMechanical: N = abs(surface.sub(VehicleSurface.Mechanical)).lessThan(0.25);
+    if (vehicle) {
+      const isUnderbody: N = abs(surface.sub(VehicleSurface.Underbody)).lessThan(0.25);
+      const isFrontLamp: N = abs(surface.sub(VehicleSurface.Headlight)).lessThan(0.25);
+      const isRearLamp: N = abs(surface.sub(VehicleSurface.Taillight)).lessThan(0.25);
+      const isTrim: N = abs(surface.sub(VehicleSurface.Trim)).lessThan(0.25);
+      carCol = select(isHub, hexVec3('#8e9598'), carCol);
+      carCol = select(isMechanical, hexVec3('#74716a'), carCol);
+      carCol = select(isUnderbody, hexVec3('#484b4d'), carCol);
+      carCol = select(isFrontLamp, hexVec3('#c7c5ae'), carCol);
+      carCol = select(isRearLamp, hexVec3('#874139'), carCol);
+      carCol = select(isTrim, hexVec3('#3d4144'), carCol);
+
+      // Soot leaves traces of the paint and a cooler charcoal on metal edges.
+      const soot: N = smoothstep(0.19, 0.75, cloud);
+      const scorchedPaint: N = mix(carCol, hexVec3('#353230'), soot.mul(0.19).add(0.79));
+      const scorchedMaterials: N = carCol.mul(grit.mul(0.32).add(0.56));
+      const isHardware: N = isHub.or(isMechanical).or(isUnderbody).or(isCarWheel).or(isTrim);
+      burntCol = select(isHardware, scorchedMaterials, scorchedPaint);
+
+      const environment = createVehicleEnvironment();
+      material.envMap = environment;
+      material.envMapIntensity = 0.72;
+      this.disposables.push(environment);
+      material.opacityNode = select(isCarGlass.and(vBurnt), float(0), float(1));
+      material.alphaTestNode = float(0.5);
+    }
 
     let naturalCol: N = select(isStatic, staticGrey, rubbleBase.mul(grain));
     naturalCol = select(isConcrete, concreteSlabCol, naturalCol);
@@ -869,19 +910,23 @@ export class WorldV2Renderer {
     rough = select(isAsphalt, float(0.82), rough);
     rough = select(isSteel, float(0.36), rough);
     rough = select(isProp, float(0.42), rough);
-    const carRough: N = select(isCarWheel, float(0.92), select(isCarGlass, float(0.08), float(0.20)));
+    const carRough: N = select(isHub, float(0.38),
+      select(isCarWheel, float(0.86), select(isCarGlass, float(0.12), float(0.34))));
     rough = select(isCar, carRough, rough);
     rough = mix(rough, float(0.95), vFracChunk.mul(0.5));
-    rough = select(vBurnt, float(0.88), rough);
+    const burntRough: N = vehicle ? select(isHub.or(isMechanical), float(0.60), float(0.85)) : float(0.88);
+    rough = select(vBurnt, burntRough, rough);
 
     let metal: N = float(0.02);
     metal = select(isFacade, float(0.03), metal);
     metal = select(isPartition, float(0.0), metal);
     metal = select(isSteel, float(0.48), metal);
     metal = select(isProp, float(0.62), metal);
-    const carMetal: N = select(isCarWheel, float(0.02), select(isCarGlass, float(0.25), float(0.64)));
+    const carMetal: N = select(isHub.or(isMechanical), float(0.42),
+      select(isCarWheel.or(isCarGlass), float(0.02), float(0.14)));
     metal = select(isCar, carMetal, metal);
-    metal = select(vBurnt, float(0.18), metal);
+    const burntMetal: N = vehicle ? select(isHub.or(isMechanical), float(0.28), float(0.09)) : float(0.18);
+    metal = select(vBurnt, burntMetal, metal);
 
     // Blackbody thermal glow: cherry-red -> molten-orange -> yellow -> white-hot on heated steel/pieces,
     // plus smoldering ember cracks on burnt wreckage when heated.
@@ -892,12 +937,13 @@ export class WorldV2Renderer {
     const heatMod: N = grit.mul(0.24).add(0.88);
     const viewDirWorld: N = normalize(cameraPosition.sub(positionWorld));
     const rimFactor: N = pow(max(float(1.0).sub(abs(dot(viewDirWorld, normalize(worldNormal)))), float(0.0)), 2.2);
-    const emberPattern: N = rimFactor.mul(0.65).add(smoothstep(0.52, 0.85, cloud).mul(0.55));
-    const burntEmber: N = vec3(2.6, 0.45, 0.03)
+    const emberPattern: N = smoothstep(0.66, 0.91, cloud).mul(rimFactor.mul(0.38).add(0.25));
+    const burntEmber: N = vec3(0.48, 0.065, 0.005)
       .mul(emberPattern)
       .mul(heatOn)
       .mul(vHeat.mul(0.85).add(0.15));
-    const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod));
+    const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod)
+      .mul(select(isCar, float(0.18), float(1))));
 
     material.colorNode = naturalCol;
     material.emissiveNode = blackbodyEmissive;
@@ -933,6 +979,24 @@ export class WorldV2Renderer {
     }
   }
 
+  syncVehicles(parts: readonly CarPartMeta[]): void {
+    for (const mesh of this.vehicleMeshes) {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+    }
+    this.vehicleMeshes = [];
+    if (parts.length === 0) return;
+    this.vehicleMaterial ??= this.createBodyMaterial(SHAPE_OBB, true);
+    for (const geometry of buildVehicleMeshes(parts)) {
+      const mesh = new THREE.Mesh(geometry, this.vehicleMaterial);
+      mesh.frustumCulled = false;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+      this.vehicleMeshes.push(mesh);
+    }
+  }
+
   /** Zero-copy 65k GPU secondary debris pass (concrete chips, gravel, glittering glass shards, slag, sparks). */
   private setupDebrisMesh(): void {
     const at = instanceIndex.mul(DEBRIS_VEC4_COUNT);
@@ -958,9 +1022,7 @@ export class WorldV2Renderer {
     const isGlass: N = kindU.equal(uint(DebrisKind.GlassShard));
     const isSlag: N = kindU.equal(uint(DebrisKind.MoltenSlag));
     const isSpark: N = kindU.equal(uint(DebrisKind.Spark));
-
     let localScale: N = vec3(pSize, pSize.mul(0.85), pSize.mul(0.75));
-    localScale = select(isGlass, vec3(pSize.mul(1.5), pSize.mul(1.05), pSize.mul(0.22)), localScale);
     localScale = select(isSlag, vec3(pSize.mul(1.15), pSize.mul(0.95), pSize.mul(0.95)), localScale);
     localScale = select(isSpark, vec3(pSize.mul(2.4), pSize.mul(0.55), pSize.mul(0.55)), localScale);
 
@@ -978,51 +1040,26 @@ export class WorldV2Renderer {
     const vWorldNorm: N = varying(rotNorm);
 
     const mat = new THREE.MeshStandardNodeMaterial();
-    mat.positionNode = select(alive, worldPos, vec3(0, 0, -5000));
+    mat.positionNode = select(alive.and(isGlass.not()), worldPos, vec3(0, 0, -5000));
     mat.normalNode = transformNormalToView(normalize(vWorldNorm));
 
     const kCode: N = vKindHeat.x;
     const vHeat: N = vKindHeat.y;
-    const fIsGlass: N = abs(kCode.sub(float(DebrisKind.GlassShard))).lessThan(0.3);
     const fIsSlag: N = abs(kCode.sub(float(DebrisKind.MoltenSlag))).lessThan(0.3);
     const fIsSpark: N = abs(kCode.sub(float(DebrisKind.Spark))).lessThan(0.3);
     const fIsHot: N = fIsSlag.or(fIsSpark);
-
-    const viewDir: N = normalize(positionWorld.sub(cameraPosition));
-    const nrm: N = normalize(vWorldNorm);
-    const reflDir: N = reflect(viewDir, nrm);
-    const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
-    const sunGlint: N = pow(max(dot(reflDir, this.uSunDir), 0.0), 42.0);
-    const fresnel: N = pow(max(float(1.0).sub(abs(dot(viewDir, nrm))), float(0.0)), 3.0).mul(0.7).add(0.3);
-
-    const glassBase: N = mix(vCol, vec3(0.55, 0.78, 0.88), float(0.5));
-    const glassEmissive: N = skyRefl
-      .mul(vec3(0.75, 0.90, 1.0))
-      .mul(fresnel)
-      .mul(0.75)
-      .add(vec3(4.5, 4.3, 3.8).mul(sunGlint));
 
     const hotCol: N = mix(vec3(1.8, 0.25, 0.01), vec3(8.0, 5.2, 1.9), clamp(vHeat, 0.0, 1.0));
     const hotEmissive: N = hotCol
       .mul(select(fIsSpark, float(1.45), float(1.0)))
       .mul(smoothstep(0.02, 0.15, vHeat));
 
-    let baseCol: N = vCol;
-    baseCol = select(fIsGlass, glassBase, baseCol);
-    baseCol = select(fIsHot, vec3(0.12, 0.05, 0.03), baseCol);
-
-    let emCol: N = vec3(0, 0, 0);
-    emCol = select(fIsGlass, glassEmissive, emCol);
-    emCol = select(fIsHot, hotEmissive, emCol);
-
-    mat.colorNode = baseCol;
-    mat.emissiveNode = emCol;
-    mat.roughnessNode = select(fIsGlass, float(0.08), select(fIsHot, float(0.45), float(0.90)));
-    mat.metalnessNode = select(fIsGlass, float(0.15), select(fIsSlag, float(0.35), float(0.0)));
+    mat.colorNode = select(fIsHot, vec3(0.12, 0.05, 0.03), vCol);
+    mat.emissiveNode = select(fIsHot, hotEmissive, vec3(0, 0, 0));
+    mat.roughnessNode = select(fIsHot, float(0.45), float(0.90));
+    mat.metalnessNode = select(fIsSlag, float(0.35), float(0.0));
 
     const geom = buildDebrisShardGeometry();
-    // Draw full ring buffer; inactive slots collapse to degenerate points in vertex shader.
-    geom.instanceCount = this.maxDebris;
 
     const mesh = new THREE.Mesh(geom, mat);
     mesh.frustumCulled = false;
@@ -1031,6 +1068,10 @@ export class WorldV2Renderer {
     this.scene.add(mesh);
     this.debrisGeometry = geom;
     this.disposables.push(geom, mat);
+
+    this.glassDebrisMesh = createGlassDebrisMesh(this.debrisNode, this.uSunDir, evaluateSkyColor, rotateByEuler);
+    this.scene.add(this.glassDebrisMesh);
+    this.disposables.push(this.glassDebrisMesh.geometry, this.glassDebrisMesh.material);
   }
 
   /** Zero-copy 16k GPU 3D fluid dust / fireball / black soot volumetric billboard pass with near-camera fade. */
@@ -1266,40 +1307,30 @@ export class WorldV2Renderer {
     const inMullion: N = edgeDist.greaterThan(0.935);
     const pixelVisible: N = inMullion.or(sectorAlive.and(inCenterHole.not()));
 
-    // Spiderweb radial + concentric fracture lines when stress >= 0.15
-    const spokePhase: N = fract(
-      ang01.mul(float(GLASS_SECTOR_COUNT)).add(sin(dist.mul(8.5).add(seed.mul(11.0))).mul(0.035)),
-    );
-    const spokeDist: N = min(spokePhase, float(1.0).sub(spokePhase)).mul(dist.add(0.08));
-    const spoke2Phase: N = fract(
-      ang01.mul(24.0).add(0.25).add(sin(dist.mul(11.0).add(seed.mul(5.0))).mul(0.04)),
-    );
-    const spoke2Dist: N = min(spoke2Phase, float(1.0).sub(spoke2Phase)).mul(dist.add(0.10));
-    const radialCrack: N = max(
-      smoothstep(0.022, 0.004, spokeDist),
-      smoothstep(0.014, 0.003, spoke2Dist).mul(smoothstep(0.95, 0.15, dist)).mul(0.75),
-    );
+    // Thin, irregular fractures read as damaged edges against reflected glass.
+    const branchCount: N = floor(seed.mul(6.0)).add(6.0);
+    const crackAngle: N = ang01.add(seed.mul(0.34)).add(sin(dist.mul(11).add(seed.mul(19))).mul(0.014));
+    const spokePhase: N = fract(crackAngle.mul(branchCount));
+    const spokeDist: N = min(spokePhase, float(1).sub(spokePhase)).mul(dist.add(0.12));
+    const spread: N = mix(float(0.55), float(1.08), seed).mul(vStress.mul(0.45).add(0.55));
+    const radialCrack: N = float(1).sub(smoothstep(0.003, 0.014, spokeDist))
+      .mul(float(1).sub(smoothstep(spread.mul(0.65), spread, dist)));
 
-    const ringPhase: N = fract(dist.mul(5.2).add(sin(ang.mul(6.0).add(seed.mul(13.0))).mul(0.16)));
-    const ringDist: N = min(ringPhase, float(1.0).sub(ringPhase));
-    const ringCrack: N = smoothstep(0.085, 0.018, ringDist)
-      .mul(smoothstep(0.06, 0.14, dist))
-      .mul(smoothstep(1.38, 0.30, dist));
+    const ringPhase: N = fract(dist.mul(seed.mul(2.0).add(3.3))
+      .add(sin(ang.mul(5.0).add(seed.mul(13.0))).mul(0.18)));
+    const ringDist: N = min(ringPhase, float(1).sub(ringPhase));
+    const ringCrack: N = float(1).sub(smoothstep(0.009, 0.040, ringDist))
+      .mul(smoothstep(0.10, 0.20, dist))
+      .mul(float(1).sub(smoothstep(0.42, 0.68, dist)));
 
-    const crackStrength: N = smoothstep(0.14, 0.55, vStress);
+    const crackStrength: N = smoothstep(0.20, 0.89, vStress);
     const fractureEdge: N = select(
-      isPartial,
-      max(
-        smoothstep(0.055, 0.0, min(spokePhase, float(1.0).sub(spokePhase))).mul(0.85),
-        smoothstep(holeRad.add(0.08), holeRad, dist),
-      ),
+      isPartial.and(sectorAlive),
+      float(1).sub(smoothstep(holeRad, holeRad.add(0.045), dist)).mul(0.8),
       float(0),
     );
-    const crackMask: N = clamp(
-      max(max(radialCrack, ringCrack.mul(0.88)).mul(crackStrength), fractureEdge),
-      0.0,
-      1.0,
-    );
+    const crackMask: N = max(max(radialCrack, ringCrack.mul(0.68)).mul(crackStrength), fractureEdge);
+
 
     const frameMask: N = smoothstep(0.92, 0.96, edgeDist);
     const viewDir: N = normalize(positionWorld.sub(cameraPosition));
@@ -1319,23 +1350,23 @@ export class WorldV2Renderer {
     const glassTint: N = vec3(0.56, 0.78, 0.88);
     const frameCol: N = vec3(0.055, 0.062, 0.070);
     const glassBodyCol: N = vec3(0.04, 0.09, 0.12);
-    const crackGlow: N = vec3(1.55, 1.68, 1.80).mul(crackMask);
+    const crackGlint: N = vec3(0.11, 0.15, 0.19).mul(crackMask).mul(fresnel.mul(0.75).add(0.25));
 
     const glassEmissive: N = skyRefl
       .mul(glassTint)
       .mul(fresnel)
       .mul(0.78)
       .add(vec3(1.8, 1.65, 1.4).mul(sunSpec))
-      .add(crackGlow)
+      .add(crackGlint)
       .mul(float(1.0).sub(frameMask));
 
     const baseOpacity: N = clamp(
-      mix(float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.45)), float(0.96), frameMask),
+      mix(float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.20)), float(0.96), frameMask),
       0.0,
       0.98,
     );
 
-    mat.colorNode = mix(mix(glassBodyCol, vec3(0.86, 0.92, 0.96), crackMask.mul(0.7)), frameCol, frameMask);
+    mat.colorNode = mix(mix(glassBodyCol, vec3(0.40, 0.51, 0.57), crackMask.mul(0.65)), frameCol, frameMask);
     mat.emissiveNode = glassEmissive;
     mat.roughnessNode = mix(mix(float(0.06), float(0.38), crackMask), float(0.45), frameMask);
     mat.metalnessNode = mix(float(0.10), float(0.55), frameMask);
@@ -1453,7 +1484,6 @@ export class WorldV2Renderer {
 
     const buildCitySurface = (includeDeformation: boolean) => {
       const p: N = positionWorld.xy;
-      const wz: N = positionWorld.z;
 
       const broad: N = mx_noise_float(vec3(p.mul(0.012), 0.3)).mul(0.5).add(0.5);
       const mid: N = mx_fractal_noise_float(vec3(p.mul(0.09), 4.0), 3, 2, 0.5, 1).mul(0.5).add(0.5);
@@ -1493,6 +1523,8 @@ export class WorldV2Renderer {
       const road: N = max(onX, onY);
       const junction: N = onX.mul(onY);
       const asphalt: N = vec3(0.105, 0.10, 0.098).mul(grit.mul(0.35).add(0.80)).mul(mid.mul(0.30).add(0.82));
+      const deformation = includeDeformation ? buildDeformedGround(mix(padCol, asphalt, road), max(road, pad), grit) : undefined;
+      const remainingPaint = deformation?.remainingPaint ?? 1;
 
       // Crisp road markings: dashed centerline, parking lane stripe, crosswalk zebra, stop bars
       const marks = (d: N, along: N, across: N, nearCross: N): N => {
@@ -1521,48 +1553,14 @@ export class WorldV2Renderer {
 
       let col: N = mix(sand, vec3(0.30, 0.23, 0.17), scrub.mul(0.8));
       col = mix(col, padCol, pad);
-      col = mix(col, vec3(0.66, 0.64, 0.60), kerbLine.mul(pad));
-      col = mix(col, mix(asphalt, vec3(0.64, 0.62, 0.54), paint), road);
+      col = mix(col, vec3(0.66, 0.64, 0.60), kerbLine.mul(pad).mul(remainingPaint));
+      col = mix(col, mix(asphalt, vec3(0.64, 0.62, 0.54), paint.mul(remainingPaint)), road);
 
       let rough: N = mix(float(0.96), float(0.82), road);
 
-      if (includeDeformation) {
-        const deformNoise: N = mx_fractal_noise_float(vec3(p.mul(0.55), wz.mul(0.9)), 3, 2, 0.5, 1)
-          .mul(0.5)
-          .add(0.5);
-
-        // Exposed rough crater subsoil & scorched bowl wherever z < -0.06
-        const inCrater: N = smoothstep(-0.06, -0.24, wz);
-        const deepScorch: N = smoothstep(-0.75, -3.4, wz);
-        const lipConcrete: N = smoothstep(-0.06, -0.17, wz).mul(smoothstep(-0.68, -0.24, wz));
-
-        const dirtSubsoil: N = mix(vec3(0.20, 0.13, 0.08), vec3(0.38, 0.25, 0.15), deformNoise).mul(
-          grit.mul(0.26).add(0.84),
-        );
-        const craterFloor: N = mix(
-          dirtSubsoil,
-          vec3(0.08, 0.065, 0.055).add(deformNoise.mul(0.06)),
-          deepScorch.mul(0.75),
-        );
-        const crackedLip: N = vec3(0.34, 0.31, 0.27).mul(deformNoise.mul(0.35).add(0.72));
-
-        col = mix(col, craterFloor, inCrater);
-        col = mix(col, crackedLip, lipConcrete.mul(0.65));
-
-        // Buckled rubble-rim & crushed-concrete compacted mounds wherever z > 0.08
-        const inMound: N = smoothstep(0.08, 0.26, wz);
-        const rubbleWeight: N = smoothstep(0.28, 0.85, wz);
-        const rimDirt: N = mix(vec3(0.33, 0.24, 0.16), vec3(0.49, 0.41, 0.32), deformNoise).mul(
-          grit.mul(0.24).add(0.86),
-        );
-        const crushedConcrete: N = mix(vec3(0.42, 0.40, 0.36), vec3(0.60, 0.56, 0.49), deformNoise).mul(
-          grit.mul(0.32).add(0.80),
-        );
-        const moundCol: N = mix(rimDirt, crushedConcrete, rubbleWeight);
-        col = mix(col, moundCol, inMound.mul(0.94));
-
-        const deformedMask: N = max(inCrater, inMound);
-        rough = mix(rough, float(0.97), deformedMask);
+      if (deformation) {
+        col = mix(col, deformation.color, deformation.coverage);
+        rough = mix(rough, float(0.97), deformation.coverage);
       }
 
       const mat = new THREE.MeshStandardNodeMaterial();
@@ -1631,8 +1629,9 @@ export class WorldV2Renderer {
   }
 
   setDebrisCount(n: number): void {
-    if (!this.debrisGeometry) return;
-    this.debrisGeometry.instanceCount = Math.max(0, Math.min(n | 0, this.maxDebris));
+    const instances = Math.max(0, Math.min(n | 0, this.maxDebris));
+    if (this.debrisGeometry) this.debrisGeometry.instanceCount = instances;
+    if (this.glassDebrisMesh) this.glassDebrisMesh.geometry.instanceCount = instances;
   }
 
   setFluidPuffCount(n: number): void {
@@ -1717,7 +1716,7 @@ export class WorldV2Renderer {
       const p = panes[i];
       const o = i * 4;
       const mask = p.sectorMask & GLASS_ALL_SECTORS;
-      const seed = (((p.id * 0.6180339887) % 1) + 1) % 1;
+      const seed = glassPaneSeed(p);
 
       if (
         !dirty &&
@@ -1767,29 +1766,10 @@ export class WorldV2Renderer {
     this.glassGeometry.instanceCount = count;
   }
 
-  /** Sync exposed rebar cage segments across all buildings (dirty-checked; optional version fast-path). */
-  syncRebar(segments: readonly RebarSegment[], version?: number): void {
-    if (!this.rebarMesh) return;
-    if (version !== undefined && version === this.lastRebarVersion) return;
-
-    // Fast dirty check over exposed rods so idle frames do 0 matrix math & 0 GPU uploads.
-    let exposedCount = 0;
-    let hash = 2166136261 | 0;
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      if (!seg.exposed) continue;
-      exposedCount++;
-      hash = Math.imul(hash ^ (i + 1), 16777619);
-      hash = Math.imul(hash ^ Math.round(seg.bendOffset[0] * 1000), 16777619);
-      hash = Math.imul(hash ^ Math.round(seg.bendOffset[1] * 1000), 16777619);
-      hash = Math.imul(hash ^ Math.round(seg.bendOffset[2] * 1000), 16777619);
-      hash = Math.imul(hash ^ Math.round(seg.a[2] * 100), 16777619);
-    }
-
-    if (version !== undefined) this.lastRebarVersion = version;
-    if (exposedCount === this.lastRebarExposedCount && hash === this.lastRebarHash) return;
-    this.lastRebarExposedCount = exposedCount;
-    this.lastRebarHash = hash;
+  /** Sync supported exposed rebar across the district when its revision changes. */
+  syncRebar(segments: readonly RebarSegment[], version: number): void {
+    if (!this.rebarMesh || version === this.lastRebarVersion) return;
+    this.lastRebarVersion = version;
 
     let written = 0;
     const writeRod = (
@@ -1940,8 +1920,12 @@ export class WorldV2Renderer {
     }
     this.disposables.length = 0;
     this.shapeGeometries = [];
+    this.syncVehicles([]);
+    this.vehicleMaterial = null;
     this.hfGeometry = null;
     this.debrisGeometry = null;
+    if (this.glassDebrisMesh) this.scene.remove(this.glassDebrisMesh);
+    this.glassDebrisMesh = null;
     this.puffGeometry = null;
     this.glassGeometry = null;
     this.scarGeometry = null;

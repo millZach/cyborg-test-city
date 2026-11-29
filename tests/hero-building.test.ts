@@ -25,6 +25,29 @@ function rotateByQuat(v: Vec3, q: Quat): Vec3 {
 }
 
 describe('15-Storey Hero Building & 6-DOF Structural Controller (hero-building.ts)', () => {
+  it('drops slabs and facades that lose their last physical connection during lower-storey crush', () => {
+    const data = buildHeroBuilding();
+    const sim = new HeroBuildingSim(data);
+    sim.applyBlast([0, 0, 25], 12, 26);
+    const result = sim.applyImpactOverload([{ storey: 5, x: 0, y: 0, forceKN: 25_000 }]);
+    expect(result.crushedStoreys.length).toBeGreaterThan(0);
+    expect(result.damage?.dynamicPatches.map((patch) => patch.index)).toEqual(
+      expect.arrayContaining([301, 315, 317, 377, 384]),
+    );
+    const grounded = new Set(data.pieces
+      .filter((piece) => sim.standing[piece.bodyId] && piece.pos[2] - piece.halfExtents[2] <= 0.08)
+      .map((piece) => piece.bodyId));
+    for (const bodyId of grounded) {
+      for (const bondId of data.bodyToBonds[bodyId]) {
+        if (sim.bondBroken[bondId]) continue;
+        const bond = data.bonds[bondId];
+        const other = bond.bodyA === bodyId ? bond.bodyB : bond.bodyA;
+        if (sim.standing[other]) grounded.add(other);
+      }
+    }
+    expect(data.pieces.filter((piece) => sim.standing[piece.bodyId] && !grounded.has(piece.bodyId))).toEqual([]);
+  });
+
   it('builds 15 storeys with all architectural kinds, valid masses, <= MAX_BODY_BONDS, and zero duplicate/self bonds', () => {
     const data = buildHeroBuilding();
 

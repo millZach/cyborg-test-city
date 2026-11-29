@@ -243,12 +243,15 @@ export function compactBuriedRubble(
           if (dz < -NEIGHBOR_Z_BELOW_TOL || dz > NEIGHBOR_Z_ABOVE_MAX) continue;
 
           neighborCount++;
-          if (dz > 0.15) aboveCount++;
+          // A higher chunk beside this one does not bury it. Count cover over the
+          // centre conservatively, using a footprint inside any rotated box.
+          const coverRadius = Math.min(other.hx, other.hy, other.hz);
+          if (dz > 0.15 && ddx * ddx + ddy * ddy <= coverRadius * coverRadius) aboveCount++;
         }
       }
     }
 
-    if (neighborCount >= minNeighbors) {
+    if (neighborCount >= minNeighbors && aboveCount > 0) {
       candidates.push({ rec, neighborCount, aboveCount });
     }
   }

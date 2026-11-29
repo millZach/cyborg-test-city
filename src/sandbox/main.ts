@@ -14,19 +14,22 @@ import {
 } from '../destruction/cars-props.ts';
 import { compactBuriedRubble, compactionDirtyToWakeVolume } from '../destruction/compaction.ts';
 import { canFracturePiece, fracturePiece } from '../destruction/fracture.ts';
-import { HeroGlassSystem } from '../destruction/glass.ts';
+import { FractureAttachments } from '../destruction/fracture-attachments.ts';
+import { glassShardColor, glassShardSize, HeroGlassSystem } from '../destruction/glass.ts';
 import {
   buildHeroBuilding,
   HeroBuildingSim,
   type HeroDamageResult,
 } from '../destruction/hero-building.ts';
 import { RebarCageStore } from '../destruction/rebar.ts';
+import { buildStandingSlabLedges } from '../destruction/standing-slabs.ts';
 import { ThermalBeamController, type ThermalBeamResult } from '../destruction/thermal-beam.ts';
 import { computeDownwardImpactLoads, GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
 import { GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
-import { DEFAULT_HEIGHTFIELD, DeformableHeightfield } from '../physics/heightfield.ts';
+import { buildCraterGravel, DEFAULT_HEIGHTFIELD, DeformableHeightfield } from '../physics/heightfield.ts';
 import { buildHullLibrary } from '../physics/shapes.ts';
+import { hasTyreProfile, TYRE_CONTACT_VERTICES } from '../physics/tyre-profile.ts';
 import {
   B_ANG_X,
   B_ANG_Y,
@@ -60,7 +63,6 @@ import {
   type BodySpawn,
   type CompactionResult,
   type DebrisObstacleBox,
-  type DynamicBodyPatch,
   type FluidEmitter,
   type FluidPuffSpawn,
   type HeroPieceMeta,
@@ -69,7 +71,6 @@ import {
   type MicroDebrisSpawn,
   type PackedHullLibrary,
   type Quat,
-  type RebarSegment,
   type SolverStats,
   type Vec3,
 } from '../physics/types.ts';
@@ -278,53 +279,6 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
   }
 
   return spawns;
-}
-
-/** Build up to 64 standing building ledge/floor obstacle boxes (4 quadrants per storey = max 60). */
-function buildStandingObstacles(sim: HeroBuildingSim): DebrisObstacleBox[] {
-  const { pieces, storeys, center } = sim.data;
-  const [cx, cy] = center;
-  const boxes: DebrisObstacleBox[] = [];
-
-  for (let s = 0; s < storeys; s++) {
-    // 4 floor quadrants per storey so blast holes let debris drop cleanly through while ledges catch chips.
-    const qMinX = [Infinity, Infinity, Infinity, Infinity];
-    const qMinY = [Infinity, Infinity, Infinity, Infinity];
-    const qMinZ = [Infinity, Infinity, Infinity, Infinity];
-    const qMaxX = [-Infinity, -Infinity, -Infinity, -Infinity];
-    const qMaxY = [-Infinity, -Infinity, -Infinity, -Infinity];
-    const qMaxZ = [-Infinity, -Infinity, -Infinity, -Infinity];
-
-    for (let i = 0; i < pieces.length; i++) {
-      if (sim.standing[i] !== 1) continue;
-      const p = pieces[i];
-      if (p.storey !== s || p.kind !== 'slab') continue;
-      const qx = p.pos[0] >= cx ? 1 : 0;
-      const qy = p.pos[1] >= cy ? 2 : 0;
-      const q = qx | qy;
-      qMinX[q] = Math.min(qMinX[q], p.pos[0] - p.halfExtents[0]);
-      qMinY[q] = Math.min(qMinY[q], p.pos[1] - p.halfExtents[1]);
-      qMinZ[q] = Math.min(qMinZ[q], p.pos[2] - p.halfExtents[2]);
-      qMaxX[q] = Math.max(qMaxX[q], p.pos[0] + p.halfExtents[0]);
-      qMaxY[q] = Math.max(qMaxY[q], p.pos[1] + p.halfExtents[1]);
-      qMaxZ[q] = Math.max(qMaxZ[q], p.pos[2] + p.halfExtents[2]);
-    }
-
-    for (let q = 0; q < 4 && boxes.length < 64; q++) {
-      if (Number.isFinite(qMinX[q])) {
-        boxes.push({
-          minX: qMinX[q],
-          minY: qMinY[q],
-          minZ: qMinZ[q],
-          maxX: qMaxX[q],
-          maxY: qMaxY[q],
-          maxZ: qMaxZ[q],
-        });
-      }
-    }
-  }
-
-  return boxes;
 }
 
 /**
@@ -580,6 +534,7 @@ function computeBodyWorldBounds(
   hz: number,
   shapeId: number,
   hulls: PackedHullLibrary,
+  flags: number,
 ): { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number; lowX: number; lowY: number } {
   const xx = qx * qx;
   const yy = qy * qy;
@@ -601,7 +556,8 @@ function computeBodyWorldBounds(
   const r21 = 2 * (yz + wx);
   const r22 = 1 - 2 * (xx + yy);
 
-  if (shapeId === SHAPE_OBB || shapeId < 1 || shapeId > hulls.templates.length) {
+  const tyre = hasTyreProfile(flags);
+  if (!tyre && (shapeId === SHAPE_OBB || shapeId < 1 || shapeId > hulls.templates.length)) {
     const ex = Math.abs(r00) * hx + Math.abs(r01) * hy + Math.abs(r02) * hz;
     const ey = Math.abs(r10) * hx + Math.abs(r11) * hy + Math.abs(r12) * hz;
     const ez = Math.abs(r20) * hx + Math.abs(r21) * hy + Math.abs(r22) * hz;
@@ -622,7 +578,7 @@ function computeBodyWorldBounds(
     };
   }
 
-  const verts = hulls.templates[shapeId - 1].verts;
+  const verts = tyre ? TYRE_CONTACT_VERTICES : hulls.templates[shapeId - 1].verts;
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -953,14 +909,8 @@ async function boot(): Promise<void> {
   let m3HeatedSteelSevered = 0;
   const crushedStoreySet = new Set<number>();
   let blastSeedSeq = 1;
-  const clingingBeamChunks: Array<{
-    bodyId: number;
-    storey: number;
-    mass: number;
-    halfExtents: Vec3;
-    shapeId: number;
-    flags: number;
-  }> = [];
+  const fractureAttachments = new FractureAttachments();
+  let visibleRebarCount = 0;
 
   // Progressive lower-storey crush-down & M4 rubble-on-car async readback scheduler
   let heroDynamicActive = false;
@@ -974,6 +924,7 @@ async function boot(): Promise<void> {
   let m4CompactedChunks = 0;
   let m4MoundMaxZ = 0;
   let compactionInFlight = false;
+  let sceneGeneration = 0;
   let autoCompactionCounter = 0;
   let fluidRngSeq = 1;
   // Track active car-blast wave origins so onShockRing only hits building glass for car blasts
@@ -1043,6 +994,7 @@ async function boot(): Promise<void> {
       fracturedPieces: m3FracturedPieces,
       spawnedVoronoiChunks: m3SpawnedVoronoiChunks,
       exposedRebarCount: rebarStore?.exposedCount ?? 0,
+      visibleRebarCount,
       glassTotal: gCounts.total,
       glassIntact: gCounts.intact,
       glassCracked: gCounts.cracked,
@@ -1122,8 +1074,7 @@ async function boot(): Promise<void> {
   const emitDebris = (spawns: MicroDebrisSpawn[]) => {
     if (!debrisSim || spawns.length === 0) return;
     debrisSim.emit(spawns);
-    const stats = debrisSim.getStats();
-    sandboxRenderer.setDebrisCount(Math.min(stats.emittedTotal, debrisSim.maxDebris));
+    sandboxRenderer.setDebrisCount(debrisSim.instanceCount);
   };
 
   const emitFluid = (emitters: FluidEmitter[], puffs: FluidPuffSpawn[]) => {
@@ -1141,11 +1092,12 @@ async function boot(): Promise<void> {
   const refreshOccluders = () => {
     if (!heroSim) {
       cachedOccluders = [];
+      debrisSim.setObstacles([]);
       fluidSim?.setObstacleBoxes([]);
       return;
     }
     cachedOccluders = buildBuildingOccluderBoxes(heroSim);
-    debrisSim.setObstacles(buildStandingObstacles(heroSim));
+    debrisSim.setObstacles(buildStandingSlabLedges([heroSim]));
     fluidSim.setObstacleBoxes(cachedOccluders);
   };
 
@@ -1227,9 +1179,9 @@ async function boot(): Promise<void> {
               (outY + (rng() - 0.5) * 0.5) * spd,
               (outZ + (rng() - 0.3) * 0.5) * spd,
             ],
-            size: 0.055 + rng() * 0.09,
+            size: glassShardSize(rng()),
             kind: DebrisKind.GlassShard,
-            color: [0.76, 0.90, 0.96],
+            color: glassShardColor(rng()),
             life: 14 + rng() * 8,
             heat: 0,
             angSpeed: 7 + rng() * 12,
@@ -1277,9 +1229,9 @@ async function boot(): Promise<void> {
               (outY + (rng() - 0.5) * 0.5) * spd,
               (outZ + (rng() - 0.4) * 0.5) * spd,
             ],
-            size: 0.05 + rng() * 0.08,
+            size: glassShardSize(rng()),
             kind: DebrisKind.GlassShard,
-            color: [0.76, 0.90, 0.96],
+            color: glassShardColor(rng()),
             life: 12 + rng() * 8,
             heat: 0,
             angSpeed: 6 + rng() * 10,
@@ -1287,12 +1239,8 @@ async function boot(): Promise<void> {
         }
       } else {
         // Spiderweb stress cracks
-        if (pane.stage === 'intact') {
-          pane.impactU = (rng() - 0.5) * 0.8;
-          pane.impactV = (rng() - 0.5) * 0.8;
-          pane.stage = 'cracked';
-        }
-        pane.stress = Math.min(1.0, pane.stress + 0.35 + Math.min(0.4, eff * 0.25));
+        const stress = pane.stress + 0.35 + Math.min(0.4, eff * 0.25);
+        if (!heroGlass.crackPaneFromPressure(pane, center, stress)) pane.stress = Math.min(1, stress);
         changed = true;
       }
     }
@@ -1347,26 +1295,9 @@ async function boot(): Promise<void> {
     });
   };
 
-  /** Convert any clinging static beam sub-chunks whose host storey has collapsed to dynamic bodies. */
-  const releaseCollapsedBeamChunks = (): void => {
-    if (!heroSim || clingingBeamChunks.length === 0) return;
-    const standingByStorey = heroSim.getStandingByStorey();
-    const patches: DynamicBodyPatch[] = [];
-    for (let i = clingingBeamChunks.length - 1; i >= 0; i--) {
-      const ch = clingingBeamChunks[i];
-      if (ch.storey < 0 || ch.storey >= standingByStorey.length || standingByStorey[ch.storey] === 0) {
-        patches.push({
-          index: ch.bodyId,
-          mass: ch.mass,
-          halfExtents: ch.halfExtents,
-          shapeId: ch.shapeId,
-          vel: [0, 0, -1.6],
-          angVel: [0.4, -0.3, 0.2],
-          flags: (ch.flags & ~(BodyFlag.Static | BodyFlag.Sleeping)) >>> 0,
-        });
-        clingingBeamChunks.splice(i, 1);
-      }
-    }
+  const releaseUnsupportedChunks = (): void => {
+    if (!heroSim) return;
+    const patches = fractureAttachments.releaseUnsupported(heroSim);
     if (patches.length > 0) {
       solver.setBodiesDynamic(patches);
     }
@@ -1374,37 +1305,14 @@ async function boot(): Promise<void> {
 
   let lastRebarSyncKey = -1;
 
-  /** Sync only rebar segments anchored to still-standing storeys (or sheared top rim directly above them). */
   const syncVisibleRebar = (): void => {
     if (!rebarStore || !heroSim) return;
-    const standingByStorey = heroSim.getStandingByStorey();
-    let standingMask = 0;
-    for (let s = 0; s < standingByStorey.length && s < 24; s++) {
-      if (standingByStorey[s] === 1) standingMask |= 1 << s;
-    }
-    const syncKey = rebarStore.version * 65536 + (standingMask & 0xffff);
+    const syncKey = fractureAttachments.version;
     if (syncKey === lastRebarSyncKey) return;
     lastRebarSyncKey = syncKey;
-
-    const allExposed = rebarStore.getExposedSegments();
-    if (allExposed.length === 0 || standingMask === 0) {
-      sandboxRenderer.syncRebar([], syncKey);
-      return;
-    }
-    const { pieces } = heroSim.data;
-    const visible: RebarSegment[] = [];
-    for (let i = 0; i < allExposed.length; i++) {
-      const seg = allExposed[i];
-      const host = pieces[seg.hostBodyId];
-      if (!host) continue;
-      const st = host.storey;
-      const onStanding = st >= 0 && st < standingByStorey.length && standingByStorey[st] === 1;
-      const onShearedRim = st > 0 && st - 1 < standingByStorey.length && standingByStorey[st - 1] === 1;
-      if (onStanding || onShearedRim) {
-        visible.push(seg);
-      }
-    }
-    sandboxRenderer.syncRebar(visible, syncKey);
+    const segments = fractureAttachments.getVisibleRebar(heroSim, rebarStore);
+    visibleRebarCount = segments.length;
+    sandboxRenderer.syncRebar(segments, syncKey);
   };
 
   const applyThermalBeamResult = (res: ThermalBeamResult): void => {
@@ -1419,26 +1327,9 @@ async function boot(): Promise<void> {
       for (const f of res.fractured) {
         toPark.push(f.originalBodyId);
         m3FracturedPieces++;
-        const hostPiece = heroSim.data.pieces[f.originalBodyId];
-        const fallbackMass = Math.max(
-          0.08,
-          (hostPiece?.dynamicMass ?? 1.0) / Math.max(1, f.chunks.length),
-        );
         const startId = solver.bodyCount;
         const added = spawnVoronoiChunks(f.chunks);
-        for (let k = 0; k < added; k++) {
-          const ch = f.chunks[k];
-          if (ch.mass <= 0 || ((ch.flags ?? 0) & BodyFlag.Static) !== 0) {
-            clingingBeamChunks.push({
-              bodyId: startId + k,
-              storey: hostPiece?.storey ?? 0,
-              mass: fallbackMass,
-              halfExtents: ch.halfExtents,
-              shapeId: ch.shapeId ?? SHAPE_OBB,
-              flags: ch.flags ?? BodyFlag.Concrete,
-            });
-          }
-        }
+        fractureAttachments.track(heroSim, f, startId, added);
       }
       if (toPark.length > 0) {
         solver.parkBodies(toPark);
@@ -1457,7 +1348,6 @@ async function boot(): Promise<void> {
         impactIdleChecks = 0;
       }
       solver.wakeBox(res.damage.wakeVolume);
-      releaseCollapsedBeamChunks();
 
       const stressed = heroSim.getStressedStoreys(0.52);
       if (stressed.size > 0) {
@@ -1472,6 +1362,8 @@ async function boot(): Promise<void> {
       }
     }
 
+    if (res.damage || res.fractured.length > 0) releaseUnsupportedChunks();
+
     if (res.steelSevered) {
       m3HeatedSteelSevered++;
       heroDynamicActive = true;
@@ -1484,6 +1376,7 @@ async function boot(): Promise<void> {
   };
 
   const spawnPile = (count: number) => {
+    sceneGeneration++;
     clearAutoBlastTimer();
     cancelActiveSweep();
     heroSim = null;
@@ -1504,7 +1397,7 @@ async function boot(): Promise<void> {
     m4MoundMaxZ = 0;
     autoCompactionCounter = 0;
     crushedStoreySet.clear();
-    clingingBeamChunks.length = 0;
+    fractureAttachments.clear();
     impactCooldownFrames = 0;
 
     currentMode = 'pile';
@@ -1525,11 +1418,13 @@ async function boot(): Promise<void> {
     sandboxRenderer.clearGlass();
     sandboxRenderer.clearRebar();
     lastRebarSyncKey = -1;
+    visibleRebarCount = 0;
     sandboxRenderer.syncThermalScars([]);
     sandboxRenderer.updateThermalBeam(false, null, null, 0);
 
     const spawns = generatePileSpawns(count, hulls, 1337);
     solver.reset(spawns);
+    sandboxRenderer.syncVehicles([]);
     sandboxRenderer.setBodyCount(solver.bodyCount);
 
     if (count > 3000) {
@@ -1542,6 +1437,7 @@ async function boot(): Promise<void> {
   };
 
   const loadHeroBuilding = async (): Promise<HeroLoadResult> => {
+    sceneGeneration++;
     clearAutoBlastTimer();
     cancelActiveSweep();
     currentMode = 'hero';
@@ -1575,7 +1471,7 @@ async function boot(): Promise<void> {
     m4MoundMaxZ = 0;
     autoCompactionCounter = 0;
     crushedStoreySet.clear();
-    clingingBeamChunks.length = 0;
+    fractureAttachments.clear();
     impactCooldownFrames = 0;
     heroDynamicActive = false;
     streetPropsActive = false;
@@ -1585,6 +1481,7 @@ async function boot(): Promise<void> {
     const combinedBodies = [...data.bodies, ...streetBuild.bodies];
     const combinedBonds = [...data.bonds, ...streetBuild.bonds];
     solver.reset(combinedBodies);
+    sandboxRenderer.syncVehicles(streetBuild.carParts);
     solver.setBonds(combinedBonds);
     sandboxRenderer.setBodyCount(solver.bodyCount);
 
@@ -1716,7 +1613,7 @@ async function boot(): Promise<void> {
       spawnVoronoiChunks(voronoiChunks);
     }
     solver.wakeBox(res.wakeVolume);
-    releaseCollapsedBeamChunks();
+    releaseUnsupportedChunks();
 
     // 3-Stage Glass shock + host destruction + frame distortion
     const shockDebris = heroGlass.applyBlastShock([x, y, z], radius, strength);
@@ -1995,7 +1892,7 @@ async function boot(): Promise<void> {
           spawnVoronoiChunks(voronoiChunks);
         }
         solver.wakeBox(damage.wakeVolume);
-        releaseCollapsedBeamChunks();
+        releaseUnsupportedChunks();
 
         // Shatter glass hosted on crushed storeys & spiderweb stressed storeys below
         const releasedIds = damage.dynamicPatches.map((p) => p.index);
@@ -2290,19 +2187,22 @@ async function boot(): Promise<void> {
 
   const carveCrater = (x = 0, y = 0, radius = 10, depth = 4.5) => {
     const res = heightfield.carveCrater(x, y, radius, depth, {
-      hullCount: hulls.templates.length,
+      hullTemplates: hulls.templates,
     });
     solver.uploadHeightfield(heightfield);
     sandboxRenderer.syncHeightfield(heightfield);
 
-    solver.wakeBox({
-      minX: res.dirtyBounds[0] - 2.0,
-      minY: res.dirtyBounds[1] - 2.0,
-      minZ: -20,
-      maxX: res.dirtyBounds[2] + 2.0,
-      maxY: res.dirtyBounds[3] + 2.0,
-      maxZ: 120,
-    });
+    const [minX, minY, maxX, maxY] = res.dirtyBounds;
+    if (maxX > minX && maxY > minY) {
+      solver.wakeBox({
+        minX: minX - 2.0,
+        minY: minY - 2.0,
+        minZ: Math.min(-20, res.minZ - 2),
+        maxX: maxX + 2.0,
+        maxY: maxY + 2.0,
+        maxZ: 120,
+      });
+    }
 
     const room = Math.max(0, solver.maxBodies - solver.bodyCount);
     const slabList = res.slabs.slice(0, room);
@@ -2323,23 +2223,8 @@ async function boot(): Promise<void> {
       sandboxRenderer.setBodyCount(solver.bodyCount);
     }
 
-    // Emit dark asphalt gravel micro-chips from the crater lip
-    const rng = createRng(9901 + Math.round(x * 31 + y * 57 + radius * 13));
-    const gravel: MicroDebrisSpawn[] = [];
-    for (let i = 0; i < 64; i++) {
-      const ang = rng() * Math.PI * 2;
-      const rr = rng() * radius * 0.85;
-      const spd = 4 + rng() * 9;
-      gravel.push({
-        pos: [x + Math.cos(ang) * rr, y + Math.sin(ang) * rr, 0.15 + rng() * 0.4],
-        vel: [Math.cos(ang) * spd * 0.6, Math.sin(ang) * spd * 0.6, 4 + rng() * 8],
-        size: 0.05 + rng() * 0.08,
-        kind: DebrisKind.AsphaltGravel,
-        color: [0.16, 0.16, 0.17],
-        life: 32,
-      });
-    }
-    emitDebris(gravel);
+    const gravelSeed = 9901 + Math.round(x * 31 + y * 57 + radius * 13);
+    emitDebris(buildCraterGravel(heightfield, res.slabs, 64, gravelSeed));
 
     setStatus(
       `Crater carved at (${x.toFixed(1)}, ${y.toFixed(1)}) r=${radius}m d=${depth}m · minZ=${res.minZ.toFixed(2)}m · +${slabList.length} asphalt slabs`,
@@ -2379,16 +2264,16 @@ async function boot(): Promise<void> {
 
   /** Compact buried sleeping rubble chunks into the deformable heightfield & wake surface rubble. */
   const triggerCompaction = async (minSleepSec = 4.5): Promise<CompactionResult> => {
-    if (compactionInFlight || !solver || solver.bodyCount === 0) {
-      return {
+    const emptyResult = (): CompactionResult => ({
         compactedBodyIds: [],
         compactedCount: 0,
         dirtyBounds: null,
         maxMoundZ: m4MoundMaxZ,
         volumeAddedM3: 0,
-      };
-    }
+    });
+    if (compactionInFlight || !solver || solver.bodyCount === 0) return emptyResult();
 
+    const generation = sceneGeneration;
     compactionInFlight = true;
     autoCompactionCounter = 0;
     try {
@@ -2398,6 +2283,7 @@ async function boot(): Promise<void> {
         solver.readBodies(count),
         bondCount > 0 ? solver.readBonds(bondCount) : Promise.resolve(undefined),
       ]);
+      if (generation !== sceneGeneration) return emptyResult();
       const res = compactBuriedRubble(bodiesData, count, heightfield, {
         minSleepSec,
       });
@@ -2565,13 +2451,6 @@ async function boot(): Promise<void> {
           spStep.burntBodyIds.map((index) => ({ index, setMask: BodyFlag.Burnt })),
         );
       }
-      if (spStep.dynamicPatches.length > 0) {
-        solver.setBodiesDynamic(spStep.dynamicPatches);
-        streetPropsActive = true;
-      }
-      if (spStep.heatUpdates.length > 0) {
-        solver.setBodyHeat(spStep.heatUpdates);
-      }
       if (spStep.debris.length > 0) {
         emitDebris(spStep.debris);
       }
@@ -2603,9 +2482,16 @@ async function boot(): Promise<void> {
           cb.radius * 1.35,
           cb.strength * 0.85,
           occFn,
+          undefined,
+          cb.carId,
         );
         applyStreetInteraction(secondaryStreet);
       }
+      if (spStep.dynamicPatches.length > 0) {
+        solver.setBodiesDynamic(spStep.dynamicPatches);
+        streetPropsActive = true;
+      }
+      if (spStep.heatUpdates.length > 0) solver.setBodyHeat(spStep.heatUpdates);
     }
 
     solver.step(FIXED_DT);
@@ -2731,7 +2617,7 @@ async function boot(): Promise<void> {
       const isStatic = invMass <= 0 || (flags & BodyFlag.Static) !== 0;
       const isSleeping = !isStatic && (flags & BodyFlag.Sleeping) !== 0;
 
-      const bounds = computeBodyWorldBounds(px, py, pz, qx, qy, qz, qw, hx, hy, hz, shapeId, hulls);
+      const bounds = computeBodyWorldBounds(px, py, pz, qx, qy, qz, qw, hx, hy, hz, shapeId, hulls, flags);
       const centerGroundZ = heightfield.sampleHeight(px, py);
 
       if (!isStatic) {

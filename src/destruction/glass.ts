@@ -56,6 +56,23 @@ function dot3(a: Vec3, b: Vec3): number {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+export function glassShardSize(sample: number): number {
+  return 0.025 + sample * sample * 0.085;
+}
+
+export function glassShardColor(tint: number): Vec3 {
+  return [0.13 + tint * 0.12, 0.22 + tint * 0.15, 0.25 + tint * 0.16];
+}
+
+export function glassPaneSeed(pane: GlassPaneState): number {
+  const [x, y, z] = pane.pos;
+  const hash = Math.imul(Math.round(x * 100), 0x9e3779b1)
+    ^ Math.imul(Math.round(y * 100), 0x85ebca6b)
+    ^ Math.imul(Math.round(z * 100), 0xc2b2ae35)
+    ^ pane.id;
+  return (Math.imul(hash ^ (hash >>> 16), 0x7feb352d) >>> 0) / 0xffffffff;
+}
+
 export interface GlassCounts {
   total: number;
   intact: number;
@@ -215,13 +232,29 @@ export class HeroGlassSystem {
     this.version++;
   }
 
-  private projectToUV(pane: GlassPaneState, worldPoint: Vec3): [number, number] {
+  pressureCrackOrigin(pane: GlassPaneState, worldPoint: Vec3): [number, number] {
     const dx = worldPoint[0] - pane.pos[0];
     const dy = worldPoint[1] - pane.pos[1];
     const dz = worldPoint[2] - pane.pos[2];
     const u = (dx * pane.right[0] + dy * pane.right[1] + dz * pane.right[2]) / pane.halfWidth;
     const v = (dx * pane.up[0] + dy * pane.up[1] + dz * pane.up[2]) / pane.halfHeight;
-    return [clamp(u, -0.88, 0.88), clamp(v, -0.88, 0.88)];
+    // A distant pressure wave loads the frame, so its projected origin only biases where glass fails.
+    const seed = glassPaneSeed(pane);
+    const jitterU = seed * 2 - 1;
+    const jitterV = ((seed * 19.618) % 1) * 2 - 1;
+    const pressureU = u / (1 + Math.abs(u));
+    const pressureV = v / (1 + Math.abs(v));
+    return [pressureU * 0.46 + jitterU * 0.33, pressureV * 0.46 + jitterV * 0.33];
+  }
+
+  /** First visible crack from a passing pressure front. */
+  crackPaneFromPressure(pane: GlassPaneState, center: Vec3, stress: number): boolean {
+    if (pane.stage !== 'intact') return false;
+    [pane.impactU, pane.impactV] = this.pressureCrackOrigin(pane, center);
+    pane.stress = clamp(stress, 0.25, 0.92);
+    pane.stage = 'cracked';
+    this.version++;
+    return true;
   }
 
   private emitPaneShards(
@@ -249,12 +282,17 @@ export class HeroGlassSystem {
     for (let i = 0; i < count; i++) {
       let u: number;
       let v: number;
-      if (removedSectors.length > 0) {
+      if (removedSectors.length > 0 && removedSectors.length < GLASS_SECTOR_COUNT) {
         const sec = removedSectors[i % removedSectors.length];
-        const ang = sectorCenterAngle(sec) + (this.rng() - 0.5) * 0.45;
-        const rad = 0.15 + this.rng() * 0.72;
-        u = clamp(pane.impactU + Math.cos(ang) * rad, -0.95, 0.95);
-        v = clamp(pane.impactV + Math.sin(ang) * rad, -0.95, 0.95);
+        const ang = sectorCenterAngle(sec) + (this.rng() - 0.5) * 0.32;
+        const dx = Math.cos(ang);
+        const dy = Math.sin(ang);
+        // Stop the ray at the pane edge without clamping coordinates across a sector boundary.
+        const edgeU = (Math.sign(dx) * 0.95 - pane.impactU) / dx;
+        const edgeV = (Math.sign(dy) * 0.95 - pane.impactV) / dy;
+        const rad = Math.min(edgeU, edgeV) * (0.25 + this.rng() * 0.68);
+        u = pane.impactU + dx * rad;
+        v = pane.impactV + dy * rad;
       } else {
         u = (this.rng() * 2 - 1) * 0.92;
         v = (this.rng() * 2 - 1) * 0.92;
@@ -279,10 +317,10 @@ export class HeroGlassSystem {
       out.push({
         pos,
         vel: [vx, vy, vz],
-        size: 0.065 + this.rng() * 0.12,
+        size: glassShardSize(this.rng()),
         kind: DebrisKind.GlassShard,
-        color: [0.72 + tint * 0.22, 0.87 + tint * 0.11, 0.94 + tint * 0.06],
-        life: 26 + this.rng() * 12,
+        color: glassShardColor(tint),
+        life: 10 + this.rng() * 8,
         heat: 0,
         angSpeed: 6 + this.rng() * 13,
       });
@@ -328,14 +366,16 @@ export class HeroGlassSystem {
             ]
           : [pane.normal[0], pane.normal[1], 0.2];
 
-      const [u, v] = this.projectToUV(pane, center);
+      const [u, v] = this.pressureCrackOrigin(pane, center);
 
       if (dist < coreR) {
         // Stage 3: Full shatter
         const removedMask = pane.sectorMask;
         const surviving = popcount12(removedMask);
-        pane.impactU = u;
-        pane.impactV = v;
+        if (pane.stage !== 'partial') {
+          pane.impactU = u;
+          pane.impactV = v;
+        }
         pane.stress = 1.0;
         pane.sectorMask = 0;
         pane.stage = 'broken';

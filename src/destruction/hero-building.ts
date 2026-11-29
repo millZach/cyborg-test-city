@@ -1510,12 +1510,38 @@ export class HeroBuildingSim {
     return grounded;
   }
 
+  private computeGroundedBodies(): Uint8Array {
+    const { pieces, bodyToBonds, bonds } = this.data;
+    const grounded = new Uint8Array(pieces.length);
+    const queue: number[] = [];
+    for (const piece of pieces) {
+      if (this.standing[piece.bodyId] === 1 && piece.pos[2] - piece.halfExtents[2] <= 0.08) {
+        grounded[piece.bodyId] = 1;
+        queue.push(piece.bodyId);
+      }
+    }
+    for (let head = 0; head < queue.length; head++) {
+      const body = queue[head];
+      for (const bondId of bodyToBonds[body]) {
+        if (this.bondBroken[bondId]) continue;
+        const bond = bonds[bondId];
+        const other = bond.bodyA === body ? bond.bodyB : bond.bodyA;
+        if (this.standing[other] === 1 && !grounded[other]) {
+          grounded[other] = 1;
+          queue.push(other);
+        }
+      }
+    }
+    return grounded;
+  }
+
   /**
-   * Independent audit confirming every still-standing piece is connected
-   * through alive structural elements to fixed ground nodes (z = 0).
+   * Audit both the stress model and the actual surviving body joints.
+   * A grounded stress node can remain after its panel lost every physical connection.
    */
   auditStandingSupport(): StandingSupportAudit {
     const grounded = this.computeGroundedNodes();
+    const groundedBodies = this.computeGroundedBodies();
     const { pieces, elements } = this.data;
     let standingCount = 0;
     let floatingStandingPieces = 0;
@@ -1524,7 +1550,7 @@ export class HeroBuildingSim {
       if (this.standing[i] !== 1) continue;
       standingCount++;
       const p = pieces[i];
-      let supported = p.nodeIds.length > 0;
+      let supported = groundedBodies[i] === 1 && p.nodeIds.length > 0;
       if (supported && p.elementId >= 0) {
         const el = elements[p.elementId];
         if (!el.alive || grounded[el.nodeA] === 0 || grounded[el.nodeB] === 0) {
@@ -1552,7 +1578,7 @@ export class HeroBuildingSim {
    * progressive 6-DOF structural stress waves so overloaded cantilevers snap
    * and detached islands release with their internal GPU bonds KEPT LIVE.
    */
-  applyBlast(center: Vec3, radius: number, strength = 22): HeroDamageResult {
+  applyBlast(center: Vec3, radius: number, strength = 22, directlyHit?: ReadonlySet<number>): HeroDamageResult {
     this.blastCounter++;
     const rng = createRng(1337 + this.blastCounter * 7919);
     const { pieces, elements, bonds, bodyToBonds, nodes } = this.data;
@@ -1575,7 +1601,7 @@ export class HeroBuildingSim {
       const dx = p.pos[0] - bx;
       const dy = p.pos[1] - by;
       const dz = p.pos[2] - bz;
-      if (dx * dx + dy * dy + dz * dz <= r2) {
+      if (dx * dx + dy * dy + dz * dz <= r2 || directlyHit?.has(i)) {
         this.standing[i] = 0;
         blastedPieces.add(i);
 
@@ -1808,12 +1834,13 @@ export class HeroBuildingSim {
     while (changed) {
       changed = false;
       const grounded = this.computeGroundedNodes();
+      const groundedBodies = this.computeGroundedBodies();
       const extraDeadElements: number[] = [];
 
       for (let i = 0; i < pieces.length; i++) {
         if (this.standing[i] !== 1) continue;
         const p = pieces[i];
-        let supported = p.nodeIds.length > 0;
+        let supported = groundedBodies[i] === 1 && p.nodeIds.length > 0;
         if (supported && p.elementId >= 0) {
           const el = elements[p.elementId];
           if (!el.alive || grounded[el.nodeA] === 0 || grounded[el.nodeB] === 0) {
@@ -2302,12 +2329,13 @@ export class HeroBuildingSim {
     while (changed) {
       changed = false;
       const grounded = this.computeGroundedNodes();
+      const groundedBodies = this.computeGroundedBodies();
       const extraDeadElements: number[] = [];
 
       for (let i = 0; i < pieces.length; i++) {
         if (this.standing[i] !== 1) continue;
         const p = pieces[i];
-        let supported = p.nodeIds.length > 0;
+        let supported = groundedBodies[i] === 1 && p.nodeIds.length > 0;
         if (supported && p.elementId >= 0) {
           const el = elements[p.elementId];
           if (!el.alive || grounded[el.nodeA] === 0 || grounded[el.nodeB] === 0) {

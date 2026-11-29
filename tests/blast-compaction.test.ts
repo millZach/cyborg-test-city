@@ -379,8 +379,8 @@ describe('compactBuriedRubble', () => {
       excludeBodyIds: new Set([18]),
     });
 
-    expect(res.compactedCount).toBe(16);
-    expect(res.compactedBodyIds.length).toBe(16);
+    // The exposed upper layer must stay in the solver and remain visible.
+    expect([...res.compactedBodyIds].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     expect(res.compactedBodyIds).not.toContain(16);
     expect(res.compactedBodyIds).not.toContain(17);
     expect(res.compactedBodyIds).not.toContain(18);

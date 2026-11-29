@@ -42,10 +42,12 @@ import {
   type Prop,
 } from '../world/types.ts';
 import { HeroBuildingSim } from './hero-building.ts';
-import { HeroGlassSystem } from './glass.ts';
+import { HeroGlassSystem, glassShardColor, glassShardSize } from './glass.ts';
 import { RebarCageStore } from './rebar.ts';
 import {
+  CAR_AXLE_WELD,
   CAR_PAINT_COUNT,
+  CAR_SHELL_WELD,
   CAR_WHEEL_PAINT_ID,
   StreetPropsManager,
   type CarPartMeta,
@@ -411,10 +413,10 @@ export class DistrictGlassSystem extends HeroGlassSystem {
           (py + (this.v2Rng() * 2 - 1) * spread) * speed,
           (pz + (this.v2Rng() * 2 - 1) * spread) * speed + (this.v2Rng() * 1.2 - 0.35),
         ],
-        size: 0.065 + this.v2Rng() * 0.12,
+        size: glassShardSize(this.v2Rng()),
         kind: DebrisKind.GlassShard,
-        color: [0.72 + tint * 0.22, 0.87 + tint * 0.11, 0.94 + tint * 0.06],
-        life: 24 + this.v2Rng() * 12,
+        color: glassShardColor(tint),
+        life: 10 + this.v2Rng() * 8,
         heat: 0,
         angSpeed: 6 + this.v2Rng() * 13,
       });
@@ -1963,20 +1965,21 @@ interface CarBondSpec {
   ductile?: boolean;
   yieldRatio?: number;
   maxPlasticAngle?: number;
+  compliance?: number;
 }
 
 const CAR_BOND_SPECS: readonly CarBondSpec[] = [
-  { a: 0, b: 1, jointLocal: [-0.15, 0.0, 0.79], maxForce: 120, maxMoment: 45, ductile: true, yieldRatio: 0.55, maxPlasticAngle: 0.38 },
+  { a: 0, b: 1, jointLocal: [-0.15, 0.0, 0.79], ...CAR_SHELL_WELD },
   { a: 0, b: 2, jointLocal: [1.45, 0.0, 0.79], maxForce: 14, maxMoment: 5 },
   { a: 0, b: 3, jointLocal: [-1.62, 0.0, 0.79], maxForce: 14, maxMoment: 5 },
   { a: 0, b: 4, jointLocal: [-0.08, 0.88, 0.58], maxForce: 16, maxMoment: 6 },
   { a: 0, b: 5, jointLocal: [-0.08, -0.88, 0.58], maxForce: 16, maxMoment: 6 },
   { a: 1, b: 4, jointLocal: [-0.08, 0.86, 0.94], maxForce: 10, maxMoment: 4 },
   { a: 1, b: 5, jointLocal: [-0.08, -0.86, 0.94], maxForce: 10, maxMoment: 4 },
-  { a: 0, b: 6, jointLocal: [1.35, 0.82, 0.36], maxForce: 28, maxMoment: 10 },
-  { a: 0, b: 7, jointLocal: [1.35, -0.82, 0.36], maxForce: 28, maxMoment: 10 },
-  { a: 0, b: 8, jointLocal: [-1.35, 0.82, 0.36], maxForce: 28, maxMoment: 10 },
-  { a: 0, b: 9, jointLocal: [-1.35, -0.82, 0.36], maxForce: 28, maxMoment: 10 },
+  { a: 0, b: 6, jointLocal: [1.35, 0.82, 0.36], ...CAR_AXLE_WELD },
+  { a: 0, b: 7, jointLocal: [1.35, -0.82, 0.36], ...CAR_AXLE_WELD },
+  { a: 0, b: 8, jointLocal: [-1.35, 0.82, 0.36], ...CAR_AXLE_WELD },
+  { a: 0, b: 9, jointLocal: [-1.35, -0.82, 0.36], ...CAR_AXLE_WELD },
 ];
 
 const LAMP_SEGMENT_TEMPLATES: readonly { localOffset: Vec3; halfExtents: Vec3; mass: number }[] = [
@@ -2125,7 +2128,7 @@ function buildDistrictStreetCarsAndProps(
         ductile: bs.ductile ?? false,
         yieldRatio: bs.yieldRatio ?? 1.0,
         maxPlasticAngle: bs.maxPlasticAngle ?? 0.08,
-        compliance: 0,
+        compliance: bs.compliance ?? 0,
       });
       bondIds.push(bondId);
     }

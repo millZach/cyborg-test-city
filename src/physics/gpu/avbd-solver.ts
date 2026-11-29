@@ -63,10 +63,14 @@ import { computeBodyInvInertia } from '../shapes.ts';
 import type { DeformableHeightfield } from '../heightfield.ts';
 
 import broadphaseWgsl from './broadphase.wgsl?raw';
-import narrowphaseWgsl from './narrowphase.wgsl?raw';
+import narrowphaseSource from './narrowphase.wgsl?raw';
 import solveAvbdWgsl from './solve_avbd.wgsl?raw';
-import sleepWgsl from './sleep.wgsl?raw';
+import sleepSource from './sleep.wgsl?raw';
 import bondsWgsl from './bonds.wgsl?raw';
+import { TYRE_CONTACT_WGSL } from '../tyre-profile.ts';
+
+const narrowphaseWgsl = TYRE_CONTACT_WGSL + narrowphaseSource;
+const sleepWgsl = TYRE_CONTACT_WGSL + sleepSource;
 
 export const HASH_TABLE_SIZE = 65536;
 export const MAX_CELL_BODIES = 24;

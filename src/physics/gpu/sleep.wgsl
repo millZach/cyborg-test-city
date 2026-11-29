@@ -191,7 +191,7 @@ fn sampleHeight(x: f32, y: f32) -> f32 {
   return mix(mix(h00, h10, tx), mix(h01, h11, tx), ty);
 }
 
-// Returns vec2(minGroundGap, lowestWorldZ) over all corners/vertices of body b
+// Returns vec2(minGroundGap, lowestWorldZ) over the body's terrain contact points.
 fn computeGroundClearance(b: Body) -> vec2<f32> {
   let pos = b.pos_invMass.xyz;
   let quat = b.quat;
@@ -201,26 +201,33 @@ fn computeGroundClearance(b: Body) -> vec2<f32> {
   var minGap = 1e9;
   var lowestZ = 1e9;
 
-  if (shapeId == 0u || shapeId > params.hullCount) {
-    for (var k = 0u; k < 8u; k = k + 1u) {
+  let tyre = hasTyreProfile(bitcast<u32>(b.ang_flags.w));
+  let hull = shapeId > 0u && shapeId <= params.hullCount;
+  var sampleCount = 8u;
+  var vertOff = 0u;
+  if (tyre) {
+    sampleCount = TYRE_POINT_COUNT;
+  } else if (hull) {
+    let hdr = readHullHeader(shapeId);
+    vertOff = hdr.x;
+    sampleCount = min(hdr.y, 64u);
+  }
+  for (var k = 0u; k < sampleCount; k = k + 1u) {
+    var localP = vec3<f32>(0.0);
+    if (tyre) {
+      localP = tyreContactVertex(k, h);
+    } else if (hull) {
+      localP = readHullVert(vertOff + k) * h;
+    } else {
       let sx = select(-1.0, 1.0, (k & 1u) != 0u);
       let sy = select(-1.0, 1.0, (k & 2u) != 0u);
       let sz = select(-1.0, 1.0, (k & 4u) != 0u);
-      let pW = pos + quatRotate(quat, vec3<f32>(sx * h.x, sy * h.y, sz * h.z));
-      let hfZ = sampleHeight(pW.x, pW.y);
-      minGap = min(minGap, pW.z - hfZ);
-      lowestZ = min(lowestZ, pW.z);
+      localP = vec3<f32>(sx * h.x, sy * h.y, sz * h.z);
     }
-  } else {
-    let hdr = readHullHeader(shapeId);
-    let vertOff = hdr.x;
-    let vertCount = min(hdr.y, 64u);
-    for (var v = 0u; v < vertCount; v = v + 1u) {
-      let pW = pos + quatRotate(quat, readHullVert(vertOff + v) * h);
-      let hfZ = sampleHeight(pW.x, pW.y);
-      minGap = min(minGap, pW.z - hfZ);
-      lowestZ = min(lowestZ, pW.z);
-    }
+    let pW = pos + quatRotate(quat, localP);
+    let hfZ = sampleHeight(pW.x, pW.y);
+    minGap = min(minGap, pW.z - hfZ);
+    lowestZ = min(lowestZ, pW.z);
   }
 
   return vec2<f32>(minGap, lowestZ);
@@ -456,6 +463,9 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
         b.vel_sleep.z = min(b.vel_sleep.z, -0.02);
       }
       bodies[i] = b;
+    } else {
+      // Compaction reads elapsed sleep time from this lane.
+      bodies[i].vel_sleep.w = sleepTimer + params.dt;
     }
     return;
   }
@@ -467,7 +477,7 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
     sleepTimer = sleepTimer + params.dt;
     if (sleepTimer >= params.sleepTime) {
       flags = (flags | FLAG_SLEEPING) & (~FLAG_WAKE_PENDING);
-      b.vel_sleep = vec4<f32>(0.0, 0.0, 0.0, sleepTimer);
+      b.vel_sleep = vec4<f32>(0.0);
       b.ang_flags = vec4<f32>(0.0, 0.0, 0.0, bitcast<f32>(flags));
       b.prevPos_rest = vec4<f32>(b.pos_invMass.xyz, b.prevPos_rest.w);
       b.prevQuat = b.quat;

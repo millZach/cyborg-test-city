@@ -575,7 +575,10 @@ export interface StoreyImpactLoad {
 export interface M3Stats {
   fracturedPieces: number;
   spawnedVoronoiChunks: number;
+  /** Rods exposed since the last reset, including those whose supports fell. */
   exposedRebarCount: number;
+  /** Supported rebar segments submitted at the last renderer update. */
+  visibleRebarCount: number;
   glassTotal: number;
   glassIntact: number;
   glassCracked: number;
@@ -757,7 +760,10 @@ export interface V2WorldStats {
   yieldedBonds: number;
   fracturedPieces: number;
   spawnedVoronoiChunks: number;
+  /** Rods exposed since the last reset, including those whose supports fell. */
   exposedRebarCount: number;
+  /** Supported rebar segments submitted at the last renderer update. */
+  visibleRebarCount: number;
   glassTotal: number;
   glassIntact: number;
   glassCracked: number;

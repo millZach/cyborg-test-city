@@ -45,17 +45,27 @@ import {
   type Quat,
   type Vec3,
 } from '../physics/types.ts';
+import { CAR_WHEEL_PAINT_ID } from '../physics/tyre-profile.ts';
+import { glassShardColor, glassShardSize } from './glass.ts';
 
 // ---------------------------------------------------------------------------
 // Public Paint Constants & Types
 // ---------------------------------------------------------------------------
 
 /** Paint ID for dark rubber car tires/wheels (bits 24..27 of Body.flags). */
-export const CAR_WHEEL_PAINT_ID = 15;
+export { CAR_WHEEL_PAINT_ID };
 /** Paint ID for tinted automotive glass (bits 24..27 of Body.flags). */
 export const CAR_GLASS_PAINT_ID = 14;
 /** Number of distinct civic vehicle body paint colors (paintId 0..5). */
 export const CAR_PAINT_COUNT = 6;
+
+// Load-bearing welds withstand a wreck's landing. Doors, loose panels and the
+// axle selected for detachment still separate explicitly during the blast/fuse.
+export const CAR_SHELL_WELD = {
+  maxForce: 480, maxMoment: 160, ductile: true, yieldRatio: 0.55, maxPlasticAngle: 0.38,
+} as const;
+// The suspension gives under peak tyre load but can tear at its finite limits.
+export const CAR_AXLE_WELD = { maxForce: 135, maxMoment: 45, compliance: 0.001 } as const;
 
 // Bond buffer float offsets matching src/physics/gpu/avbd-solver.ts & bonds.wgsl
 const BOND_OFF_FLAGS = 2;
@@ -216,6 +226,12 @@ function normalize3(v: Vec3, fallback: Vec3 = [0, 0, 1]): Vec3 {
   return [v[0] / len, v[1] / len, v[2] / len];
 }
 
+function wreckHeat(kind: CarPartKind, heat: number): number {
+  if (kind === 'chassis') return heat;
+  if (kind === 'cabin') return heat * 0.58;
+  return heat * (kind.startsWith('wheel-') ? 0.12 : 0.32);
+}
+
 // ---------------------------------------------------------------------------
 // Car Part Specification (10-body GPU AVBD Bonded Assembly)
 // ---------------------------------------------------------------------------
@@ -257,12 +273,13 @@ interface CarBondSpec {
   ductile?: boolean;
   yieldRatio?: number;
   maxPlasticAngle?: number;
+  compliance?: number;
   detachable: boolean;
 }
 
 const CAR_BOND_SPECS: readonly CarBondSpec[] = [
   // 0: chassis <-> cabin (strong ductile frame weld)
-  { a: 0, b: 1, jointLocal: [-0.15, 0.0, 0.79], maxForce: 120, maxMoment: 45, ductile: true, yieldRatio: 0.55, maxPlasticAngle: 0.38, detachable: false },
+  { a: 0, b: 1, jointLocal: [-0.15, 0.0, 0.79], ...CAR_SHELL_WELD, detachable: false },
   // 1: chassis <-> hood
   { a: 0, b: 2, jointLocal: [1.45, 0.0, 0.79], maxForce: 14, maxMoment: 5, detachable: true },
   // 2: chassis <-> trunk
@@ -276,10 +293,10 @@ const CAR_BOND_SPECS: readonly CarBondSpec[] = [
   // 6: cabin <-> door-r (upper door frame)
   { a: 1, b: 5, jointLocal: [-0.08, -0.86, 0.94], maxForce: 10, maxMoment: 4, detachable: true },
   // 7..10: chassis <-> 4 wheels (breakable axle mounts)
-  { a: 0, b: 6, jointLocal: [1.35, 0.82, 0.36], maxForce: 28, maxMoment: 10, detachable: true },
-  { a: 0, b: 7, jointLocal: [1.35, -0.82, 0.36], maxForce: 28, maxMoment: 10, detachable: true },
-  { a: 0, b: 8, jointLocal: [-1.35, 0.82, 0.36], maxForce: 28, maxMoment: 10, detachable: true },
-  { a: 0, b: 9, jointLocal: [-1.35, -0.82, 0.36], maxForce: 28, maxMoment: 10, detachable: true },
+  { a: 0, b: 6, jointLocal: [1.35, 0.82, 0.36], ...CAR_AXLE_WELD, detachable: true },
+  { a: 0, b: 7, jointLocal: [1.35, -0.82, 0.36], ...CAR_AXLE_WELD, detachable: true },
+  { a: 0, b: 8, jointLocal: [-1.35, 0.82, 0.36], ...CAR_AXLE_WELD, detachable: true },
+  { a: 0, b: 9, jointLocal: [-1.35, -0.82, 0.36], ...CAR_AXLE_WELD, detachable: true },
 ];
 
 // ---------------------------------------------------------------------------
@@ -412,7 +429,7 @@ export function buildStreetCarsAndProps(opts: StreetPropsBuildOptions = {}): Str
         ductile: bs.ductile ?? false,
         yieldRatio: bs.yieldRatio ?? 1.0,
         maxPlasticAngle: bs.maxPlasticAngle ?? 0.08,
-        compliance: 0,
+        compliance: bs.compliance ?? 0,
       });
       bondIds.push(bondId);
     }
@@ -647,7 +664,7 @@ export class StreetPropsManager {
     return this.propPartByBody.get(bodyId);
   }
 
-  /** Wake all 10 parts of a car into live dynamic simulation with optional velocity/spin. */
+  /** Wake a car with a chassis velocity and shared angular velocity. */
   wakeCar(carId: number, vel: Vec3 = [0, 0, 0], angVel: Vec3 = [0, 0, 0]): DynamicBodyPatch[] {
     const car = this.cars[carId];
     if (!car) return [];
@@ -663,7 +680,7 @@ export class StreetPropsManager {
         mass: p.dynamicMass,
         halfExtents: [p.halfExtents[0], p.halfExtents[1], p.halfExtents[2]],
         shapeId: SHAPE_OBB,
-        vel: [vel[0], vel[1], vel[2]],
+        vel: this.carPartVelocity(car, p, vel, angVel),
         angVel: [angVel[0], angVel[1], angVel[2]],
         flags,
       });
@@ -793,6 +810,7 @@ export class StreetPropsManager {
     strength: number,
     occlusionFn?: (target: Vec3) => number,
     bodiesData?: Float32Array,
+    sourceCarId?: number,
   ): StreetInteractionResult {
     this.syncCarCenters(bodiesData);
 
@@ -812,6 +830,7 @@ export class StreetPropsManager {
     // 1. Cars within blast/shockwave envelope
     for (let i = 0; i < this.cars.length; i++) {
       const car = this.cars[i];
+      if (car.id === sourceCarId) continue;
       const dx = car.center[0] - center[0];
       const dy = car.center[1] - center[1];
       const dz = car.center[2] - center[2];
@@ -830,42 +849,9 @@ export class StreetPropsManager {
       const spinAxis = normalize3(cross3(outDir, [0, 0, 1]), [1, 0, 0]);
       const parts = this.carPartsList[i];
 
-      // Wake all parts of the affected car with attenuated radial push
-      for (let p = 0; p < parts.length; p++) {
-        const part = parts[p];
-        const isLight = part.kind !== 'chassis' && part.kind !== 'cabin';
-        const mult = isLight ? 1.25 : 0.85;
-        let flags = part.flags;
-        if (car.exploded) flags = (flags | BodyFlag.Burnt) >>> 0;
-        if (car.heat > 0) flags = packBodyHeat(flags, car.heat);
-        dynamicPatches.push({
-          index: part.bodyId,
-          mass: part.dynamicMass,
-          halfExtents: [part.halfExtents[0], part.halfExtents[1], part.halfExtents[2]],
-          shapeId: SHAPE_OBB,
-          vel: [
-            outDir[0] * pushSpeed * mult,
-            outDir[1] * pushSpeed * mult,
-            Math.max(1.2, outDir[2] * pushSpeed * mult + 1.8 * falloff * atten),
-          ],
-          angVel: [
-            spinAxis[0] * effStrength * 0.22 * mult,
-            spinAxis[1] * effStrength * 0.22 * mult,
-            (this.rng() - 0.5) * effStrength * 0.2,
-          ],
-          flags,
-        });
-      }
-
-      // Shatter car windshields into glittering GlassShard debris
-      if (dist <= safeRadius * 1.25 && effStrength >= 1.8) {
-        this.emitWindshieldShards(car.center, outDir, Math.min(18, Math.round(8 + effStrength * 0.6)), debris);
-      }
-
-      // Detach loose panels if blast is close & strong
+      // Release both joints of each door before its loose-panel impulse.
       if (dist <= safeRadius * 0.9 && effStrength >= 4.0) {
-        // Break hood, trunk, or nearest door bonds (indices 1..4)
-        for (let b = 1; b <= 4 && b < car.bondIds.length; b++) {
+        for (let b = 1; b <= 6 && b < car.bondIds.length; b++) {
           const bondId = car.bondIds[b];
           if (!this.brokenBondIds.has(bondId)) {
             this.brokenBondIds.add(bondId);
@@ -876,6 +862,52 @@ export class StreetPropsManager {
             }
           }
         }
+      }
+
+      const frameVelocity: Vec3 = [
+        outDir[0] * pushSpeed * 0.85,
+        outDir[1] * pushSpeed * 0.85,
+        Math.max(1.2, outDir[2] * pushSpeed * 0.85 + 1.8 * falloff * atten),
+      ];
+      const frameSpin: Vec3 = [
+        spinAxis[0] * effStrength * 0.22 * 0.85,
+        spinAxis[1] * effStrength * 0.22 * 0.85,
+        (this.rng() - 0.5) * effStrength * 0.2,
+      ];
+
+      // The cabin and attached wheels inherit one rigid velocity field.
+      for (let p = 0; p < parts.length; p++) {
+        const part = parts[p];
+        const detached = this.detachedPartBodyIds.has(part.bodyId);
+        let flags = part.flags;
+        if (car.exploded) flags = (flags | BodyFlag.Burnt) >>> 0;
+        if (!car.exploded && car.heat > 0) flags = packBodyHeat(flags, car.heat);
+        dynamicPatches.push({
+          index: part.bodyId,
+          mass: part.dynamicMass,
+          halfExtents: [part.halfExtents[0], part.halfExtents[1], part.halfExtents[2]],
+          shapeId: SHAPE_OBB,
+          vel: detached
+            ? [
+              outDir[0] * pushSpeed * 1.25,
+              outDir[1] * pushSpeed * 1.25,
+              Math.max(1.2, outDir[2] * pushSpeed * 1.25 + 1.8 * falloff * atten),
+            ]
+            : this.carPartVelocity(car, part, frameVelocity, frameSpin),
+          angVel: detached
+            ? [
+              spinAxis[0] * effStrength * 0.22 * 1.25,
+              spinAxis[1] * effStrength * 0.22 * 1.25,
+              (this.rng() - 0.5) * effStrength * 0.2,
+            ]
+            : frameSpin,
+          flags,
+        });
+      }
+
+      // Shatter car windshields into glittering GlassShard debris
+      if (!car.exploded && dist <= safeRadius * 1.25 && effStrength >= 1.8) {
+        this.emitWindshieldShards(car.center, outDir, Math.min(18, Math.round(8 + effStrength * 0.6)), debris);
       }
 
       // Ignite fuel tank when inside blast ignition radius (1.15 * radius) with sufficient unoccluded pressure
@@ -1270,15 +1302,17 @@ export class StreetPropsManager {
       car.exploded = true;
       car.fuseTimer = -1;
       car.burnRemaining = CAR_BURN_DURATION;
-      car.heat = 1.0;
+      car.heat = 0.38;
       detonatedCarIds.push(car.id);
 
       const cx = car.center[0];
       const cy = car.center[1];
       const cz = car.center[2];
 
-      // Break all panel & wheel bonds (indices 1..10 -> 10 bonds per car)
+      // Panels and one axle separate. Leaving the other axle attached keeps a readable wreck silhouette.
+      const retainedAxle = this.rng() < 0.5 ? 7 : 9;
       for (let b = 1; b < car.bondIds.length; b++) {
+        if (b === retainedAxle || b === retainedAxle + 1) continue;
         const bondId = car.bondIds[b];
         if (!this.brokenBondIds.has(bondId)) {
           this.brokenBondIds.add(bondId);
@@ -1290,11 +1324,13 @@ export class StreetPropsManager {
         }
       }
 
-      // Wake & launch all 10 parts with BodyFlag.Burnt set!
       const parts = this.carPartsList[i];
+      const rollSign = this.rng() < 0.5 ? 1 : -1;
+      const frameVelocity = rotateXY([0.2, rollSign * (1.2 + this.rng() * 0.8), 2.3 + this.rng() * 0.7], car.heading);
+      const frameSpin = rotateXY([rollSign * (1.2 + this.rng() * 0.7), 0.15, 0.22 * rollSign], car.heading);
       for (let p = 0; p < parts.length; p++) {
         const part = parts[p];
-        const burntFlags = packBodyHeat((part.flags | BodyFlag.Burnt) >>> 0, 0.85);
+        const burntFlags = packBodyHeat(part.flags | BodyFlag.Burnt, wreckHeat(part.kind, car.heat));
         burntBodyIds.push(part.bodyId);
         flagUpdates.push({ index: part.bodyId, flags: burntFlags });
 
@@ -1302,26 +1338,13 @@ export class StreetPropsManager {
         let vel: Vec3;
         let angVel: Vec3;
 
-        if (part.kind === 'chassis' || part.kind === 'cabin') {
-          const flipDir = rotateXY([0, this.rng() < 0.5 ? 1 : -1, 0], car.heading);
-          vel = [
-            flipDir[0] * (1.2 + this.rng() * 1.4),
-            flipDir[1] * (1.2 + this.rng() * 1.4),
-            4.8 + this.rng() * 1.8,
-          ];
-          const rollAxis = rotateXY([1, 0.25 * (this.rng() - 0.5), 0], car.heading);
-          const rollSign = this.rng() < 0.5 ? 1 : -1;
-          const rollRate = 2.8 + this.rng() * 2.2;
-          angVel = [rollAxis[0] * rollRate * rollSign, rollAxis[1] * rollRate * rollSign, (this.rng() - 0.5) * 1.8];
+        if (!this.detachedPartBodyIds.has(part.bodyId)) {
+          vel = this.carPartVelocity(car, part, frameVelocity, frameSpin);
+          angVel = frameSpin;
         } else {
-          // Hood, trunk, doors, wheels blast outward & upward with dramatic tumble spin
           const outDir = normalize3([worldOff[0], worldOff[1], 0.55], [0, 0, 1]);
-          const horizSpeed = part.kind === 'hood' || part.kind === 'trunk'
-            ? 6.5 + this.rng() * 4.5
-            : 7.5 + this.rng() * 4.8;
-          const upSpeed = part.kind === 'hood'
-            ? 8.0 + this.rng() * 3.5
-            : 4.8 + this.rng() * 3.6;
+          const horizSpeed = 3.2 + this.rng() * 2.9;
+          const upSpeed = 2.8 + this.rng() * 2.0;
 
           vel = [
             outDir[0] * horizSpeed + (this.rng() - 0.5) * 1.8,
@@ -1454,6 +1477,12 @@ export class StreetPropsManager {
       if (detonatedCarIds.includes(car.id)) continue;
 
       car.burnRemaining = Math.max(0, car.burnRemaining - dt);
+      if (car.heat > 0) {
+        car.heat = Math.max(0, car.heat - dt * 0.24);
+        for (const part of this.carPartsList[i]) {
+          heatUpdates.push({ index: part.bodyId, heat: wreckHeat(part.kind, car.heat) });
+        }
+      }
       this.burnEmitAccum[i] += dt;
 
       if (this.burnEmitAccum[i] >= BURN_EMIT_INTERVAL) {
@@ -1601,6 +1630,12 @@ export class StreetPropsManager {
   // Internal Helpers
   // -------------------------------------------------------------------------
 
+  private carPartVelocity(car: MultiPartCar, part: CarPartMeta, velocity: Vec3, spin: Vec3): Vec3 {
+    const chassisOffset = this.carPartByBody.get(car.chassisBodyId)?.localOffset ?? [0, 0, 0];
+    const offset = rotateXY(sub3(part.localOffset, chassisOffset), car.heading);
+    return add3(velocity, cross3(spin, offset));
+  }
+
   private syncCarCenters(bodiesData?: Float32Array): void {
     if (!bodiesData) return;
     for (let i = 0; i < this.cars.length; i++) {
@@ -1637,9 +1672,9 @@ export class StreetPropsManager {
           Math.sin(ang) * spd * 0.7 + biasDir[1] * 3.0,
           2.5 + this.rng() * 5.0 + Math.max(0, biasDir[2]) * 2.0,
         ],
-        size: 0.04 + this.rng() * 0.06,
+        size: glassShardSize(this.rng()) * 0.8,
         kind: DebrisKind.GlassShard,
-        color: [0.68, 0.84, 0.94],
+        color: glassShardColor(0.4),
         life: 6.0 + this.rng() * 4.0,
         heat: 0,
         angSpeed: 8 + this.rng() * 14,

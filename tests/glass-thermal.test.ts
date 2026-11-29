@@ -99,6 +99,31 @@ describe('3-Stage Glass System (glass.ts)', () => {
     expect(glass.getCounts().intact).toBe(counts.total);
   });
 
+  it('gives distant pressure cracks distinct origins on adjacent panes', () => {
+    const glass = new HeroGlassSystem(buildHeroBuilding(), 101);
+    glass.applyBlastShock([-20, -10, 0], 12, 22);
+    const adjacent = glass.panes.filter((pane) => pane.stage === 'cracked' && pane.storey === 8 && pane.normal[1] < -0.5);
+
+    expect(adjacent.length).toBeGreaterThan(2);
+    expect(new Set(adjacent.map((pane) => pane.impactV.toFixed(2))).size).toBeGreaterThan(2);
+  });
+
+  it('starts the shard spray inside the glass removed by a hit near a pane corner', () => {
+    const glass = new HeroGlassSystem(buildHeroBuilding(), 77);
+    const pane = glass.panes.find((candidate) => candidate.normal[1] < -0.5)!;
+    const rayOrigin: Vec3 = [pane.pos[0] + pane.halfWidth * 0.85, pane.pos[1] - 12, pane.pos[2] + pane.halfHeight * 0.85];
+    const hit = glass.hitByRay(rayOrigin, [0, 1, 0], 30);
+    expect(hit.hit?.pane).toBe(pane);
+    expect(pane.stage).toBe('partial');
+    expect(hit.debris.length).toBeGreaterThan(5);
+    for (const shard of hit.debris) {
+      const u = (shard.pos[0] - pane.pos[0]) / pane.halfWidth - pane.impactU;
+      const v = (shard.pos[2] - pane.pos[2]) / pane.halfHeight - pane.impactV;
+      const sector = Math.floor((Math.atan2(v, u) + Math.PI) * (6 / Math.PI)) % 12;
+      expect(pane.sectorMask & (1 << sector)).toBe(0);
+    }
+  });
+
   it('responds to host destruction, frame distortion, and thermal ray hits', () => {
     const hero = buildHeroBuilding();
     const glass = new HeroGlassSystem(hero, 77);

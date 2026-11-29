@@ -651,13 +651,9 @@ export class ThermalBeamController {
             for (const d of fracRes.debris) debris.push(d);
             this.emitSparksAndSlag(bestSolidPoint, bestSolidNormal, 6, 0, debris);
 
-            // Update structural sim cleanly:
-            // - If beam completely gouged through a structural core wall (0 clinging chunks),
-            //   run severPiece so 6-DOF stress redistributes, then exclude bestPieceId from
-            //   dynamicPatches because bestPieceId is being parked & replaced by Voronoi sub-chunks!
-            // - Otherwise markPieceFractured breaks GPU bonds of the parked Level-0 piece
-            //   while keeping clinging concrete + rebar supported.
-            if (piece.structural && fracRes.clingingCount === 0) {
+            // Once parked, a core wall or slab can no longer carry structural loads.
+            // Its ragged fragments can still cling to nearby standing pieces.
+            if (piece.structural || piece.kind === 'slab') {
               const severRes = sim.severPiece(bestPieceId, bestSolidPoint, unitDir);
               sim.fractured[bestPieceId] = 1;
               const filteredPatches = severRes.dynamicPatches.filter((p) => p.index !== bestPieceId);

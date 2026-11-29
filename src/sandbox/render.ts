@@ -54,6 +54,8 @@ import {
   attribute,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
+import type { CarPartMeta } from '../destruction/cars-props.ts';
+import { glassPaneSeed } from '../destruction/glass.ts';
 import type { DeformableHeightfield } from '../physics/heightfield.ts';
 import {
   BODY_HEAT_SHIFT,
@@ -80,6 +82,9 @@ import {
   type ThermalScar,
   type Vec3,
 } from '../physics/types.ts';
+import { buildDeformedGround } from '../render/deformed-ground.ts';
+import { buildVehicleMeshes, createVehicleEnvironment, VehicleSurface } from '../render/vehicle-meshes.ts';
+import { createGlassDebrisMesh } from '../render/glass-debris.ts';
 
 // TSL nodes have deeply nested generic types that obscure readable shader graphs.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -379,7 +384,10 @@ export class SandboxRenderer {
   private sleepTintOn = false;
   private dome!: THREE.Mesh;
   private shapeGeometries: THREE.InstancedBufferGeometry[] = [];
+  private vehicleMeshes: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardNodeMaterial>[] = [];
+  private vehicleMaterial: THREE.MeshStandardNodeMaterial | null = null;
   private debrisGeometry: THREE.InstancedBufferGeometry | null = null;
+  private glassDebrisMesh: ReturnType<typeof createGlassDebrisMesh> | null = null;
   private fluidGeometry: THREE.InstancedBufferGeometry | null = null;
   private fluidCloudTexture: THREE.DataTexture | null = null;
   private readonly explosionLights: THREE.PointLight[] = [];
@@ -560,8 +568,8 @@ export class SandboxRenderer {
       near: 10,
       far: 360,
     });
-    sun.shadow.bias = -0.0004;
-    sun.shadow.normalBias = 0.05;
+    sun.shadow.bias = -0.00006;
+    sun.shadow.normalBias = 0.012;
 
     const hemi = new THREE.HemisphereLight(
       new THREE.Color(0.55, 0.72, 0.98),
@@ -629,8 +637,9 @@ export class SandboxRenderer {
     }
   }
 
-  private createBodyMaterial(targetShapeId: number): THREE.MeshStandardNodeMaterial {
-    const at = instanceIndex.mul(BODY_VEC4_COUNT);
+  private createBodyMaterial(targetShapeId: number, vehicle = false): THREE.MeshStandardNodeMaterial {
+    const bodyId: N = vehicle ? uint(attribute('aVehicleBodyId', 'float')) : instanceIndex;
+    const at = bodyId.mul(BODY_VEC4_COUNT);
     const posAndInvMass = this.bodyNode.element(at);
     const quat = this.bodyNode.element(at.add(1));
     const angAndFlags = this.bodyNode.element(at.add(3));
@@ -643,9 +652,14 @@ export class SandboxRenderer {
 
     // Skip BodyFlag.Parked (2048u) so replaced Level-0 pieces vanish instantaneously in zero-copy vertex shader.
     const isParked: N = bitAnd(flagsU, uint(BodyFlag.Parked)).notEqual(uint(0));
-    const match: N = shapeIdU.equal(uint(targetShapeId)).and(halfExtents.x.greaterThan(1e-5)).and(isParked.not());
+    let match: N = shapeIdU.equal(uint(targetShapeId)).and(halfExtents.x.greaterThan(1e-5)).and(isParked.not());
+    if (!vehicle) match = match.and(bitAnd(flagsU, uint(BodyFlag.Car)).equal(uint(0)));
 
-    const localScaled: N = positionGeometry.mul(halfExtents);
+    let localScaled: N = positionGeometry.mul(halfExtents);
+    if (vehicle) {
+      const restHalfZ: N = attribute('aVehicleRestHalfZ', 'float');
+      localScaled = localScaled.add(vec3(0, 0, min(halfExtents.z.sub(restHalfZ), 0)));
+    }
     const worldPos: N = rotateByQuat(quat, localScaled).add(pos);
 
     const localNormal: N = normalize(normalGeometry.div(max(halfExtents, vec3(1e-4))));
@@ -683,7 +697,7 @@ export class SandboxRenderer {
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Prop)).notEqual(uint(0)), float(7), matCode);
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Car)).notEqual(uint(0)), float(8), matCode);
 
-    const instF: N = float(instanceIndex);
+    const instF: N = float(bodyId);
     const shadeHash: N = fract(sin(instF.mul(12.9898).add(78.233)).mul(43758.5453));
 
     const vState: N = varying(vec4(sleepingF, staticF, matCode, shadeHash));
@@ -736,21 +750,46 @@ export class SandboxRenderer {
     // Milestone 4 street props & multi-part car paint palette:
     const propCol = hexVec3('#4e5760').mul(grit.mul(0.14).add(0.92));
     const isCarWheel = isCar.and(vPaint.greaterThan(14.5));
-    const isCarGlass = isCar.and(abs(vPaint.sub(14.0)).lessThan(0.4));
+    const surface: N = vehicle ? varying(attribute('aVehicleSurface', 'float')) : float(VehicleSurface.Paint);
+    const isCarGlass: N = isCar.and(abs(surface.sub(VehicleSurface.Window)).lessThan(0.25));
     let carPaintCol: N = hexVec3('#b82424'); // 0: crimson red
     carPaintCol = select(abs(vPaint.sub(1.0)).lessThan(0.4), hexVec3('#2f557d'), carPaintCol); // 1: slate blue
     carPaintCol = select(abs(vPaint.sub(2.0)).lessThan(0.4), hexVec3('#b8bec7'), carPaintCol); // 2: metallic silver
     carPaintCol = select(abs(vPaint.sub(3.0)).lessThan(0.4), hexVec3('#d99e26'), carPaintCol); // 3: taxi ochre
     carPaintCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), hexVec3('#e2dfd7'), carPaintCol); // 4: pearl white
     carPaintCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), hexVec3('#2d3e36'), carPaintCol); // 5: forest charcoal
-    const carTireCol = hexVec3('#16171a').mul(grit.mul(0.18).add(0.90));
-    const carGlassCol = hexVec3('#1c2e38');
+    const carTireCol = hexVec3('#36383b').mul(grit.mul(0.18).add(0.90));
+    const carGlassCol = hexVec3('#213541');
     let carCol: N = carPaintCol.mul(grit.mul(0.06).add(0.97));
     carCol = select(isCarGlass, carGlassCol, carCol);
     carCol = select(isCarWheel, carTireCol, carCol);
 
-    // Charred soot/twisted metal override when BodyFlag.Burnt is set.
-    const burntCol = hexVec3('#181716').mul(cloud.mul(0.38).add(0.72));
+    let burntCol: N = hexVec3('#181716').mul(cloud.mul(0.38).add(0.72));
+    const isHub: N = abs(surface.sub(VehicleSurface.Hub)).lessThan(0.25);
+    const isMechanical: N = abs(surface.sub(VehicleSurface.Mechanical)).lessThan(0.25);
+    if (vehicle) {
+      const isUnderbody: N = abs(surface.sub(VehicleSurface.Underbody)).lessThan(0.25);
+      const isFrontLamp: N = abs(surface.sub(VehicleSurface.Headlight)).lessThan(0.25);
+      const isRearLamp: N = abs(surface.sub(VehicleSurface.Taillight)).lessThan(0.25);
+      const isTrim: N = abs(surface.sub(VehicleSurface.Trim)).lessThan(0.25);
+      carCol = select(isHub, hexVec3('#8e9598'), carCol);
+      carCol = select(isMechanical, hexVec3('#74716a'), carCol);
+      carCol = select(isUnderbody, hexVec3('#484b4d'), carCol);
+      carCol = select(isFrontLamp, hexVec3('#c7c5ae'), carCol);
+      carCol = select(isRearLamp, hexVec3('#874139'), carCol);
+      carCol = select(isTrim, hexVec3('#3d4144'), carCol);
+
+      const soot: N = smoothstep(0.19, 0.75, cloud);
+      const scorchedPaint: N = mix(carCol, hexVec3('#353230'), soot.mul(0.19).add(0.79));
+      const scorchedMaterials: N = carCol.mul(grit.mul(0.32).add(0.56));
+      const isHardware: N = isHub.or(isMechanical).or(isUnderbody).or(isCarWheel).or(isTrim);
+      burntCol = select(isHardware, scorchedMaterials, scorchedPaint);
+
+      material.envMap = createVehicleEnvironment();
+      material.envMapIntensity = 0.72;
+      material.opacityNode = select(isCarGlass.and(vBurnt), float(0), float(1));
+      material.alphaTestNode = float(0.5);
+    }
 
     let naturalCol: N = select(isStatic, staticGrey, rubbleBase.mul(grain));
     naturalCol = select(isConcrete, concreteSlabCol, naturalCol);
@@ -789,19 +828,23 @@ export class SandboxRenderer {
     rough = select(isAsphalt, float(0.82), rough);
     rough = select(isSteel, mix(float(0.36), float(0.72), this.uSleepTint), rough);
     rough = select(isProp, mix(float(0.42), float(0.74), this.uSleepTint), rough);
-    const carRough: N = select(isCarWheel, float(0.92), select(isCarGlass, float(0.08), float(0.20)));
+    const carRough: N = select(isHub, float(0.38),
+      select(isCarWheel, float(0.86), select(isCarGlass, float(0.12), float(0.34))));
     rough = select(isCar, mix(carRough, float(0.72), this.uSleepTint), rough);
     rough = mix(rough, float(0.95), vFracChunk.mul(0.5));
-    rough = select(vBurnt, float(0.88), rough);
+    const burntRough: N = vehicle ? select(isHub.or(isMechanical), float(0.60), float(0.85)) : float(0.88);
+    rough = select(vBurnt, burntRough, rough);
 
     let metal: N = float(0.02);
     metal = select(isFacade, float(0.03), metal);
     metal = select(isPartition, float(0.0), metal);
     metal = select(isSteel, mix(float(0.48), float(0.10), this.uSleepTint), metal);
     metal = select(isProp, mix(float(0.62), float(0.10), this.uSleepTint), metal);
-    const carMetal: N = select(isCarWheel, float(0.02), select(isCarGlass, float(0.25), float(0.64)));
+    const carMetal: N = select(isHub.or(isMechanical), float(0.42),
+      select(isCarWheel.or(isCarGlass), float(0.02), float(0.14)));
     metal = select(isCar, mix(carMetal, float(0.08), this.uSleepTint), metal);
-    metal = select(vBurnt, float(0.18), metal);
+    const burntMetal: N = vehicle ? select(isHub.or(isMechanical), float(0.28), float(0.09)) : float(0.18);
+    metal = select(vBurnt, burntMetal, metal);
 
     // Milestone 3 + 4: Vivid blackbody heated steel emissive glow + glowing charred ember rim on burnt cars.
     const heatOn: N = smoothstep(0.02, 0.08, vHeat);
@@ -809,11 +852,11 @@ export class SandboxRenderer {
     const orangeToYellow: N = mix(cherryToOrange, vec3(4.8, 1.85, 0.20), smoothstep(0.48, 0.84, vHeat));
     const whiteHotTip: N = mix(orangeToYellow, vec3(7.5, 5.4, 2.8), smoothstep(0.84, 1.0, vHeat));
     const heatMod: N = grit.mul(0.24).add(0.88);
-    const emberRim: N = pow(float(1.0).sub(abs(dot(normalize(positionViewDirection), normalize(normalView)))), 2.2)
-      .mul(0.65)
-      .add(smoothstep(0.52, 0.85, cloud).mul(0.55));
-    const burntEmber: N = vec3(2.6, 0.45, 0.03).mul(emberRim).mul(heatOn).mul(vHeat.mul(0.85).add(0.15));
-    const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod));
+    const rim: N = pow(float(1.0).sub(abs(dot(normalize(positionViewDirection), normalize(normalView)))), 2.2);
+    const emberPattern: N = smoothstep(0.66, 0.91, cloud).mul(rim.mul(0.38).add(0.25));
+    const burntEmber: N = vec3(0.48, 0.065, 0.005).mul(emberPattern).mul(heatOn).mul(vHeat.mul(0.85).add(0.15));
+    const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod)
+      .mul(select(isCar, float(0.18), float(1))));
 
     material.colorNode = mix(naturalCol, stateCol, this.uSleepTint);
     material.emissiveNode = blackbodyEmissive;
@@ -846,13 +889,26 @@ export class SandboxRenderer {
     }
   }
 
+  syncVehicles(parts: readonly CarPartMeta[]): void {
+    for (const mesh of this.vehicleMeshes) {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+    }
+    this.vehicleMeshes = [];
+    if (parts.length === 0) return;
+    this.vehicleMaterial ??= this.createBodyMaterial(SHAPE_OBB, true);
+    for (const geometry of buildVehicleMeshes(parts)) {
+      const mesh = new THREE.Mesh(geometry, this.vehicleMaterial);
+      mesh.frustumCulled = false;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+      this.vehicleMeshes.push(mesh);
+    }
+  }
+
   /** Milestone 3: Zero-copy 65k GPU secondary debris pass (chips, glass shards, molten slag, sparks). */
   private setupDebrisMesh(): void {
-    // Layout matches src/physics/gpu/debris-sim.ts (4 x vec4 = 16 floats = 64 bytes per particle):
-    // vec4[0]: pos.xyz, size
-    // vec4[1]: vel.xyz, life
-    // vec4[2]: rot.xyz (Euler rad), angSpeed
-    // vec4[3]: color.rgb, bitcast<f32>(kind | flags | heat8)
     const at = instanceIndex.mul(DEBRIS_VEC4_COUNT);
     const posSize: N = this.debrisNode.element(at);
     const velLife: N = this.debrisNode.element(at.add(1));
@@ -876,10 +932,7 @@ export class SandboxRenderer {
     const isGlass: N = kindU.equal(uint(DebrisKind.GlassShard));
     const isSlag: N = kindU.equal(uint(DebrisKind.MoltenSlag));
     const isSpark: N = kindU.equal(uint(DebrisKind.Spark));
-
-    // Shape distortion by debris kind: flat razor splinters for glass, elongated streaks for sparks.
     let localScale: N = vec3(pSize, pSize.mul(0.85), pSize.mul(0.75));
-    localScale = select(isGlass, vec3(pSize.mul(1.5), pSize.mul(1.05), pSize.mul(0.22)), localScale);
     localScale = select(isSlag, vec3(pSize.mul(1.15), pSize.mul(0.95), pSize.mul(0.95)), localScale);
     localScale = select(isSpark, vec3(pSize.mul(2.4), pSize.mul(0.55), pSize.mul(0.55)), localScale);
 
@@ -887,7 +940,6 @@ export class SandboxRenderer {
     const rotPos: N = rotateByEuler(pRot, localPos);
     const rotNorm: N = normalize(rotateByEuler(pRot, normalGeometry));
 
-    // Stretch sparks slightly along motion direction for streaking hot arcs.
     const speed: N = length(pVel);
     const velDir: N = select(speed.greaterThan(0.5), pVel.div(max(speed, float(0.5))), vec3(1, 0, 0));
     const sparkStreak: N = velDir.mul(positionGeometry.x.mul(min(speed.mul(0.018), float(0.45))));
@@ -898,53 +950,36 @@ export class SandboxRenderer {
     const vWorldNorm: N = varying(rotNorm);
 
     const mat = new THREE.MeshStandardNodeMaterial();
-    mat.positionNode = select(alive, worldPos, vec3(0, 0, -5000));
+    mat.positionNode = select(alive.and(isGlass.not()), worldPos, vec3(0, 0, -5000));
     mat.normalNode = transformNormalToView(normalize(vWorldNorm));
 
     const kCode: N = vKindHeat.x;
     const vHeat: N = vKindHeat.y;
-    const fIsGlass: N = abs(kCode.sub(float(DebrisKind.GlassShard))).lessThan(0.3);
     const fIsSlag: N = abs(kCode.sub(float(DebrisKind.MoltenSlag))).lessThan(0.3);
     const fIsSpark: N = abs(kCode.sub(float(DebrisKind.Spark))).lessThan(0.3);
     const fIsHot: N = fIsSlag.or(fIsSpark);
 
-    const viewDir: N = normalize(positionWorld.sub(cameraPosition));
-    const nrm: N = normalize(vWorldNorm);
-    const reflDir: N = reflect(viewDir, nrm);
-    const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
-    const sunGlint: N = pow(max(dot(reflDir, this.uSunDir), 0.0), 42.0);
-    const fresnel: N = pow(float(1.0).sub(abs(dot(viewDir, nrm))), 3.0).mul(0.7).add(0.3);
-
-    // Glass shards glitter brightly with sky reflection + razor sun glints.
-    const glassBase: N = mix(vCol, vec3(0.55, 0.78, 0.88), float(0.5));
-    const glassEmissive: N = skyRefl.mul(vec3(0.75, 0.90, 1.0)).mul(fresnel).mul(0.75).add(
-      vec3(4.5, 4.3, 3.8).mul(sunGlint),
-    );
-
-    // Molten slag & sparks glow bright blackbody orange -> white-hot based on heat.
     const hotCol: N = mix(vec3(1.8, 0.25, 0.01), vec3(8.0, 5.2, 1.9), clamp(vHeat, 0.0, 1.0));
-    const hotEmissive: N = hotCol.mul(select(fIsSpark, float(1.45), float(1.0))).mul(smoothstep(0.02, 0.15, vHeat));
+    const hotEmissive: N = hotCol
+      .mul(select(fIsSpark, float(1.45), float(1.0)))
+      .mul(smoothstep(0.02, 0.15, vHeat));
 
-    let baseCol: N = vCol;
-    baseCol = select(fIsGlass, glassBase, baseCol);
-    baseCol = select(fIsHot, vec3(0.12, 0.05, 0.03), baseCol);
-
-    let emCol: N = vec3(0, 0, 0);
-    emCol = select(fIsGlass, glassEmissive, emCol);
-    emCol = select(fIsHot, hotEmissive, emCol);
-
-    mat.colorNode = baseCol;
-    mat.emissiveNode = emCol;
-    mat.roughnessNode = select(fIsGlass, float(0.08), select(fIsHot, float(0.45), float(0.90)));
-    mat.metalnessNode = select(fIsGlass, float(0.15), select(fIsSlag, float(0.35), float(0.0)));
+    mat.colorNode = select(fIsHot, vec3(0.12, 0.05, 0.03), vCol);
+    mat.emissiveNode = select(fIsHot, hotEmissive, vec3(0, 0, 0));
+    mat.roughnessNode = select(fIsHot, float(0.45), float(0.90));
+    mat.metalnessNode = select(fIsSlag, float(0.35), float(0.0));
 
     const geom = buildDebrisShardGeometry();
+
     const mesh = new THREE.Mesh(geom, mat);
     mesh.frustumCulled = false;
     mesh.castShadow = false;
     mesh.receiveShadow = true;
     this.scene.add(mesh);
     this.debrisGeometry = geom;
+
+    this.glassDebrisMesh = createGlassDebrisMesh(this.debrisNode, this.uSunDir, evaluateSkyColor, rotateByEuler);
+    this.scene.add(this.glassDebrisMesh);
   }
 
   /** Milestone 4: Zero-copy 16k GPU 3D fluid dust / fireball / black soot volumetric billboard pass. */
@@ -1183,32 +1218,30 @@ export class SandboxRenderer {
     const inMullion: N = edgeDist.greaterThan(0.935);
     const pixelVisible: N = inMullion.or(sectorAlive.and(inCenterHole.not()));
 
-    // Stage 1 & 2: Procedural bright spiderweb radial + concentric fracture lines when stress >= 0.15.
-    const spokePhase: N = fract(ang01.mul(float(GLASS_SECTOR_COUNT)).add(sin(dist.mul(8.5).add(seed.mul(11.0))).mul(0.035)));
-    const spokeDist: N = min(spokePhase, float(1.0).sub(spokePhase)).mul(dist.add(0.08));
-    const spoke2Phase: N = fract(ang01.mul(24.0).add(0.25).add(sin(dist.mul(11.0).add(seed.mul(5.0))).mul(0.04)));
-    const spoke2Dist: N = min(spoke2Phase, float(1.0).sub(spoke2Phase)).mul(dist.add(0.10));
-    const radialCrack: N = max(
-      smoothstep(0.022, 0.004, spokeDist),
-      smoothstep(0.014, 0.003, spoke2Dist).mul(smoothstep(0.95, 0.15, dist)).mul(0.75),
-    );
+    // Thin, irregular fractures read as damaged edges against reflected glass.
+    const branchCount: N = floor(seed.mul(6.0)).add(6.0);
+    const crackAngle: N = ang01.add(seed.mul(0.34)).add(sin(dist.mul(11).add(seed.mul(19))).mul(0.014));
+    const spokePhase: N = fract(crackAngle.mul(branchCount));
+    const spokeDist: N = min(spokePhase, float(1).sub(spokePhase)).mul(dist.add(0.12));
+    const spread: N = mix(float(0.55), float(1.08), seed).mul(vStress.mul(0.45).add(0.55));
+    const radialCrack: N = float(1).sub(smoothstep(0.003, 0.014, spokeDist))
+      .mul(float(1).sub(smoothstep(spread.mul(0.65), spread, dist)));
 
-    const ringPhase: N = fract(dist.mul(5.2).add(sin(ang.mul(6.0).add(seed.mul(13.0))).mul(0.16)));
-    const ringDist: N = min(ringPhase, float(1.0).sub(ringPhase));
-    const ringCrack: N = smoothstep(0.085, 0.018, ringDist)
-      .mul(smoothstep(0.06, 0.14, dist))
-      .mul(smoothstep(1.38, 0.30, dist));
+    const ringPhase: N = fract(dist.mul(seed.mul(2.0).add(3.3))
+      .add(sin(ang.mul(5.0).add(seed.mul(13.0))).mul(0.18)));
+    const ringDist: N = min(ringPhase, float(1).sub(ringPhase));
+    const ringCrack: N = float(1).sub(smoothstep(0.009, 0.040, ringDist))
+      .mul(smoothstep(0.10, 0.20, dist))
+      .mul(float(1).sub(smoothstep(0.42, 0.68, dist)));
 
-    const crackStrength: N = smoothstep(0.14, 0.55, vStress);
+    const crackStrength: N = smoothstep(0.20, 0.89, vStress);
     const fractureEdge: N = select(
-      isPartial,
-      max(
-        smoothstep(0.055, 0.0, min(spokePhase, float(1.0).sub(spokePhase))).mul(0.85),
-        smoothstep(holeRad.add(0.08), holeRad, dist),
-      ),
+      isPartial.and(sectorAlive),
+      float(1).sub(smoothstep(holeRad, holeRad.add(0.045), dist)).mul(0.8),
       float(0),
     );
-    const crackMask: N = clamp(max(max(radialCrack, ringCrack.mul(0.88)).mul(crackStrength), fractureEdge), 0.0, 1.0);
+    const crackMask: N = max(max(radialCrack, ringCrack.mul(0.68)).mul(crackStrength), fractureEdge);
+
 
     // Sky reflection + Fresnel highlight + sunlit spiderweb cracks.
     const frameMask: N = smoothstep(0.92, 0.96, edgeDist);
@@ -1229,23 +1262,23 @@ export class SandboxRenderer {
     const glassTint: N = vec3(0.56, 0.78, 0.88);
     const frameCol: N = vec3(0.055, 0.062, 0.070);
     const glassBodyCol: N = vec3(0.04, 0.09, 0.12);
-    const crackGlow: N = vec3(1.55, 1.68, 1.80).mul(crackMask);
+    const crackGlint: N = vec3(0.11, 0.15, 0.19).mul(crackMask).mul(fresnel.mul(0.75).add(0.25));
 
     const glassEmissive: N = skyRefl
       .mul(glassTint)
       .mul(fresnel)
       .mul(0.78)
       .add(vec3(1.8, 1.65, 1.4).mul(sunSpec))
-      .add(crackGlow)
+      .add(crackGlint)
       .mul(float(1.0).sub(frameMask));
 
     const baseOpacity: N = clamp(
-      mix(float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.45)), float(0.96), frameMask),
+      mix(float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.20)), float(0.96), frameMask),
       0.0,
       0.98,
     );
 
-    mat.colorNode = mix(mix(glassBodyCol, vec3(0.86, 0.92, 0.96), crackMask.mul(0.7)), frameCol, frameMask);
+    mat.colorNode = mix(mix(glassBodyCol, vec3(0.40, 0.51, 0.57), crackMask.mul(0.65)), frameCol, frameMask);
     mat.emissiveNode = glassEmissive;
     mat.roughnessNode = mix(mix(float(0.06), float(0.38), crackMask), float(0.45), frameMask);
     mat.metalnessNode = mix(float(0.10), float(0.55), frameMask);
@@ -1426,7 +1459,6 @@ export class SandboxRenderer {
     normAttr.setUsage(THREE.DynamicDrawUsage);
 
     const p: N = positionWorld.xy;
-    const wz: N = positionWorld.z;
 
     const broad = mx_noise_float(vec3(p.mul(0.018), 0.3)).mul(0.5).add(0.5);
     const mid = mx_fractal_noise_float(vec3(p.mul(0.14), 4.0), 3, 2, 0.5, 1).mul(0.5).add(0.5);
@@ -1445,6 +1477,7 @@ export class SandboxRenderer {
 
     const apronCol = vec3(0.53, 0.50, 0.45).mul(mid.mul(0.2).add(0.88)).mul(grit.mul(0.12).add(0.93));
     const asphaltCol = vec3(0.095, 0.095, 0.10).mul(grit.mul(0.35).add(0.80)).mul(mid.mul(0.28).add(0.84));
+    const deformation = buildDeformedGround(mix(apronCol, asphaltCol, onPad), onApron, grit);
 
     // Crisp subtle range markings on the asphalt pad (crosshair + 10m target ring)
     const r = length(p);
@@ -1455,32 +1488,15 @@ export class SandboxRenderer {
       smoothstep(0.10, 0.04, abs(p.y)).mul(step(abs(p.x), 21.5)),
     );
     const paintMask = max(max(ring10, ring20.mul(0.65)), axisLine.mul(0.55)).mul(onPad).mul(grit.mul(0.35).add(0.65));
-    const padWithMarks = mix(asphaltCol, vec3(0.66, 0.58, 0.34), paintMask.mul(0.65));
+    const padWithMarks = mix(asphaltCol, vec3(0.66, 0.58, 0.34), paintMask.mul(0.65).mul(deformation.remainingPaint));
 
     let groundCol: N = mix(sand, apronCol, onApron);
     groundCol = mix(groundCol, padWithMarks, onPad);
-
-    // Crater interior (z < -0.05): rough brown subsoil, dark scorched center, cracked concrete lip
-    const craterNoise = mx_fractal_noise_float(vec3(p.mul(0.55), wz.mul(0.9)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
-    const inCrater = smoothstep(-0.04, -0.22, wz);
-    const deepScorch = smoothstep(-0.8, -3.6, wz);
-    const lipConcrete = smoothstep(-0.03, -0.14, wz).mul(smoothstep(-0.65, -0.22, wz));
-
-    const dirtSubsoil = mix(vec3(0.20, 0.13, 0.08), vec3(0.38, 0.25, 0.15), craterNoise).mul(grit.mul(0.26).add(0.84));
-    const craterFloor = mix(dirtSubsoil, vec3(0.08, 0.065, 0.055).add(craterNoise.mul(0.06)), deepScorch.mul(0.75));
-    const crackedLip = vec3(0.34, 0.31, 0.27).mul(craterNoise.mul(0.35).add(0.72));
-
-    groundCol = mix(groundCol, craterFloor, inCrater);
-    groundCol = mix(groundCol, crackedLip, lipConcrete.mul(0.65));
-
-    // Buckled rim / mound (z > 0.05): upturned dirt & fractured dusty asphalt/concrete
-    const inRim = smoothstep(0.04, 0.24, wz);
-    const rimCol = mix(vec3(0.33, 0.23, 0.15), vec3(0.48, 0.39, 0.30), craterNoise).mul(grit.mul(0.24).add(0.86));
-    groundCol = mix(groundCol, rimCol, inRim.mul(0.92));
+    groundCol = mix(groundCol, deformation.color, deformation.coverage);
 
     const hfMat = new THREE.MeshStandardNodeMaterial();
     hfMat.colorNode = groundCol;
-    hfMat.roughnessNode = mix(float(0.96), float(0.84), onPad.mul(float(1).sub(max(inCrater, inRim))));
+    hfMat.roughnessNode = mix(mix(float(0.96), float(0.84), onPad), float(0.97), deformation.coverage);
     hfMat.metalnessNode = float(0.0);
 
     const hfMesh = new THREE.Mesh(hfGeom, hfMat);
@@ -1570,7 +1586,7 @@ export class SandboxRenderer {
       fracArr[o + 0] = p.impactU;
       fracArr[o + 1] = p.impactV;
       fracArr[o + 2] = p.sectorMask & GLASS_ALL_SECTORS;
-      fracArr[o + 3] = ((p.id * 0.6180339887) % 1 + 1) % 1;
+      fracArr[o + 3] = glassPaneSeed(p);
     }
 
     this.glassPosAttr.needsUpdate = true;
@@ -1765,8 +1781,9 @@ export class SandboxRenderer {
   }
 
   setDebrisCount(count: number): void {
-    if (!this.debrisGeometry) return;
-    this.debrisGeometry.instanceCount = Math.max(0, Math.min(count, this.maxDebris));
+    const instances = Math.max(0, Math.min(count, this.maxDebris));
+    if (this.debrisGeometry) this.debrisGeometry.instanceCount = instances;
+    if (this.glassDebrisMesh) this.glassDebrisMesh.geometry.instanceCount = instances;
   }
 
   setFluidPuffCount(count: number): void {
@@ -1816,7 +1833,17 @@ export class SandboxRenderer {
     }
     this.hfGeometry?.dispose();
     for (const g of this.shapeGeometries) g.dispose();
+    this.syncVehicles([]);
+    this.vehicleMaterial?.envMap?.dispose();
+    this.vehicleMaterial?.dispose();
+    this.vehicleMaterial = null;
     this.debrisGeometry?.dispose();
+    if (this.glassDebrisMesh) {
+      this.scene.remove(this.glassDebrisMesh);
+      this.glassDebrisMesh.geometry.dispose();
+      this.glassDebrisMesh.material.dispose();
+      this.glassDebrisMesh = null;
+    }
     this.fluidGeometry?.dispose();
     this.fluidCloudTexture?.dispose();
     this.glassGeometry?.dispose();

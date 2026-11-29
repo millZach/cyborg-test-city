@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { FractureAttachments } from '../src/destruction/fracture-attachments.ts';
+import { HeroGlassSystem } from '../src/destruction/glass.ts';
+import { buildHeroBuilding, HeroBuildingSim } from '../src/destruction/hero-building.ts';
+import { RebarCageStore } from '../src/destruction/rebar.ts';
+import { ThermalBeamController } from '../src/destruction/thermal-beam.ts';
 import {
   FLIGHT,
   NO_INPUT,
@@ -11,9 +16,169 @@ import {
   type WorldPort,
 } from '../src/flight/controller.ts';
 import type { DamageReport, ShoveReport, SweepHit, Vec3 } from '../src/world/api.ts';
-import { computeExitConeVelocity, computeMaterialRamResponse } from '../src/world/world-v2.ts';
+import { BodyFlag, type BodySpawn, type DebrisObstacleBox, type RebarSegment } from '../src/physics/types.ts';
+import { computeExitConeVelocity, computeMaterialRamResponse, WorldV2 } from '../src/world/world-v2.ts';
 
 const DT = 1 / 60;
+
+function buildDamageWorld() {
+  const data = buildHeroBuilding({ storeys: 6 });
+  const sim = new HeroBuildingSim(data);
+  const rebar = new RebarCageStore(data.pieces, 12);
+  const glass = new HeroGlassSystem(data, 12);
+  const loose: BodySpawn[] = [];
+  const setDebrisObstacles = vi.fn<(boxes: DebrisObstacleBox[]) => void>();
+  const setBodiesDynamic = vi.fn();
+  const syncRebar = vi.fn<(segments: readonly RebarSegment[], version: number) => void>();
+  const solver = {
+    maxBodies: 28_672,
+    bodyCount: data.bodies.length + 1,
+    addBodies: (spawns: BodySpawn[]) => {
+      loose.push(...spawns);
+      solver.bodyCount += spawns.length;
+    },
+    breakBonds: vi.fn(),
+    parkBodies: vi.fn(),
+    setBodiesDynamic,
+    setBodyHeat: vi.fn(),
+    wakeBox: vi.fn(),
+    applyBlast: vi.fn(),
+  };
+  const entry = {
+    id: 0, data, sim, rebar, glass, bodyCount: data.bodies.length,
+    bodyOffset: 1, bondOffset: 0, lo: [-10, -10, 0], hi: [10, 10, 26], down: false,
+  };
+  const world: WorldV2 = Object.assign(Object.create(WorldV2.prototype), {
+    districtV2: {
+      buildings: [entry],
+      streetProps: { raycastCar: () => null, cars: [], applyBlastToCarsAndProps: () => ({}) },
+    },
+    thermalBeams: [new ThermalBeamController(data.bodies.length, 12)],
+    fractureAttachments: new FractureAttachments(),
+    solver,
+    hulls: { templates: new Array(12) },
+    v2Renderer: {
+      setBodyCount: vi.fn(),
+      syncHeightfield: vi.fn(),
+      syncGlass: vi.fn(),
+      syncRebar,
+      syncScars: vi.fn(),
+      syncExplosionLights: vi.fn(),
+    },
+    groundScars: [],
+    debrisSim: { setObstacles: setDebrisObstacles },
+    fluidSim: { setObstacleBoxes: vi.fn() },
+    blastManager: { triggerWave: () => ({}), getActiveLights: () => [] },
+    rebarVersion: 0,
+    rngSeq: 1,
+    buildingDynamicActive: new Uint8Array(1),
+    buildingIdleChecks: new Uint8Array(1),
+    markBodyDestroyed: () => true,
+    syncBuildingBrokenGlass: () => 0,
+    checkBuildingDown: vi.fn(),
+    applyStreetInteraction: vi.fn(),
+    emitDebris: vi.fn(),
+    emitFluid: vi.fn(),
+  });
+  return { world, data, sim, rebar, loose, setDebrisObstacles, setBodiesDynamic, syncRebar, firstChunkId: solver.bodyCount };
+}
+
+describe('WorldV2 suspended destruction geometry', () => {
+  it('releases static beam fragments and clears their world-space rebar after the building is destroyed', () => {
+    const { world, data, sim, rebar, loose, setBodiesDynamic, firstChunkId } = buildDamageWorld();
+    const wall = data.pieces.find((p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5)!;
+    world.beam(wall.pos, [0, 1, 0], 3, 0.5);
+    expect(rebar.exposedCount).toBeGreaterThan(0);
+    expect(loose.length).toBeGreaterThan(0);
+    const parkedChunks = loose.flatMap((p, i) => ((p.flags ?? 0) & BodyFlag.Static) ? [firstChunkId + i] : []);
+    const dynamicIds = () => setBodiesDynamic.mock.calls.flatMap(([patches]) => patches.map((p: { index: number }) => p.index));
+    expect(parkedChunks.some((id) => !dynamicIds().includes(id))).toBe(true);
+    Reflect.get(world, 'collectExposedRebar').call(world);
+    expect(Reflect.get(world, 'exposedRebarCache').length).toBeGreaterThan(0);
+
+    world.blast([0, 0, 10], 32);
+    expect(sim.standingCount).toBe(0);
+    expect(parkedChunks.filter((id) => !dynamicIds().includes(id))).toEqual([]);
+    Reflect.get(world, 'collectExposedRebar').call(world);
+    expect(Reflect.get(world, 'exposedRebarCache')).toEqual([]);
+  });
+
+  it('uses real slab ledges instead of catching chips on a whole-building roof box', () => {
+    const { world, data, sim, setDebrisObstacles } = buildDamageWorld();
+    Reflect.get(world, 'refreshObstaclesAndOccluders').call(world);
+    const boxes = setDebrisObstacles.mock.lastCall![0];
+    expect(boxes.length).toBeGreaterThan(0);
+    for (const box of boxes) {
+      expect(box.maxZ - box.minZ).toBeLessThan(0.4);
+      expect(data.pieces.some((p) =>
+        p.kind === 'slab' && p.pos[2] + p.halfExtents[2] === box.maxZ,
+      )).toBe(true);
+    }
+
+    const removed = data.pieces.find((piece) => piece.kind === 'slab' && piece.storey === 5)!;
+    const [x, y, z] = removed.pos;
+    const coversRemovedSlab = (box: DebrisObstacleBox) =>
+      x >= box.minX && x <= box.maxX && y >= box.minY && y <= box.maxY && z >= box.minZ && z <= box.maxZ;
+    expect(boxes.some(coversRemovedSlab)).toBe(true);
+    sim.standing[removed.bodyId] = 0;
+    Reflect.get(world, 'refreshObstaclesAndOccluders').call(world);
+    expect(setDebrisObstacles.mock.lastCall![0].some(coversRemovedSlab)).toBe(false);
+  });
+
+  it('keeps blast-exposed rebar at surviving slab joints and removes it when the remaining frame falls', () => {
+    const { world, data, sim, rebar, syncRebar } = buildDamageWorld();
+    const slab = data.pieces.find((piece) => piece.kind === 'slab' && piece.storey === 5)!;
+    world.blast(slab.pos, 1.0);
+    expect(sim.standing[slab.bodyId]).toBe(0);
+    expect(sim.standingCount).toBeGreaterThan(0);
+    const cumulative = rebar.exposedCount;
+    expect(cumulative).toBeGreaterThan(0);
+    Reflect.get(world, 'syncRendererState').call(world);
+    const segments = syncRebar.mock.lastCall![0];
+    expect(segments.length).toBeGreaterThan(0);
+    for (const { a, b } of segments) {
+      expect(Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])).toBeLessThan(1.1);
+      expect(data.pieces.some((piece) => piece.hasRebar && sim.standing[piece.bodyId] === 1 &&
+        a.every((coord, axis) => Math.abs(coord - piece.pos[axis]) <= piece.halfExtents[axis]))).toBe(true);
+    }
+
+    // Collapse the supports without exposing new rods. The previous render set must be invalidated.
+    world.solver.bodyCount = world.solver.maxBodies;
+    world.blast([0, 0, 10], 32);
+    expect(sim.standingCount).toBe(0);
+    Reflect.get(world, 'syncRendererState').call(world);
+    expect(syncRebar.mock.lastCall![0]).toEqual([]);
+    expect(rebar.exposedCount).toBe(cumulative);
+  });
+});
+
+it('invalidates rendered glass when an outer shock cracks panes without ejecting shards', () => {
+  const { world } = buildDamageWorld();
+  const glass = world.districtV2.buildings[0].glass;
+  const pane = glass.panes.find((p) => p.normal[0] > 0.99)!;
+  const [x, y, z] = pane.pos;
+  Reflect.set(world, 'glassDirty', false);
+  world.blast([x + 8.5, y, z], 3);
+  expect(glass.getCounts().cracked).toBeGreaterThan(0);
+  expect(glass.getCounts().broken).toBe(0);
+  expect(Reflect.get(world, 'glassDirty')).toBe(true);
+});
+
+it('restores standing obstacles when dust is turned back on', () => {
+  const { world } = buildDamageWorld();
+  const fluid = { reset: vi.fn(), setObstacleBoxes: vi.fn() };
+  Reflect.set(world, 'fluidSim', fluid);
+  Reflect.set(Reflect.get(world, 'v2Renderer'), 'setDust', vi.fn());
+  Reflect.set(world, 'dustOn', true);
+  Reflect.get(world, 'refreshObstaclesAndOccluders').call(world);
+  const boxes = fluid.setObstacleBoxes.mock.lastCall![0];
+  expect(boxes.length).toBeGreaterThan(0);
+  world.setDust(false);
+  expect(fluid.reset).toHaveBeenCalledOnce();
+  fluid.setObstacleBoxes.mockClear();
+  world.setDust(true);
+  expect(fluid.setObstacleBoxes).toHaveBeenCalledWith(boxes);
+});
 
 describe('computeMaterialRamResponse', () => {
   it('returns ultra-low drag and zero hitstop for glass-only and drywall partitions', () => {

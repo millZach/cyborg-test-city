@@ -9,6 +9,7 @@ const FLAG_KINEMATIC: u32 = 16u;
 const FLAG_PARKED: u32 = 2048u;
 
 const GROUND_BODY: u32 = 0xFFFFFFFFu;
+const CONTACT_LIST_OVERFLOW: u32 = 4u;
 const MAX_CELL_BODIES: u32 = 24u;
 const MAX_BODY_CONTACTS: u32 = 20u;
 const AUX_HEADER_SIZE: u32 = 16u;
@@ -75,7 +76,7 @@ struct BodyAabb {
 };
 
 struct Contact {
-  info: vec4<u32>,       // x = bodyA, y = bodyB (GROUND_BODY for heightfield), z = flags, w = pad
+  info: vec4<u32>,       // w packs the outgoing contact-point speed limits for A and B (two f16s)
   normal_pen: vec4<f32>, // xyz = normal (from B to A), w = initDepth (>= 0)
   rA_fric: vec4<f32>,    // xyz = local anchor on A, w = friction mu
   rB_rest: vec4<f32>,    // xyz = local anchor on B (or world ground point), w = restitution
@@ -284,19 +285,33 @@ fn emitContact(
 
   let mEff = 1.0 / max(invMassSum, 1e-4);
   let kInit = params.betaInit * mEff * params.invSubDt * params.invSubDt;
+  let pointA = bA.vel_sleep.xyz + cross(bA.ang_flags.xyz, pA_world - bA.pos_invMass.xyz);
+  var pointB = vec3<f32>(0.0);
+  if (!isGround) {
+    pointB = bB.vel_sleep.xyz + cross(bB.ang_flags.xyz, pB_world - bB.pos_invMass.xyz);
+  }
+  // Outgoing speed at each contact point after a restitution impulse. The
+  // position solver uses the same point Jacobians for linear and angular motion.
+  let armA = quatRotateInv(bA.quat, cross(pA_world - bA.pos_invMass.xyz, normal));
+  let invA = bA.pos_invMass.w + dot(armA * armA, bA.invI_fric.xyz);
+  var invB = 0.0;
+  if (cFlags == 2u) {
+    let armB = quatRotateInv(bB.quat, cross(pB_world - bB.pos_invMass.xyz, normal));
+    invB = bB.pos_invMass.w + dot(armB * armB, bB.invI_fric.xyz);
+  }
+  let closing = max(0.0, dot(pointB - pointA, normal));
+  let impactImpulse = (1.0 + rest) * closing / max(invA + invB, 1e-5);
+  let outA = dot(pointA, normal) + impactImpulse * invA;
+  let outB = dot(pointB, -normal) + impactImpulse * invB;
 
-  contacts[cIdx] = Contact(
-    vec4<u32>(idxA, idxB, cFlags, 0u),
-    vec4<f32>(normal, max(0.0, initDepth)),
-    vec4<f32>(rA_local, mu),
-    vec4<f32>(rB_local, rest),
-    vec4<f32>(0.0, 0.0, 0.0, kInit)
-  );
-
+  // A dynamic pair must participate on both sides. A full incidence list
+  // otherwise makes one loose body act like an immovable wall to its neighbor.
   if (!isBodyStatic(bA) && !isBodySleeping(bA)) {
     let slotA = atomicAdd(&contactAux[AUX_HEADER_SIZE + idxA], 1u);
     if (slotA < MAX_BODY_CONTACTS) {
       bodyContactList[idxA * MAX_BODY_CONTACTS + slotA] = (cIdx << 1u) | 0u;
+    } else {
+      cFlags |= CONTACT_LIST_OVERFLOW;
     }
   }
 
@@ -304,8 +319,17 @@ fn emitContact(
     let slotB = atomicAdd(&contactAux[AUX_HEADER_SIZE + idxB], 1u);
     if (slotB < MAX_BODY_CONTACTS) {
       bodyContactList[idxB * MAX_BODY_CONTACTS + slotB] = (cIdx << 1u) | 1u;
+    } else {
+      cFlags |= CONTACT_LIST_OVERFLOW;
     }
   }
+  contacts[cIdx] = Contact(
+    vec4<u32>(idxA, idxB, cFlags, pack2x16float(vec2<f32>(outA, outB))),
+    vec4<f32>(normal, max(0.0, initDepth)),
+    vec4<f32>(rA_local, mu),
+    vec4<f32>(rB_local, rest),
+    vec4<f32>(0.0, 0.0, 0.0, kInit)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -343,84 +367,54 @@ fn narrowphase_hf(@builtin(global_invocation_id) gid: vec3<u32>) {
   var bestPA = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
   var bestPG = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
   var bestN = array<vec3<f32>, 4>(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0));
-  var count = 0u;
+  let tyre = hasTyreProfile(bitcast<u32>(b.ang_flags.w));
+  let hull = shapeId > 0u && shapeId <= params.hullCount;
+  var sampleCount = 14u; // OBB corners and face centers.
+  var vertOff = 0u;
+  if (tyre) {
+    sampleCount = TYRE_POINT_COUNT;
+  } else if (hull) {
+    let hdr = readHullHeader(shapeId);
+    vertOff = hdr.x;
+    sampleCount = min(hdr.y, 64u);
+  }
+  for (var k = 0u; k < sampleCount; k = k + 1u) {
+    var localP = vec3<f32>(0.0);
+    if (tyre) {
+      localP = tyreContactVertex(k, halfExt);
+    } else if (hull) {
+      localP = readHullVert(vertOff + k) * halfExt;
+    } else if (k < 8u) {
+      let sx = select(-1.0, 1.0, (k & 1u) != 0u);
+      let sy = select(-1.0, 1.0, (k & 2u) != 0u);
+      let sz = select(-1.0, 1.0, (k & 4u) != 0u);
+      localP = vec3<f32>(sx * halfExt.x, sy * halfExt.y, sz * halfExt.z);
+    } else {
+      let f = k - 8u;
+      let sgn = select(-1.0, 1.0, (f & 1u) != 0u);
+      let ax = f >> 1u;
+      localP[ax] = sgn * halfExt[ax];
+    }
+    let pW = pos + quatRotate(quat, localP);
+    let dz = pW.z - sampleHeight(pW.x, pW.y);
+    if (dz > hfMargin * 1.5) { continue; }
+    let hfN = sampleNormal(pW.x, pW.y);
+    let sd = dz * hfN.z;
+    if (sd > hfMargin) { continue; }
 
-  if (shapeId == 0u || shapeId > params.hullCount) {
-    // OBB: test 8 corners + 6 face centers = 14 sample points
-    for (var k = 0u; k < 14u; k = k + 1u) {
-      var localP = vec3<f32>(0.0);
-      if (k < 8u) {
-        let sx = select(-1.0, 1.0, (k & 1u) != 0u);
-        let sy = select(-1.0, 1.0, (k & 2u) != 0u);
-        let sz = select(-1.0, 1.0, (k & 4u) != 0u);
-        localP = vec3<f32>(sx * halfExt.x, sy * halfExt.y, sz * halfExt.z);
-      } else {
-        let f = k - 8u;
-        let sgn = select(-1.0, 1.0, (f & 1u) != 0u);
-        let ax = f >> 1u;
-        if (ax == 0u) { localP = vec3<f32>(sgn * halfExt.x, 0.0, 0.0); }
-        else if (ax == 1u) { localP = vec3<f32>(0.0, sgn * halfExt.y, 0.0); }
-        else { localP = vec3<f32>(0.0, 0.0, sgn * halfExt.z); }
-      }
-      let pW = pos + quatRotate(quat, localP);
-      let hfZ = sampleHeight(pW.x, pW.y);
-      let dz = pW.z - hfZ;
-      if (dz <= hfMargin * 1.5) {
-        let hfN = sampleNormal(pW.x, pW.y);
-        let sd = dz * hfN.z;
-        if (sd <= hfMargin) {
-          let pG = pW - hfN * sd;
-          // Insert into top-4 deepest slots
-          var worstSlot = 0u;
-          var worstVal = bestSd[0];
-          for (var s = 1u; s < 4u; s = s + 1u) {
-            if (bestSd[s] > worstVal) {
-              worstVal = bestSd[s];
-              worstSlot = s;
-            }
-          }
-          if (sd < worstVal) {
-            bestSd[worstSlot] = sd;
-            bestPA[worstSlot] = pW;
-            bestPG[worstSlot] = pG;
-            bestN[worstSlot] = hfN;
-            if (count < 4u) { count = count + 1u; }
-          }
-        }
+    var worstSlot = 0u;
+    var worstVal = bestSd[0];
+    for (var s = 1u; s < 4u; s = s + 1u) {
+      if (bestSd[s] > worstVal) {
+        worstVal = bestSd[s];
+        worstSlot = s;
       }
     }
-  } else {
-    // Voronoi Convex Hull: test all template vertices scaled by halfExtents
-    let hdr = readHullHeader(shapeId);
-    let vertOff = hdr.x;
-    let vertCount = min(hdr.y, 64u);
-    for (var v = 0u; v < vertCount; v = v + 1u) {
-      let localP = readHullVert(vertOff + v) * halfExt;
-      let pW = pos + quatRotate(quat, localP);
-      let hfZ = sampleHeight(pW.x, pW.y);
-      let dz = pW.z - hfZ;
-      if (dz <= hfMargin * 1.5) {
-        let hfN = sampleNormal(pW.x, pW.y);
-        let sd = dz * hfN.z;
-        if (sd <= hfMargin) {
-          let pG = pW - hfN * sd;
-          var worstSlot = 0u;
-          var worstVal = bestSd[0];
-          for (var s = 1u; s < 4u; s = s + 1u) {
-            if (bestSd[s] > worstVal) {
-              worstVal = bestSd[s];
-              worstSlot = s;
-            }
-          }
-          if (sd < worstVal) {
-            bestSd[worstSlot] = sd;
-            bestPA[worstSlot] = pW;
-            bestPG[worstSlot] = pG;
-            bestN[worstSlot] = hfN;
-            if (count < 4u) { count = count + 1u; }
-          }
-        }
-      }
+    if (sd < worstVal) {
+      bestSd[worstSlot] = sd;
+      bestPA[worstSlot] = pW;
+      bestPG[worstSlot] = pW - hfN * sd;
+      bestN[worstSlot] = hfN;
     }
   }
 

@@ -141,6 +141,12 @@ fn seedSpinAxis(seedU: u32) -> vec3<f32> {
   return normalize(vec3<f32>(rad * cos(s * 3.1), rad * sin(s * 3.1), cz));
 }
 
+fn glassRestRotation(normal: vec3<f32>, yaw: f32) -> vec3<f32> {
+  let x = normal.x * cos(yaw) + normal.y * sin(yaw);
+  let y = normal.y * cos(yaw) - normal.x * sin(yaw);
+  return vec3<f32>(-asin(clamp(y, -1.0, 1.0)), atan2(x, normal.z), yaw);
+}
+
 fn packKindFlags(kind: u32, flags: u32, heat01: f32, seedU: u32) -> u32 {
   let hU = u32(round(clamp(heat01, 0.0, 1.0) * 255.0)) & 0xFFu;
   return (kind & 0xFu) | ((flags & 0xFu) << 4u) | (hU << 8u) | ((seedU & 0xFFu) << 16u);
@@ -194,8 +200,10 @@ fn step_debris(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (kind == KIND_MOLTEN_SLAG) {
     life = life - dt;
     heat = max(0.0, heat - dt * 0.24);
+  } else if (kind == KIND_GLASS_SHARD) {
+    life = life - dt;
   } else {
-    // Concrete chips, asphalt gravel & glass shards stay settled on the ground for 30+ s
+    // Concrete chips and asphalt gravel remain visible on the ground longer.
     let lifeRate = select(1.0, 0.22, settled);
     life = life - dt * lifeRate;
     heat = max(0.0, heat - dt * 0.5);
@@ -223,20 +231,22 @@ fn step_debris(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let radius = max(size * 0.45, 0.015);
+  let glassRadius = max(size * 0.04, 0.002);
+  let restingRadius = select(radius, glassRadius, kind == KIND_GLASS_SHARD);
   let obsCount = min(params.obstacleCount, MAX_OBSTACLES);
 
   // Settled fast-path: zero jitter while supported, instant wake if crater carves or ledge vanishes
   if (settled) {
     var stillSupported = false;
     if (onObstacle) {
-      stillSupported = isSupportedByObstacle(pos, radius, obsCount);
+      stillSupported = isSupportedByObstacle(pos, restingRadius, obsCount);
     } else {
       let hfZ = sampleHeight(pos.x, pos.y);
-      let dropGap = (pos.z - radius) - hfZ;
-      if (dropGap <= CRATER_WAKE_DROP) {
+      let dropGap = (pos.z - restingRadius) - hfZ;
+      if (dropGap <= select(CRATER_WAKE_DROP, 0.015, kind == KIND_GLASS_SHARD)) {
         // Snap gently if ground rose slightly (mound) without waking
-        if (dropGap < -0.02) {
-          pos.z = hfZ + radius;
+        if (kind == KIND_GLASS_SHARD || dropGap < -0.02) {
+          pos.z = hfZ + restingRadius;
         }
         stillSupported = true;
       }
@@ -336,6 +346,10 @@ fn step_debris(@builtin(global_invocation_id) gid: vec3<u32>) {
           onObstacle = true;
           vel = vec3<f32>(0.0);
           angSpeed = 0.0;
+          if (kind == KIND_GLASS_SHARD) {
+            pos.z = bMax.z + glassRadius;
+            rot = glassRestRotation(vec3<f32>(0.0, 0.0, 1.0), rot.z);
+          }
           break;
         }
       }
@@ -371,6 +385,10 @@ fn step_debris(@builtin(global_invocation_id) gid: vec3<u32>) {
         onObstacle = false;
         vel = vec3<f32>(0.0);
         angSpeed = 0.0;
+      }
+      if (settled && kind == KIND_GLASS_SHARD) {
+        pos.z = hfZ + glassRadius;
+        rot = glassRestRotation(hfN, rot.z);
       }
     }
   }

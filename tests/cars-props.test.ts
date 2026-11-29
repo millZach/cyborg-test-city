@@ -6,7 +6,10 @@ import {
   StreetPropsManager,
   buildStreetCarsAndProps,
 } from '../src/destruction/cars-props.ts';
-import { packBody, packBond, u32ToF32Bits } from '../src/physics/gpu/avbd-solver.ts';
+import { generateDistrictV2 } from '../src/destruction/district-v2.ts';
+import { packBody, packBond, u32ToF32Bits, WGSL_SOURCES } from '../src/physics/gpu/avbd-solver.ts';
+import { hasTyreProfile, TYRE_CONTACT_VERTICES } from '../src/physics/tyre-profile.ts';
+import { buildVehicleMeshes, VehicleSurface } from '../src/render/vehicle-meshes.ts';
 import {
   BODY_STRIDE_FLOATS,
   BOND_STRIDE_FLOATS,
@@ -15,6 +18,7 @@ import {
   DebrisKind,
   FluidPuffKind,
   MAX_BODY_BONDS,
+  unpackBodyHeat,
   unpackBodyPaint,
   type BodySpawn,
   type Quat,
@@ -309,6 +313,149 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
     expect(stats.carsExploded).toBeGreaterThanOrEqual(4);
     expect(stats.carsChainExploded).toBeGreaterThanOrEqual(3);
     expect(stats.carPartsDetached).toBeGreaterThanOrEqual(24);
+  });
+
+  it('keeps the welded frame moving together and cools the scorched metal after its fuel ignites', () => {
+    const manager = new StreetPropsManager(buildStreetCarsAndProps({ seed: 101 }), 101);
+    const car = manager.cars[0];
+    manager.igniteCar(car.id, 0);
+    const detonation = manager.step(1 / 60);
+    const chassis = detonation.dynamicPatches.find((patch) => patch.index === car.chassisBodyId)!;
+    const cabin = detonation.dynamicPatches.find((patch) => patch.index === car.cabinBodyId)!;
+
+    expect(cabin.angVel).toEqual(chassis.angVel);
+    expect(chassis.vel![2]).toBeLessThan(3.5);
+    expect(unpackBodyHeat(chassis.flags!)).toBeLessThan(0.5);
+    expect(manager.step(0.25).heatUpdates.find((update) => update.index === chassis.index)!.heat)
+      .toBeLessThan(unpackBodyHeat(chassis.flags!));
+
+    const secondary = manager.applyBlastToCarsAndProps(detonation.carBlasts[0].center, 7.5, 14, undefined, undefined, car.id);
+    expect(secondary.dynamicPatches.every((patch) => !car.bodyIds.includes(patch.index))).toBe(true);
+  });
+
+  it('moves seed 7 car 26 as one welded assembly on the first blast frame', () => {
+    const district = generateDistrictV2(7);
+    const car = district.streetProps.cars[26];
+    const blast = district.streetProps.applyBlastToCarsAndProps([23.5, -52, 1.12], 4.5, 18);
+    const patches = new Map(blast.dynamicPatches.map((patch) => [patch.index, patch]));
+    const chassis = patches.get(car.chassisBodyId)!;
+    const d = district.bodies[car.chassisBodyId].pos;
+    const [wx, wy, wz] = chassis.angVel!;
+
+    for (const id of [car.cabinBodyId, ...car.wheelBodyIds]) {
+      const patch = patches.get(id)!;
+      const p = district.bodies[id].pos;
+      const [x, y, z] = [p[0] - d[0], p[1] - d[1], p[2] - d[2]];
+      const [rx, ry, rz] = [wy * z - wz * y, wz * x - wx * z, wx * y - wy * x];
+      expect(patch.angVel).toEqual(chassis.angVel);
+      expect(patch.vel![0] - chassis.vel![0]).toBeCloseTo(rx);
+      expect(patch.vel![1] - chassis.vel![1]).toBeCloseTo(ry);
+      expect(patch.vel![2] - chassis.vel![2]).toBeCloseTo(rz);
+    }
+    expect(blast.brokenBondIds.filter((id) => car.bondIds.includes(id))).toEqual(car.bondIds.slice(1, 7));
+  });
+
+  it('gives the shell and axle joints matching landing capacity in Fly and Sandbox', () => {
+    const district = generateDistrictV2(7);
+    const city = district.streetProps.cars[26];
+    const sandbox = buildStreetCarsAndProps();
+    const hero = sandbox.cars[0];
+    const cityShell = district.bonds[city.bondIds[0]];
+    const heroShell = sandbox.bonds[hero.bondIds[0]];
+    // Allow more than twice the estimated 174 kN trial load that broke the old weld.
+    expect(cityShell.maxForce).toBeGreaterThan(2 * 174);
+    expect(cityShell.maxMoment).toBeGreaterThan(2 * 45);
+    expect(heroShell.maxForce).toBe(cityShell.maxForce);
+    expect(heroShell.maxMoment).toBe(cityShell.maxMoment);
+    for (const offset of [7, 8, 9, 10]) {
+      const cityAxle = district.bonds[city.bondIds[offset]];
+      const heroAxle = sandbox.bonds[hero.bondIds[offset]];
+      // The tyre-contact probe broke an old mount at 1.010 utilization on landing.
+      expect(cityAxle.maxForce).toBeGreaterThan(1.010 * 110);
+      expect(cityAxle.maxMoment).toBeGreaterThan(1.010 * 35);
+      expect(heroAxle.maxForce).toBe(cityAxle.maxForce);
+      expect(heroAxle.maxMoment).toBe(cityAxle.maxMoment);
+      expect(cityAxle.compliance).toBeGreaterThan(0);
+      expect(heroAxle.compliance).toBe(cityAxle.compliance);
+    }
+    district.streetProps.igniteCar(city.id, 0);
+    const broken = district.streetProps.step(1 / 60).brokenBondIds;
+    expect(broken).not.toContain(city.bondIds[0]);
+    expect(broken.filter((id) => city.bondIds.slice(7).includes(id))).toHaveLength(2);
+  });
+
+  it('draws distinct parts at their solver indices and preserves the crushed cabin belt line', () => {
+    const build = buildStreetCarsAndProps({ startBodyId: 100 });
+    const geometries = buildVehicleMeshes(build.carParts);
+    expect(geometries.map((geometry) => geometry.instanceCount)).toEqual([10, 10, 40, 40]);
+    const ids = geometries.flatMap((geometry) => Array.from(geometry.getAttribute('aVehicleBodyId').array));
+    expect(ids.sort((a, b) => a - b)).toEqual(build.carParts.map((part) => part.bodyId));
+
+    const cabin = geometries[1];
+    expect(Array.from(cabin.getAttribute('aVehicleSurface').array)).toContain(VehicleSurface.Window);
+    expect(cabin.getAttribute('aVehicleRestHalfZ').getX(0)).toBeCloseTo(0.29);
+    const wheels = geometries[3];
+    expect(Array.from(wheels.getAttribute('aVehicleSurface').array)).toContain(VehicleSurface.Hub);
+    expect(wheels.getAttribute('position').count).toBeGreaterThan(100);
+    for (const geometry of geometries) geometry.dispose();
+  });
+
+  it('uses rendered tyre support for both ground contact and sleep clearance', () => {
+    const terrain = WGSL_SOURCES.narrowphase.split('fn narrowphase_hf(')[1].split('fn getFaceCount(')[0];
+    const sleep = WGSL_SOURCES.sleep.split('fn computeGroundClearance(')[1].split('fn isBadFloat(')[0];
+    for (const shader of [terrain, sleep]) {
+      expect(shader).toContain('hasTyreProfile(');
+      expect(shader).toContain('tyreContactVertex(');
+    }
+  });
+
+  it('matches tyre support height at the captured detached rear-wheel pose', () => {
+    const build = buildStreetCarsAndProps();
+    const spawn = build.bodies[build.cars[0].wheelBodyIds[2]];
+    const restingBox: BodySpawn = {
+      ...spawn,
+      // Seed 7 car 26, rear-left wheel, after frame 535 of the RTX replay.
+      pos: [25.3313656, -48.6805496, 0.4847288],
+      quat: [0.7040013, 0.5116339, 0.4711673, -0.1435767],
+    };
+    expect(hasTyreProfile(spawn.flags! | BodyFlag.Burnt)).toBe(true);
+    expect(computeWorldAabb(restingBox).minZ).toBeCloseTo(-0.005, 2);
+
+    const [x, y, z, w] = restingBox.quat!;
+    const [hx, hy, hz] = restingBox.halfExtents;
+    const groundZ = ([px, py, pz]: Vec3) => restingBox.pos[2] +
+      2 * (x * z - w * y) * px * hx + 2 * (y * z + w * x) * py * hy + (1 - 2 * (x * x + y * y)) * pz * hz;
+    const contactBottom = Math.min(...TYRE_CONTACT_VERTICES.map(groundZ));
+    expect(contactBottom).toBeCloseTo(0.13, 2);
+
+    const geometries = buildVehicleMeshes(build.carParts);
+    const vertices = geometries[3].getAttribute('position');
+    let renderedBottom = Infinity;
+    for (let i = 0; i < vertices.count; i++) {
+      renderedBottom = Math.min(renderedBottom, groundZ([vertices.getX(i), vertices.getY(i), vertices.getZ(i)]));
+    }
+    expect(contactBottom).toBeCloseTo(renderedBottom, 5);
+    for (const geometry of geometries) geometry.dispose();
+  });
+
+  it('keeps raised underbody parts inside the chassis box where they are visible on a rollover', () => {
+    const build = buildStreetCarsAndProps();
+    const [chassis] = buildVehicleMeshes(build.carParts.filter((part) => part.kind === 'chassis'));
+    const positions = chassis.getAttribute('position');
+    const normals = chassis.getAttribute('normal');
+    const surfaces = chassis.getAttribute('aVehicleSurface');
+    const underside: number[] = [];
+    const mechanical: number[] = [];
+    for (let i = 0; i < positions.count; i++) {
+      expect(positions.getZ(i)).toBeGreaterThanOrEqual(-1);
+      if (normals.getZ(i) > -0.5) continue;
+      if (surfaces.getX(i) === VehicleSurface.Underbody) underside.push(positions.getZ(i));
+      if (surfaces.getX(i) === VehicleSurface.Mechanical) mechanical.push(positions.getZ(i));
+    }
+    expect(underside.length).toBeGreaterThan(0);
+    expect(mechanical.length).toBeGreaterThan(0);
+    expect(Math.min(...mechanical)).toBeLessThan(Math.min(...underside));
+    chassis.dispose();
   });
 
   it('detects heavy falling rubble crushing a parked car, flattens cabin roof, shatters windshield & ignites fuel', () => {

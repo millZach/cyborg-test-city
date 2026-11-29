@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { storage, vec3 } from 'three/tsl';
+import * as THREE from 'three/webgpu';
 import {
   BODY_HEAT_MASK,
   BODY_HEAT_SHIFT,
@@ -51,8 +53,26 @@ import {
 } from '../src/physics/gpu/avbd-solver.ts';
 import { buildHullLibrary } from '../src/physics/shapes.ts';
 import { DeformableHeightfield } from '../src/physics/heightfield.ts';
+import { createGlassDebrisMesh } from '../src/render/glass-debris.ts';
 
 describe('65k GPU Secondary Debris Layout & Bit-Packing', () => {
+  it('batches planar glass with transparent faces, glass edges and opaque surface depth testing', () => {
+    const buffer = new THREE.StorageInstancedBufferAttribute(new Float32Array(DEBRIS_STRIDE_FLOATS), 4);
+    const data = storage(buffer, 'vec4', DEBRIS_VEC4_COUNT).toReadOnly();
+    const glass = createGlassDebrisMesh(data, vec3(0, 0, 1), () => vec3(0.5), (_rotation, point) => point);
+    expect(glass.material.transparent).toBe(true);
+    expect(glass.material.depthTest).toBe(true);
+    expect(glass.material.depthWrite).toBe(false);
+    expect(glass.material.forceSinglePass).toBe(true);
+    expect(glass.geometry.instanceCount).toBe(0);
+    const positions = glass.geometry.getAttribute('position');
+    const edge = glass.geometry.getAttribute('aSliverEdge');
+    expect(Array.from({ length: positions.count }, (_, i) => positions.getZ(i))).toEqual(Array(12).fill(0));
+    expect(Array.from(edge.array)).toEqual([0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1]);
+    glass.geometry.dispose();
+    glass.material.dispose();
+  });
+
   it('matches the 64-byte (16-float, 4x vec4) debris contract and 65536 default capacity', () => {
     expect(DEBRIS_STRIDE_FLOATS).toBe(16);
     expect(DEBRIS_STRIDE_BYTES).toBe(64);
@@ -512,6 +532,9 @@ describe('GpuDebrisSim Ring-Buffer Upload & Lifecycle (Mock GPUDevice)', () => {
     sim.step(1 / 60);
     sim.reset();
     expect(sim.getStats().emittedTotal).toBe(0);
+    expect(sim.getStats().activeEstimate).toBe(0);
+    sim.emit([{ ...makeSpawn(0), kind: DebrisKind.GlassShard, life: 0.01 }]);
+    sim.step(1 / 60);
     expect(sim.getStats().activeEstimate).toBe(0);
     sim.destroy();
   });

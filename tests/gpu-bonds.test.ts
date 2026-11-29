@@ -400,6 +400,12 @@ describe('AVBD Physical Unit Scaling (kN & kN*m)', () => {
 describe('Milestone 2 Bond WGSL Structural & Binding Contracts', () => {
   const wgslReserved = [/\bmeta\b/, /\byield\b/, /\bself\b/, /\bstatic\b/];
 
+  it('advances continuous sleep time until compaction can read it', () => {
+    const sleepUpdate = WGSL_SOURCES.sleep.split('fn update_sleep(')[1].split('fn propagate_bond_wake(')[0];
+    const sleepingBranch = sleepUpdate.split('if (sleeping) {')[1].split('// Currently AWAKE')[0];
+    expect(sleepingBranch).toMatch(/\bbodies\[i\]\.vel_sleep\.w = sleepTimer \+ params\.dt;/);
+  });
+
   it('bonds.wgsl passes entry-point, struct-alignment, <= 8 storage binding, keyword, and syntax checks', () => {
     const src = BONDS_WGSL_SOURCE;
     expect(src.length).toBeGreaterThan(500);

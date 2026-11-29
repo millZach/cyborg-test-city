@@ -15,6 +15,7 @@ const BOND_FLAG_BROKEN: u32 = 2u;
 const BOND_FLAG_DUCTILE: u32 = 4u;
 
 const GROUND_BODY: u32 = 0xFFFFFFFFu;
+const CONTACT_LIST_OVERFLOW: u32 = 4u;
 const MAX_BODY_CONTACTS: u32 = 20u;
 const MAX_BODY_BONDS: u32 = 12u;
 const AUX_HEADER_SIZE: u32 = 16u;
@@ -172,6 +173,13 @@ fn quatMul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
 fn quatRotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
   let t = 2.0 * cross(q.xyz, v);
   return v + q.w * t + cross(q.xyz, t);
+}
+
+// Allow a small overlap and resolve deep intersections at a speed in metres
+// per second, independent of the number of solver substeps.
+fn contactSeparation(separation: f32, initialDepth: f32, ground: bool) -> f32 {
+  let maxRepair = select(0.8, 2.0, ground) * params.subDt;
+  return separation + max(params.penSlop, initialDepth - maxRepair);
 }
 
 fn quatToMat3(q: vec4<f32>) -> mat3x3<f32> {
@@ -453,6 +461,7 @@ fn solve_primal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let c = contacts[cIdx];
+    if ((c.info.z & CONTACT_LIST_OVERFLOW) != 0u) { continue; }
     let idxA = c.info.x;
     let idxB = c.info.y;
     let isGround = (idxB == GROUND_BODY);
@@ -491,9 +500,7 @@ fn solve_primal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kN = c.dual.w;
 
     // Limit single-substep depenetration of deep initial overlaps so stacked/spawned contacts don't inject 240 Hz velocity spikes
-    let maxStepPen = select(0.02, 0.18, isGround);
-    let penBias = max(0.0, initDepth - maxStepPen);
-    let Cn = dot(pA - pB, n) + penBias - params.penSlop;
+    let Cn = contactSeparation(dot(pA - pB, n), initDepth, isGround);
 
     let fnVal = min(0.0, lambdaN + kN * Cn);
     if (fnVal < 0.0) {
@@ -739,6 +746,7 @@ fn update_dual(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   var c = contacts[cIdx];
+  if ((c.info.z & CONTACT_LIST_OVERFLOW) != 0u) { return; }
   let idxA = c.info.x;
   let idxB = c.info.y;
   let isGround = (idxB == GROUND_BODY);
@@ -779,9 +787,7 @@ fn update_dual(@builtin(global_invocation_id) gid: vec3<u32>) {
   var lambdaT2 = c.dual.z;
   var kN = c.dual.w;
 
-  let maxStepPen = select(0.02, 0.18, isGround);
-  let penBias = max(0.0, initDepth - maxStepPen);
-  let Cn = dot(pA - pB, n) + penBias - params.penSlop;
+  let Cn = contactSeparation(dot(pA - pB, n), initDepth, isGround);
 
   // Dual ascent on unilateral normal multiplier
   lambdaN = min(0.0, lambdaN + kN * Cn);
@@ -851,11 +857,40 @@ fn derive_velocities(@builtin(global_invocation_id) gid: vec3<u32>) {
   var vNew = (pos - prevPos) * params.invSubDt;
   var wNew = quatErrorVec(quat, prevQuat) * params.invSubDt;
 
-  // Stabilization damping on contacting bodies: suppresses 240 Hz resting-contact micro-jitter
-  // so multi-layer stacks sleep crisply while fast impacts and free-fall stay energetic
-  let cCount = contactAux[AUX_HEADER_SIZE + i];
-  let hasBonds = (params.bondCount > 0u) && (bondIncidence[i] > 0u);
-  if (cCount > 0u) {
+  // Damp resting jitter only when a load-bearing contact leads to the terrain or
+  // a fixed/sleeping body. Free-falling pieces can share bonds and speculative contacts.
+  let cCount = min(contactAux[AUX_HEADER_SIZE + i], MAX_BODY_CONTACTS);
+  var hasSupport = false;
+  for (var k = 0u; k < cCount; k++) {
+    let entry = bodyContactList[i * MAX_BODY_CONTACTS + k];
+    let c = contacts[entry >> 1u];
+    if ((c.info.z & CONTACT_LIST_OVERFLOW) != 0u) { continue; }
+    if (c.dual.x >= 0.0) {
+      if (c.normal_pen.w <= params.penSlop) { continue; }
+      let other = select(c.info.y, c.info.x, (entry & 1u) != 0u);
+      if (other != GROUND_BODY && hasActiveBondBetween(i, min(bondIncidence[i], MAX_BODY_BONDS), other)) {
+        continue;
+      }
+    }
+    // Positional overlap repair can move a resting plate by centimetres in a
+    // 1/240 s substep. Keep that repair out of the outgoing impact velocity.
+    let isB = (entry & 1u) != 0u;
+    let normal = select(c.normal_pen.xyz, -c.normal_pen.xyz, isB);
+    let limits = unpack2x16float(c.info.w);
+    let outwardLimit = select(limits.x, limits.y, isB);
+    let arm = quatRotate(quat, select(c.rA_fric.xyz, c.rB_rest.xyz, isB));
+    let torque = cross(arm, normal);
+    let invITorque = quatRotate(quat, quatRotate(vec4<f32>(-quat.xyz, quat.w), torque) * b.invI_fric.xyz);
+    let pointSpeed = dot(vNew, normal) + dot(wNew, torque);
+    let excess = max(0.0, pointSpeed - max(0.0, outwardLimit) - 0.1);
+    let correction = excess / max(b.pos_invMass.w + dot(torque, invITorque), 1e-5);
+    vNew -= normal * (correction * b.pos_invMass.w);
+    wNew -= invITorque * correction;
+    if ((c.info.z & 2u) == 0u && c.normal_pen.z > 0.35 && c.dual.x < 0.0) {
+      hasSupport = true;
+    }
+  }
+  if (hasSupport) {
     vNew = vNew * params.damping;
     wNew = wNew * (params.damping * 0.965);
     let rawLin = length(vNew);
@@ -866,19 +901,6 @@ fn derive_velocities(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (rawLin < 0.18 && rawAng < 0.40) {
         vNew = vNew * 0.65;
         wNew = wNew * 0.55;
-      }
-    }
-  } else if (hasBonds) {
-    vNew = vNew * 0.998;
-    wNew = wNew * 0.992;
-    let rawLin = length(vNew);
-    let rawAng = length(wNew);
-    if (rawLin < 0.85 && rawAng < 2.0) {
-      vNew = vNew * 0.88;
-      wNew = wNew * 0.82;
-      if (rawLin < 0.25 && rawAng < 0.55) {
-        vNew = vNew * 0.70;
-        wNew = wNew * 0.62;
       }
     }
   } else {

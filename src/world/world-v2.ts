@@ -18,12 +18,15 @@ import {
   type DistrictV2Data,
 } from '../destruction/district-v2.ts';
 import { canFracturePiece, fracturePiece, generateImpactChips } from '../destruction/fracture.ts';
+import { glassShardColor, glassShardSize } from '../destruction/glass.ts';
+import { FractureAttachments } from '../destruction/fracture-attachments.ts';
+import { buildStandingSlabLedges } from '../destruction/standing-slabs.ts';
 import type { HeroDamageResult } from '../destruction/hero-building.ts';
 import { ThermalBeamController } from '../destruction/thermal-beam.ts';
 import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
 import { GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
-import { DeformableHeightfield } from '../physics/heightfield.ts';
+import { buildCraterGravel, DeformableHeightfield } from '../physics/heightfield.ts';
 import { buildHullLibrary } from '../physics/shapes.ts';
 import {
   B_INV_MASS,
@@ -626,6 +629,7 @@ export class WorldV2 implements World {
   readonly blastManager: OccludedBlastManager;
 
   private readonly thermalBeams: ThermalBeamController[];
+  private readonly fractureAttachments = new FractureAttachments();
   private readonly groundScars: ThermalScar[] = [];
   private readonly allGlassPanes: GlassPaneState[] = [];
   private readonly destroyedBodies: Uint8Array;
@@ -642,6 +646,8 @@ export class WorldV2 implements World {
   };
 
   private cachedSolverStats: SolverStats;
+  private initialSolverStats: SolverStats;
+  private resetGeneration = 0;
   private cachedOccluders: DebrisObstacleBox[] = [];
   private exposedRebarCache: RebarSegment[] = [];
   private pressureQueue: QueuedPressurePane[] = [];
@@ -767,12 +773,14 @@ export class WorldV2 implements World {
     solver.reset(districtV2.bodies);
     solver.addBonds(districtV2.bonds);
     v2Renderer.setBodyCount(solver.bodyCount);
+    v2Renderer.syncVehicles(districtV2.streetPropsBuild.carParts);
     world.refreshObstaclesAndOccluders();
     world.syncRendererState();
 
     // One clean idle step to compile solver compute pipelines and populate initial SolverStats.
     solver.step(FIXED_DT);
     world.cachedSolverStats = await solver.readStats();
+    world.initialSolverStats = world.cachedSolverStats;
     return world;
   }
 
@@ -836,6 +844,7 @@ export class WorldV2 implements World {
       yieldedBondCount: 0,
     };
 
+    this.initialSolverStats = this.cachedSolverStats;
     this.recomputeFloatingStanding();
   }
 
@@ -864,6 +873,7 @@ export class WorldV2 implements World {
   private emitDebris(items: MicroDebrisSpawn[]): void {
     if (items.length > 0) {
       this.debrisSim.emit(items);
+      this.v2Renderer.setDebrisCount(this.debrisSim.instanceCount);
     }
   }
 
@@ -969,6 +979,13 @@ export class WorldV2 implements World {
     this.v2Renderer.setBodyCount(this.solver.bodyCount);
     this.spawnedVoronoiChunksCount += toSpawn.length;
     return toSpawn.length;
+  }
+
+  private releaseUnsupportedChunks(entry: BuildingV2Entry): void {
+    const patches = this.fractureAttachments.releaseUnsupported(entry.sim);
+    if (entry.rebar.exposedCount > 0) this.rebarDirty = true;
+    if (patches.length === 0) return;
+    this.solver.setBodiesDynamic(patches);
   }
 
   private forceChunksDynamic(
@@ -1164,6 +1181,7 @@ export class WorldV2 implements World {
     if (voronoiChunks.length > 0) {
       this.spawnVoronoiChunks(voronoiChunks);
     }
+    this.releaseUnsupportedChunks(entry);
 
     this.solver.wakeBox(res.wakeVolume);
 
@@ -1223,7 +1241,6 @@ export class WorldV2 implements World {
   private refreshObstaclesAndOccluders(): void {
     this.occludersDirty = false;
     const fluidBoxes: DebrisObstacleBox[] = [];
-    const debrisBoxes: DebrisObstacleBox[] = [];
 
     for (let b = 0; b < this.districtV2.buildings.length; b++) {
       const entry = this.districtV2.buildings[b];
@@ -1253,15 +1270,12 @@ export class WorldV2 implements World {
       if (Number.isFinite(minX) && maxX > minX && maxY > minY && maxZ > minZ) {
         const box: DebrisObstacleBox = { minX, minY, minZ, maxX, maxY, maxZ };
         fluidBoxes.push(box);
-        if (debrisBoxes.length < 64) {
-          debrisBoxes.push(box);
-        }
       }
     }
 
     this.cachedOccluders = fluidBoxes;
     this.fluidSim.setObstacleBoxes(fluidBoxes);
-    this.debrisSim.setObstacles(debrisBoxes);
+    this.debrisSim.setObstacles(buildStandingSlabLedges(this.districtV2.buildings.map((entry) => entry.sim)));
   }
 
   private recomputeFloatingStanding(): void {
@@ -1276,7 +1290,8 @@ export class WorldV2 implements World {
   private collectExposedRebar(): void {
     const out: RebarSegment[] = [];
     for (let b = 0; b < this.districtV2.buildings.length; b++) {
-      const segs = this.districtV2.buildings[b].rebar.getExposedSegments();
+      const entry = this.districtV2.buildings[b];
+      const segs = this.fractureAttachments.getVisibleRebar(entry.sim, entry.rebar);
       for (let i = 0; i < segs.length; i++) {
         out.push(segs[i]);
       }
@@ -1385,11 +1400,9 @@ export class WorldV2 implements World {
         }
       }
 
-      const shockDebris = entry.glass.applyBlastShock(at, safeRadius, strength);
-      if (shockDebris.length > 0) {
-        this.emitDebris(shockDebris);
-        this.glassDirty = true;
-      }
+      const glassVersion = entry.glass.version;
+      this.emitDebris(entry.glass.applyBlastShock(at, safeRadius, strength));
+      if (entry.glass.version !== glassVersion) this.glassDirty = true;
       totalGlass += this.syncBuildingBrokenGlass(entry, 'blast');
     }
 
@@ -1471,7 +1484,7 @@ export class WorldV2 implements World {
           localIds.push(i);
           localOnChord.push(q.onChord);
           hitKinds.push(p.kind);
-          if (p.structural) structuralIds.push(i);
+          if (p.structural || p.kind === 'slab') structuralIds.push(i);
         }
       }
 
@@ -1539,7 +1552,7 @@ export class WorldV2 implements World {
           const d = Math.hypot(p.pos[0] - cx, p.pos[1] - cy, p.pos[2] - cz);
           if (d + 0.6 > maxR) maxR = Math.min(safeRadius * 2.8, d + 0.6);
         }
-        const res = entry.sim.applyBlast(impactCenter, maxR, ramStrength);
+        const res = entry.sim.applyBlast(impactCenter, maxR, ramStrength, hitSet);
         if (res.dynamicPatches.length > 0 || res.brokenBondIds.length > 0) {
           const applied = this.applyBuildingDamage(entry, res, impactCenter, {
             impactRadius: Math.max(safeRadius * 1.4, maxR),
@@ -1633,6 +1646,7 @@ export class WorldV2 implements World {
       if (extraParked.length > 0) this.solver.parkBodies(extraParked);
       if (extraDynamic.length > 0) this.solver.setBodiesDynamic(extraDynamic);
       if (extraVoronoi.length > 0) this.spawnVoronoiChunks(extraVoronoi);
+      this.releaseUnsupportedChunks(entry);
 
       if (extraReleasedLocal.length > 0) {
         const hostDebris = entry.glass.applyHostDestroyed(extraReleasedLocal, dir);
@@ -1706,12 +1720,12 @@ export class WorldV2 implements World {
     const strength = Math.max(14, power * 21);
     const cx = at[0];
     const cy = at[1];
-    const groundAt: Vec3 = [cx, cy, 0.6];
+    const groundAt: Vec3 = [cx, cy, this.heightfield.sampleHeight(cx, cy) + 0.6];
 
     // 1. Physically carve a real 3D crater into DeformableHeightfield (depth 1.8..4.5 m)
     const depth = clamp(1.8 + safeRadius * 0.14 + power * 0.72, 1.8, 4.5);
     const crater = this.heightfield.carveCrater(cx, cy, safeRadius, depth, {
-      hullCount: this.hulls.templates.length,
+      hullTemplates: this.hulls.templates,
       slabCount: clamp(Math.round(safeRadius * 2.6), 18, 36),
     });
     if (crater.minZ < this.craterMinZ) {
@@ -1720,56 +1734,24 @@ export class WorldV2 implements World {
     this.solver.uploadHeightfield(this.heightfield);
     this.v2Renderer.syncHeightfield(this.heightfield);
 
-    this.solver.wakeBox({
-      minX: crater.dirtyBounds[0] - 3.0,
-      minY: crater.dirtyBounds[1] - 3.0,
-      minZ: -12,
-      maxX: crater.dirtyBounds[2] + 3.0,
-      maxY: crater.dirtyBounds[3] + 3.0,
-      maxZ: 100,
-    });
-
-    // Launch jagged broken asphalt slabs into GPU solver
-    const room = Math.max(0, this.solver.maxBodies - this.solver.bodyCount);
-    const slabList = crater.slabs.slice(0, room);
-    if (slabList.length > 0) {
-      const slabSpawns: BodySpawn[] = slabList.map((s) => ({
-        pos: s.pos,
-        quat: s.quat,
-        vel: s.vel,
-        angVel: s.angVel,
-        halfExtents: s.halfExtents,
-        mass: s.mass,
-        shapeId: s.shapeId,
-        friction: 0.72,
-        restitution: 0.08,
-        flags: (s.flags | BodyFlag.Asphalt) >>> 0,
-      }));
-      this.solver.addBodies(slabSpawns);
-      this.v2Renderer.setBodyCount(this.solver.bodyCount);
-    }
-
-    // Asphalt gravel micro-chips from the crater lip
-    const rng = createRng((++this.rngSeq * 9901 + Math.round(cx * 31 + cy * 57)) >>> 0);
-    const gravel: MicroDebrisSpawn[] = [];
-    for (let i = 0; i < 84; i++) {
-      const ang = rng() * Math.PI * 2;
-      const rr = rng() * safeRadius * 0.9;
-      const spd = 5 + rng() * 11;
-      gravel.push({
-        pos: [cx + Math.cos(ang) * rr, cy + Math.sin(ang) * rr, 0.15 + rng() * 0.4],
-        vel: [Math.cos(ang) * spd * 0.65, Math.sin(ang) * spd * 0.65, 4.5 + rng() * 9.5],
-        size: 0.05 + rng() * 0.085,
-        kind: DebrisKind.AsphaltGravel,
-        color: [0.16, 0.16, 0.18],
-        life: 30,
+    const [minX, minY, maxX, maxY] = crater.dirtyBounds;
+    if (maxX > minX && maxY > minY) {
+      this.solver.wakeBox({
+        minX: minX - 3.0,
+        minY: minY - 3.0,
+        minZ: Math.min(-12, crater.minZ - 3),
+        maxX: maxX + 3.0,
+        maxY: maxY + 3.0,
+        maxZ: 100,
       });
     }
-    this.emitDebris(gravel);
+
+    const gravelSeed = (++this.rngSeq * 9901 + Math.round(cx * 31 + cy * 57)) >>> 0;
+    this.emitDebris(buildCraterGravel(this.heightfield, crater.slabs, 84, gravelSeed));
 
     // 2. Crush nearby ground-floor columns & core walls + 3-stage glass shock
     const touchedBuildings = new Set<number>();
-    let totalPieces = slabList.length;
+    let totalPieces = 0;
     let totalGlass = 0;
     const glassReachSq = (safeRadius * 3.5) ** 2;
     const crushReachSq = (safeRadius * 1.25) ** 2;
@@ -1795,11 +1777,9 @@ export class WorldV2 implements World {
         }
       }
 
-      const shockDebris = entry.glass.applyBlastShock(groundAt, safeRadius, strength);
-      if (shockDebris.length > 0) {
-        this.emitDebris(shockDebris);
-        this.glassDirty = true;
-      }
+      const glassVersion = entry.glass.version;
+      this.emitDebris(entry.glass.applyBlastShock(groundAt, safeRadius, strength));
+      if (entry.glass.version !== glassVersion) this.glassDirty = true;
       totalGlass += this.syncBuildingBrokenGlass(entry, 'shock');
     }
 
@@ -1835,6 +1815,27 @@ export class WorldV2 implements World {
       strength: strength * 0.9,
       upwardBias: 0.72,
     });
+
+    // The blast acts on the existing rubble; the new slabs carry their own launch velocity.
+    const room = Math.max(0, this.solver.maxBodies - this.solver.bodyCount);
+    const slabList = crater.slabs.slice(0, room);
+    if (slabList.length > 0) {
+      const slabSpawns: BodySpawn[] = slabList.map((s) => ({
+        pos: s.pos,
+        quat: s.quat,
+        vel: s.vel,
+        angVel: s.angVel,
+        halfExtents: s.halfExtents,
+        mass: s.mass,
+        shapeId: s.shapeId,
+        friction: 0.72,
+        restitution: 0.08,
+        flags: (s.flags | BodyFlag.Asphalt) >>> 0,
+      }));
+      this.solver.addBodies(slabSpawns);
+      this.v2Renderer.setBodyCount(this.solver.bodyCount);
+    }
+    totalPieces += slabList.length;
 
     const waveRes = this.blastManager.triggerWave({
       center: groundAt,
@@ -1908,19 +1909,7 @@ export class WorldV2 implements World {
           pane.normal,
         );
 
-        const rx = onX - pane.pos[0];
-        const ry = onY - pane.pos[1];
-        const rz = onZ - pane.pos[2];
-        const u = clamp(
-          (rx * pane.right[0] + ry * pane.right[1] + rz * pane.right[2]) / pane.halfWidth,
-          -0.85,
-          0.85,
-        );
-        const v = clamp(
-          (rx * pane.up[0] + ry * pane.up[1] + rz * pane.up[2]) / pane.halfHeight,
-          -0.85,
-          0.85,
-        );
+        const [u, v] = entry.glass.pressureCrackOrigin(pane, [onX, onY, onZ]);
 
         this.pressureQueue.push({
           t: this.simTime + delay,
@@ -2073,7 +2062,6 @@ export class WorldV2 implements World {
       // Apply Voronoi concrete gouging + exposed rebar
       if (res.fractured.length > 0) {
         const parkedGlobal: number[] = [];
-        const chunks: BodySpawn[] = [];
         for (let i = 0; i < res.fractured.length; i++) {
           const fr = res.fractured[i];
           const globalId = entry.bodyOffset + fr.originalBodyId;
@@ -2082,18 +2070,15 @@ export class WorldV2 implements World {
           if (this.markBodyDestroyed(globalId, res.hitPoint ?? at)) {
             totalPieces++;
           }
-          for (let k = 0; k < fr.chunks.length; k++) {
-            chunks.push(fr.chunks[k]);
-          }
+          const firstId = this.solver.bodyCount;
+          const added = this.spawnVoronoiChunks(fr.chunks);
+          this.fractureAttachments.track(entry.sim, fr, firstId, added);
           if (fr.exposedRebarCount > 0) {
             this.rebarDirty = true;
           }
         }
         if (parkedGlobal.length > 0) {
           this.solver.parkBodies(parkedGlobal);
-        }
-        if (chunks.length > 0) {
-          this.spawnVoronoiChunks(chunks);
         }
         this.buildingDynamicActive[b] = 1;
         this.occludersDirty = true;
@@ -2110,6 +2095,8 @@ export class WorldV2 implements World {
         });
         totalPieces += applied.piecesCount;
         totalGlass += applied.glassCount;
+      } else if (res.fractured.length > 0) {
+        this.releaseUnsupportedChunks(entry);
       }
 
       if (res.debris.length > 0) {
@@ -2297,9 +2284,9 @@ export class WorldV2 implements World {
                 (item.pushDir[1] + (rng() - 0.5) * 0.45) * spd,
                 (item.pushDir[2] + (rng() - 0.5) * 0.45) * spd + 0.5,
               ],
-              size: 0.065 + rng() * 0.11,
+              size: glassShardSize(rng()),
               kind: DebrisKind.GlassShard,
-              color: [0.72 + tint * 0.22, 0.87 + tint * 0.11, 0.94 + tint * 0.06],
+              color: glassShardColor(tint),
               life: 24 + rng() * 10,
               heat: 0,
               angSpeed: 7 + rng() * 12,
@@ -2359,10 +2346,7 @@ export class WorldV2 implements World {
           for (let k = 0; k < shards.length; k++) shardBatch.push(shards[k]);
           this.syncBuildingBrokenGlass(entry, 'blast');
           anyChanged = true;
-        } else if (pane.stage === 'intact') {
-          pane.stress = clamp(pane.stress + 0.35 + eff * 0.06, 0.25, 0.92);
-          pane.stage = 'cracked';
-          entry.glass.version++;
+        } else if (entry.glass.crackPaneFromPressure(pane, center, 0.35 + eff * 0.06)) {
           anyChanged = true;
         }
       }
@@ -2378,9 +2362,11 @@ export class WorldV2 implements World {
     if (this.statsReadCounter < 20) return;
     this.statsReadCounter = 0;
     this.statsReadInFlight = true;
+    const generation = this.resetGeneration;
     this.solver
       .readStats()
       .then((s) => {
+        if (generation !== this.resetGeneration) return;
         this.cachedSolverStats = s;
         if (s.activeCount > this.peakLoose) this.peakLoose = s.activeCount;
       })
@@ -2410,12 +2396,14 @@ export class WorldV2 implements World {
     if (readCount <= 1) return;
 
     this.impactReadInFlight = true;
+    const generation = this.resetGeneration;
     const wantBonds = this.streetPropsActive && this.solver.bondCount > 0;
     Promise.all([
       this.solver.readBodies(readCount),
       wantBonds ? this.solver.readBonds(this.solver.bondCount) : Promise.resolve(undefined),
     ])
       .then(([bodiesData, bondData]) => {
+        if (generation !== this.resetGeneration) return;
         const nBodies = Math.floor(bodiesData.length / BODY_STRIDE_FLOATS);
         if (nBodies <= 1) return;
 
@@ -2568,6 +2556,7 @@ export class WorldV2 implements World {
     this.autoCompactionCounter = 0;
 
     this.compactionInFlight = true;
+    const generation = this.resetGeneration;
     const count = this.solver.bodyCount;
     const bondCount = this.solver.bondCount;
     Promise.all([
@@ -2575,6 +2564,7 @@ export class WorldV2 implements World {
       bondCount > 0 ? this.solver.readBonds(bondCount) : Promise.resolve(undefined),
     ])
       .then(([bodiesData, bondData]) => {
+        if (generation !== this.resetGeneration) return;
         const res = compactBuriedRubble(bodiesData, count, this.heightfield, {
           minSleepSec: 6.5,
           maxCompactedPerPass: 120,
@@ -2679,15 +2669,6 @@ export class WorldV2 implements World {
           spStep.burntBodyIds.map((index) => ({ index, setMask: BodyFlag.Burnt })),
         );
       }
-      if (spStep.dynamicPatches.length > 0) {
-        this.solver.setBodiesDynamic(spStep.dynamicPatches);
-        for (const p of spStep.dynamicPatches) {
-          this.districtV2.sweepGrid.removeBody(p.index);
-        }
-      }
-      if (spStep.heatUpdates.length > 0) {
-        this.solver.setBodyHeat(spStep.heatUpdates);
-      }
       if (spStep.debris.length > 0) {
         this.emitDebris(spStep.debris);
       }
@@ -2736,9 +2717,18 @@ export class WorldV2 implements World {
           cb.radius * 1.35,
           cb.strength * 0.85,
           occFn,
+          undefined,
+          cb.carId,
         );
         this.applyStreetInteraction(secondary);
       }
+      // The source parts already have launch velocities from the detonation.
+      // Apply them after the surrounding pressure impulses have been queued.
+      if (spStep.dynamicPatches.length > 0) {
+        this.solver.setBodiesDynamic(spStep.dynamicPatches);
+        for (const p of spStep.dynamicPatches) this.districtV2.sweepGrid.removeBody(p.index);
+      }
+      if (spStep.heatUpdates.length > 0) this.solver.setBodyHeat(spStep.heatUpdates);
     }
 
     // 5. Step GPU AVBD rigid bodies, 65k debris, and 16k 3D fluid grid
@@ -2767,8 +2757,11 @@ export class WorldV2 implements World {
   }
 
   async stepOnce(): Promise<void> {
+    const generation = this.resetGeneration;
     this.stepFixed(FIXED_DT);
-    this.cachedSolverStats = await this.solver.readStats();
+    const stats = await this.solver.readStats();
+    if (generation !== this.resetGeneration) return;
+    this.cachedSolverStats = stats;
     if (this.cachedSolverStats.activeCount > this.peakLoose) {
       this.peakLoose = this.cachedSolverStats.activeCount;
     }
@@ -2783,14 +2776,22 @@ export class WorldV2 implements World {
   }
 
   setDust(on: boolean): void {
+    if (this.dustOn === on) return;
     this.dustOn = on;
     this.v2Renderer.setDust(on);
-    if (!on) {
-      this.fluidSim.reset();
-    }
+    if (on) this.fluidSim.setObstacleBoxes(this.cachedOccluders);
+    else this.fluidSim.reset();
   }
 
   reset(): void {
+    this.resetGeneration++;
+    this.cachedSolverStats = this.initialSolverStats;
+    this.autoCompactionCounter = this.impactReadCounter = this.statsReadCounter = 0;
+    this.beamActiveStep = false;
+    this.beamActiveBuildingId = -1;
+    this.rngSeq = 1;
+    this.fractureAttachments.clear();
+    this.exposedRebarCache = [];
     this.heightfield.reset();
     for (let b = 0; b < this.districtV2.buildings.length; b++) {
       const entry = this.districtV2.buildings[b];
@@ -2811,6 +2812,7 @@ export class WorldV2 implements World {
     this.solver.uploadHeightfield(this.heightfield);
     this.v2Renderer.setBodyCount(this.solver.bodyCount);
     this.debrisSim.reset();
+    this.v2Renderer.setDebrisCount(0);
     this.fluidSim.reset();
 
     this.districtV2.sweepGrid.populateFromDistrict({
@@ -2912,6 +2914,7 @@ export class WorldV2 implements World {
       fracturedPieces: this.fracturedPiecesCount,
       spawnedVoronoiChunks: this.spawnedVoronoiChunksCount,
       exposedRebarCount,
+      visibleRebarCount: this.exposedRebarCache.length,
       glassTotal: this.districtV2.totalGlassPanes,
       glassIntact,
       glassCracked,
