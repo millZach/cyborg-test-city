@@ -70,7 +70,23 @@ export const BodyFlag = {
   Partition: 1 << 8,
   Core: 1 << 9,
   Rebar: 1 << 10,
+  // Milestone 3 fracture / thermal bits:
+  Parked: 1 << 11, // Level-0 piece replaced by Voronoi sub-chunks (hidden & skipped by solver)
+  FracturedChunk: 1 << 12, // Level-1 Voronoi sub-chunk
 } as const;
+
+/** 8-bit thermal heat (0..255 -> 0.0..1.0) packed in bits 16..23 of Body.flags. */
+export const BODY_HEAT_SHIFT = 16;
+export const BODY_HEAT_MASK = 0xff << BODY_HEAT_SHIFT;
+
+export function packBodyHeat(flags: number, heat01: number): number {
+  const q = Math.max(0, Math.min(255, Math.round(heat01 * 255)));
+  return ((flags & ~BODY_HEAT_MASK) | (q << BODY_HEAT_SHIFT)) >>> 0;
+}
+
+export function unpackBodyHeat(flags: number): number {
+  return ((flags >>> BODY_HEAT_SHIFT) & 0xff) / 255;
+}
 
 export const SHAPE_OBB = 0;
 
@@ -414,4 +430,142 @@ export interface HeroBuildingData {
   bodyToBonds: number[][];
   /** Total building mass (tonnes). */
   totalMass: number;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3: 65k GPU Secondary Debris Pass (64 bytes = 4 x vec4 per item)
+// ---------------------------------------------------------------------------
+export const DEBRIS_STRIDE_FLOATS = 16;
+export const DEBRIS_STRIDE_BYTES = DEBRIS_STRIDE_FLOATS * 4;
+export const DEBRIS_VEC4_COUNT = 4;
+export const DEFAULT_MAX_DEBRIS = 65536;
+
+export const DebrisKind = {
+  ConcreteChip: 0,
+  AsphaltGravel: 1,
+  GlassShard: 2,
+  MoltenSlag: 3,
+  Spark: 4,
+} as const;
+export type DebrisKind = (typeof DebrisKind)[keyof typeof DebrisKind];
+
+export interface MicroDebrisSpawn {
+  pos: Vec3;
+  vel: Vec3;
+  size: number;
+  kind: DebrisKind;
+  color: Vec3; // linear RGB
+  life: number; // seconds
+  heat?: number; // 0..1 emissive glow (slag/sparks)
+  angSpeed?: number;
+}
+
+export interface DebrisObstacleBox {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+}
+
+export interface DebrisStats {
+  capacity: number;
+  emittedTotal: number;
+  activeEstimate: number;
+  gpuDebrisMs: number;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3: 3-Level Voronoi Chipping & Exposed Rebar Contracts
+// ---------------------------------------------------------------------------
+export interface RebarSegment {
+  /** World-space start/end endpoints of this rebar rod. */
+  a: Vec3;
+  b: Vec3;
+  radius: number;
+  /** Host concrete piece bodyId (rebar is hidden while host is intact!). */
+  hostBodyId: number;
+  /** Exposed = true once host concrete has fractured/chipped away. */
+  exposed: boolean;
+  /** Permanent outward bend offset at midpoint (m) from blast/impact. */
+  bendOffset: Vec3;
+}
+
+export interface FracturePieceResult {
+  /** Original Level-0 bodyId to park/hide. */
+  originalBodyId: number;
+  /** Newly generated Voronoi sub-chunks (detached dynamic + surviving bonded chunks). */
+  chunks: BodySpawn[];
+  /** Indices within `chunks` that stay static/clinging to the ragged edge (vs detached). */
+  clingingLocalIndices: number[];
+  /** Local bonds tying clinging sub-chunks to each other or neighboring anchors. */
+  clingingCount: number;
+  /** Secondary micro-chips & gravel to emit into the 65k GPU debris pass. */
+  debris: MicroDebrisSpawn[];
+  /** Number of rebar rods exposed by this fracture. */
+  exposedRebarCount: number;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3: 3-Stage Glass & Material-Specific Thermal Beam Contracts
+// ---------------------------------------------------------------------------
+export const GLASS_SECTOR_COUNT = 12;
+export const GLASS_ALL_SECTORS = (1 << GLASS_SECTOR_COUNT) - 1; // 0xFFF
+
+export type GlassStage = 'intact' | 'cracked' | 'partial' | 'broken';
+
+export interface GlassPaneState {
+  id: number;
+  pos: Vec3;
+  /** Outward unit normal of the pane. */
+  normal: Vec3;
+  /** Unit tangent along pane width. */
+  right: Vec3;
+  /** Unit tangent along pane height (usually [0,0,1]). */
+  up: Vec3;
+  halfWidth: number;
+  halfHeight: number;
+  storey: number;
+  /** Standing structural/facade piece hosting this pane. */
+  hostBodyId: number;
+  /** Stress 0..1: >= 0.15 renders spiderweb cracks. */
+  stress: number;
+  /** Normalized impact center in pane UV [-1..1, -1..1]. */
+  impactU: number;
+  impactV: number;
+  /** 12-bit mask of surviving radial Voronoi glass sectors (0xFFF = full, 0 = gone). */
+  sectorMask: number;
+  stage: GlassStage;
+}
+
+export interface ThermalScar {
+  pos: Vec3;
+  normal: Vec3;
+  radius: number;
+  heat: number; // 1.0 fresh -> cools to 0.0
+  age: number;
+}
+
+export interface StoreyImpactLoad {
+  storey: number;
+  x: number;
+  y: number;
+  /** Downward impact force in kN (positive magnitude). */
+  forceKN: number;
+}
+
+export interface M3Stats {
+  fracturedPieces: number;
+  spawnedVoronoiChunks: number;
+  exposedRebarCount: number;
+  glassTotal: number;
+  glassIntact: number;
+  glassCracked: number;
+  glassPartial: number;
+  glassBroken: number;
+  debrisActive: number;
+  heatedSteelSevered: number;
+  crushedLowerStoreys: number;
+  thermalScarsActive: number;
 }

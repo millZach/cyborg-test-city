@@ -6,6 +6,7 @@
 const FLAG_STATIC: u32 = 1u;
 const FLAG_SLEEPING: u32 = 2u;
 const FLAG_KINEMATIC: u32 = 16u;
+const FLAG_PARKED: u32 = 2048u;
 
 const MAX_CELL_BODIES: u32 = 24u;
 const AABB_MARGIN: f32 = 0.06;
@@ -149,6 +150,14 @@ fn insert_bodies(@builtin(global_invocation_id) gid: vec3<u32>) {
   atomicStore(&contactAux[AUX_HEADER_SIZE + params.maxBodies + i], 0u);
 
   let b = bodies[i];
+  let bFlags = bitcast<u32>(b.ang_flags.w);
+  if ((bFlags & FLAG_PARKED) != 0u) {
+    bodyAabbs[i] = BodyAabb(
+      vec4<f32>(-40000.0, -40000.0, -5000.0, 0.0),
+      vec4<f32>(-40000.0, -40000.0, -5000.0, 0.0)
+    );
+    return;
+  }
   let pos = b.pos_invMass.xyz;
   let quat = b.quat;
   let shapeId = bitcast<u32>(b.half_shape.w);

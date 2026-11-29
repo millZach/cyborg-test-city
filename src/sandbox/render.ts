@@ -1,48 +1,75 @@
-// Zero-copy Three.js WebGPU renderer for the Milestone 1 AVBD Physics Sandbox.
-// Owns the GPU body StorageInstancedBufferAttribute (handed directly to GpuAvbdSolver),
-// renders OBBs and Voronoi convex hulls directly from GPU memory via TSL, and syncs
-// the 3D deformable heightfield mesh whenever its version increments.
+// Zero-copy Three.js WebGPU renderer for the Milestone 1 + 2 + 3 AVBD Physics Sandbox.
+// Owns the GPU body & 65k debris StorageInstancedBufferAttributes (handed directly to
+// GpuAvbdSolver & GpuDebrisSim), renders OBBs and Voronoi convex hulls directly from GPU
+// memory via TSL (skipping BodyFlag.Parked and rendering blackbody heated steel via
+// BODY_HEAT_SHIFT), and renders 3-stage spiderweb/splintering glass, exposed bent rebar
+// cages, twin thermal cutting laser beams, cooling thermal scars, and the deformable heightfield.
 
 import {
   abs,
+  atan,
+  bitAnd,
   cameraPosition,
+  clamp,
+  cos,
   cross,
   dot,
   float,
   floatBitsToUint,
+  floor,
   fract,
   instanceIndex,
   length,
   max,
+  min,
   mix,
   mx_fractal_noise_float,
   mx_noise_float,
   normalGeometry,
+  normalView,
   normalize,
+  PI,
   positionGeometry,
+  positionViewDirection,
   positionWorld,
   pow,
+  reflect,
   select,
+  shiftRight,
   sin,
   smoothstep,
   step,
   storage,
   transformNormalToView,
+  TWO_PI,
   uint,
   uniform,
   varying,
+  vec2,
   vec3,
   vec4,
+  attribute,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import type { DeformableHeightfield } from '../physics/heightfield.ts';
 import {
+  BODY_HEAT_SHIFT,
   BODY_STRIDE_FLOATS,
   BODY_VEC4_COUNT,
   BodyFlag,
-  type ConvexHullTemplate,
-  type PackedHullLibrary,
+  DEBRIS_STRIDE_FLOATS,
+  DEBRIS_VEC4_COUNT,
+  DEFAULT_MAX_DEBRIS,
+  DebrisKind,
+  GLASS_ALL_SECTORS,
+  GLASS_SECTOR_COUNT,
   SHAPE_OBB,
+  type ConvexHullTemplate,
+  type GlassPaneState,
+  type PackedHullLibrary,
+  type RebarSegment,
+  type ThermalScar,
+  type Vec3,
 } from '../physics/types.ts';
 
 // TSL nodes have deeply nested generic types that obscure readable shader graphs.
@@ -56,9 +83,14 @@ export interface SandboxAdapterInfo {
   fallback: boolean;
 }
 
+const MAX_GLASS_PANES = 1024;
+const MAX_REBAR_HALVES = 12288;
+const MAX_THERMAL_SCARS = 64;
+
 /** Sun direction (unit vector pointing toward the sun in Z-up world coordinates). */
 const SUN_DIR = new THREE.Vector3(-0.68, -0.42, 0.60).normalize();
 const HORIZON_COLOR = new THREE.Color(0.84, 0.68, 0.50);
+const UNIT_Y = new THREE.Vector3(0, 1, 0);
 
 /** Convert an sRGB hex color into a TSL linear-RGB vec3 matching Three.js color management. */
 function hexVec3(hex: string): N {
@@ -70,6 +102,42 @@ function hexVec3(hex: string): N {
 function rotateByQuat(q: N, v: N): N {
   const t = cross(q.xyz, v).mul(2);
   return v.add(t.mul(q.w)).add(cross(q.xyz, t));
+}
+
+/** Rotate vector v by Euler angles (rx, ry, rz) in ZYX order. */
+function rotateByEuler(e: N, v: N): N {
+  const cx: N = cos(e.x);
+  const sx: N = sin(e.x);
+  const cy: N = cos(e.y);
+  const sy: N = sin(e.y);
+  const cz: N = cos(e.z);
+  const sz: N = sin(e.z);
+
+  // Rx
+  const y1: N = v.y.mul(cx).sub(v.z.mul(sx));
+  const z1: N = v.y.mul(sx).add(v.z.mul(cx));
+  // Ry
+  const x2: N = v.x.mul(cy).add(z1.mul(sy));
+  const z2: N = z1.mul(cy).sub(v.x.mul(sy));
+  // Rz
+  const x3: N = x2.mul(cz).sub(y1.mul(sz));
+  const y3: N = x2.mul(sz).add(y1.mul(cz));
+  return vec3(x3, y3, z2);
+}
+
+/** Procedural desert sky radiance used by the sky dome, reflective glass, and glass shards. */
+function evaluateSkyColor(dir: N, sunDir: N, includeSunDisc: boolean): N {
+  const up: N = max(dir.z, 0);
+  const sd: N = max(dot(dir, sunDir), 0);
+
+  const low: N = mix(vec3(0.94, 0.75, 0.53), vec3(0.44, 0.64, 0.90), smoothstep(0.0, 0.18, up));
+  let col: N = mix(low, vec3(0.11, 0.27, 0.62), smoothstep(0.12, 0.85, up))
+    .add(vec3(1.0, 0.65, 0.34).mul(pow(sd, 6).mul(0.45)).mul(float(1).sub(up.mul(0.65))))
+    .add(vec3(1.0, 0.88, 0.68).mul(pow(sd, 90).mul(1.2)));
+  if (includeSunDisc) {
+    col = col.add(vec3(1.0, 0.95, 0.84).mul(smoothstep(0.9996, 0.9999, dot(dir, sunDir)).mul(40)));
+  }
+  return mix(vec3(0.48, 0.36, 0.26), col, smoothstep(-0.04, 0.0, dir.z));
 }
 
 /** Build a non-indexed faceted BufferGeometry from a Voronoi ConvexHullTemplate. */
@@ -142,30 +210,137 @@ function buildObbGeometry(): THREE.InstancedBufferGeometry {
   return geom;
 }
 
+/** Build a jagged 6-triangle faceted chip/shard geometry for the 65k GPU debris pass. */
+function buildDebrisShardGeometry(): THREE.InstancedBufferGeometry {
+  // Irregular triangular bipyramid centered at origin: jagged angular concrete chips & sharp glass splinters.
+  const pts: Vec3[] = [
+    [1.05, 0.12, 0.0],
+    [-0.62, 0.82, 0.05],
+    [-0.55, -0.78, -0.05],
+    [0.08, 0.06, 0.72],
+    [-0.08, -0.05, -0.68],
+  ];
+  const tris: [number, number, number][] = [
+    [0, 1, 3],
+    [1, 2, 3],
+    [2, 0, 3],
+    [1, 0, 4],
+    [2, 1, 4],
+    [0, 2, 4],
+  ];
+  const positions = new Float32Array(tris.length * 9);
+  const normals = new Float32Array(tris.length * 9);
+
+  for (let i = 0; i < tris.length; i++) {
+    const [ia, ib, ic] = tris[i];
+    const a = pts[ia];
+    const b = pts[ib];
+    const c = pts[ic];
+
+    const e1x = b[0] - a[0];
+    const e1y = b[1] - a[1];
+    const e1z = b[2] - a[2];
+    const e2x = c[0] - a[0];
+    const e2y = c[1] - a[1];
+    const e2z = c[2] - a[2];
+
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len;
+    ny /= len;
+    nz /= len;
+
+    const base = i * 9;
+    positions[base + 0] = a[0];
+    positions[base + 1] = a[1];
+    positions[base + 2] = a[2];
+    positions[base + 3] = b[0];
+    positions[base + 4] = b[1];
+    positions[base + 5] = b[2];
+    positions[base + 6] = c[0];
+    positions[base + 7] = c[1];
+    positions[base + 8] = c[2];
+    for (let k = 0; k < 3; k++) {
+      normals[base + k * 3 + 0] = nx;
+      normals[base + k * 3 + 1] = ny;
+      normals[base + k * 3 + 2] = nz;
+    }
+  }
+
+  const geom = new THREE.InstancedBufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geom.instanceCount = 0;
+  return geom;
+}
+
 export class SandboxRenderer {
   readonly canvas: HTMLCanvasElement;
   readonly renderer: THREE.WebGPURenderer;
   readonly scene = new THREE.Scene();
   readonly maxBodies: number;
+  readonly maxDebris: number;
 
   device!: GPUDevice;
   adapter: SandboxAdapterInfo = { vendor: '', architecture: '', description: '', fallback: false };
   bodiesAttr!: THREE.StorageInstancedBufferAttribute;
   bodyBuffer!: GPUBuffer;
+  debrisAttr!: THREE.StorageInstancedBufferAttribute;
+  debrisBuffer!: GPUBuffer;
 
   private bodyNode!: N;
+  private debrisNode!: N;
   private readonly uSleepTint = uniform(0);
   private readonly uSunDir = uniform(SUN_DIR.clone());
   private sleepTintOn = false;
   private dome!: THREE.Mesh;
   private shapeGeometries: THREE.InstancedBufferGeometry[] = [];
+  private debrisGeometry: THREE.InstancedBufferGeometry | null = null;
   private hfMesh: THREE.Mesh | null = null;
   private hfGeometry: THREE.PlaneGeometry | null = null;
   private lastHfVersion = -1;
 
-  constructor(canvas: HTMLCanvasElement, maxBodies: number) {
+  // Milestone 3: 3-Stage Glass instanced mesh
+  private glassGeometry: THREE.InstancedBufferGeometry | null = null;
+  private glassPosAttr!: THREE.InstancedBufferAttribute;
+  private glassRightAttr!: THREE.InstancedBufferAttribute;
+  private glassUpAttr!: THREE.InstancedBufferAttribute;
+  private glassFracAttr!: THREE.InstancedBufferAttribute;
+  private lastGlassVersion = -1;
+
+  // Milestone 3: Exposed Rebar cage instanced mesh
+  private rebarMesh: THREE.InstancedMesh | null = null;
+  private lastRebarVersion = -1;
+  private readonly tmpMat4 = new THREE.Matrix4();
+  private readonly tmpPos = new THREE.Vector3();
+  private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpScale = new THREE.Vector3();
+  private readonly tmpDir = new THREE.Vector3();
+
+  // Milestone 3: Twin Thermal Eye Beams + Impact Flare
+  private readonly beamGroup = new THREE.Group();
+  private readonly beamLines: { core: THREE.Mesh; glow: THREE.Mesh }[] = [];
+  private readonly beamOriginFlares: THREE.Mesh[] = [];
+  private beamImpactCore!: THREE.Mesh;
+  private beamImpactHalo!: THREE.Mesh;
+  private readonly uBeamTime = uniform(0);
+  private readonly uBeamPower = uniform(0);
+  private readonly uBeamFar = uniform(1);
+  private beamPower = 0;
+  private beamTime = 0;
+
+  // Milestone 3: Instanced additive cooling Thermal Scars
+  private scarGeometry: THREE.InstancedBufferGeometry | null = null;
+  private scarPosAttr!: THREE.InstancedBufferAttribute;
+  private scarRightAttr!: THREE.InstancedBufferAttribute;
+  private scarUpAttr!: THREE.InstancedBufferAttribute;
+
+  constructor(canvas: HTMLCanvasElement, maxBodies: number, maxDebris = DEFAULT_MAX_DEBRIS) {
     this.canvas = canvas;
     this.maxBodies = maxBodies;
+    this.maxDebris = maxDebris;
 
     this.renderer = new THREE.WebGPURenderer({
       canvas,
@@ -187,7 +362,12 @@ export class SandboxRenderer {
   async init(
     hulls: PackedHullLibrary,
     heightfield: DeformableHeightfield,
-  ): Promise<{ device: GPUDevice; bodyBuffer: GPUBuffer; adapter: SandboxAdapterInfo }> {
+  ): Promise<{
+    device: GPUDevice;
+    bodyBuffer: GPUBuffer;
+    debrisBuffer: GPUBuffer;
+    adapter: SandboxAdapterInfo;
+  }> {
     const gpu = navigator.gpu;
     if (!gpu) throw new Error('WebGPU is not available in this browser');
 
@@ -216,26 +396,45 @@ export class SandboxRenderer {
     const backend = this.renderer.backend as N;
     this.device = backend.device as GPUDevice;
 
-    // Create zero-copy StorageInstancedBufferAttribute for all rigid bodies (32 f32 = 8 vec4 per body).
+    // 1. Zero-copy StorageInstancedBufferAttribute for rigid bodies (32 f32 = 8 vec4 per body).
     this.bodiesAttr = new THREE.StorageInstancedBufferAttribute(
       new Float32Array(this.maxBodies * BODY_STRIDE_FLOATS),
       4,
     );
     this.bodyNode = storage(this.bodiesAttr, 'vec4', this.maxBodies * BODY_VEC4_COUNT).toReadOnly();
     backend.createStorageAttribute(this.bodiesAttr);
-    const gpuBuf = backend.get(this.bodiesAttr)?.buffer as GPUBuffer | undefined;
-    if (!gpuBuf) {
+    const gpuBodyBuf = backend.get(this.bodiesAttr)?.buffer as GPUBuffer | undefined;
+    if (!gpuBodyBuf) {
       throw new Error('Three.js WebGPU backend failed to allocate GPU buffer for body storage attribute');
     }
-    this.bodyBuffer = gpuBuf;
+    this.bodyBuffer = gpuBodyBuf;
+
+    // 2. Zero-copy StorageInstancedBufferAttribute for 65k GPU debris (16 f32 = 4 vec4 per particle = 4 MB).
+    this.debrisAttr = new THREE.StorageInstancedBufferAttribute(
+      new Float32Array(this.maxDebris * DEBRIS_STRIDE_FLOATS),
+      4,
+    );
+    this.debrisNode = storage(this.debrisAttr, 'vec4', this.maxDebris * DEBRIS_VEC4_COUNT).toReadOnly();
+    backend.createStorageAttribute(this.debrisAttr);
+    const gpuDebrisBuf = backend.get(this.debrisAttr)?.buffer as GPUBuffer | undefined;
+    if (!gpuDebrisBuf) {
+      throw new Error('Three.js WebGPU backend failed to allocate GPU buffer for debris storage attribute');
+    }
+    this.debrisBuffer = gpuDebrisBuf;
 
     this.setupShapeMeshes(hulls);
+    this.setupDebrisMesh();
+    this.setupGlassMesh();
+    this.setupRebarMesh();
+    this.setupThermalBeams();
+    this.setupThermalScars();
     this.setupGround(heightfield);
     this.syncHeightfield(heightfield);
 
     return {
       device: this.device,
       bodyBuffer: this.bodyBuffer,
+      debrisBuffer: this.debrisBuffer,
       adapter: this.adapter,
     };
   }
@@ -269,21 +468,12 @@ export class SandboxRenderer {
 
   private setupSky(): void {
     const dir = normalize(positionWorld.sub(cameraPosition));
-    const up = max(dir.z, 0);
-    const sd = max(dot(dir, this.uSunDir), 0);
-
-    const low = mix(vec3(0.94, 0.75, 0.53), vec3(0.44, 0.64, 0.90), smoothstep(0.0, 0.18, up));
-    const col = mix(low, vec3(0.11, 0.27, 0.62), smoothstep(0.12, 0.85, up))
-      .add(vec3(1.0, 0.65, 0.34).mul(pow(sd, 6).mul(0.45)).mul(float(1).sub(up.mul(0.65))))
-      .add(vec3(1.0, 0.88, 0.68).mul(pow(sd, 90).mul(1.2)))
-      .add(vec3(1.0, 0.95, 0.84).mul(smoothstep(0.9996, 0.9999, dot(dir, this.uSunDir)).mul(40)));
-
     const skyMat = new THREE.MeshBasicNodeMaterial({
       side: THREE.BackSide,
       depthWrite: false,
       fog: false,
     });
-    skyMat.colorNode = mix(vec3(0.48, 0.36, 0.26), col, smoothstep(-0.04, 0.0, dir.z));
+    skyMat.colorNode = evaluateSkyColor(dir, this.uSunDir, true);
 
     this.dome = new THREE.Mesh(new THREE.SphereGeometry(6000, 40, 20), skyMat);
     this.dome.frustumCulled = false;
@@ -335,30 +525,43 @@ export class SandboxRenderer {
     const flagsU: N = floatBitsToUint(angAndFlags.w);
     const shapeIdU: N = floatBitsToUint(halfAndShape.w);
 
-    const match: N = shapeIdU.equal(uint(targetShapeId)).and(halfExtents.x.greaterThan(1e-5));
+    // Skip BodyFlag.Parked (2048u) so replaced Level-0 pieces vanish instantaneously in zero-copy vertex shader.
+    const isParked: N = bitAnd(flagsU, uint(BodyFlag.Parked)).notEqual(uint(0));
+    const match: N = shapeIdU.equal(uint(targetShapeId)).and(halfExtents.x.greaterThan(1e-5)).and(isParked.not());
+
     const localScaled: N = positionGeometry.mul(halfExtents);
     const worldPos: N = rotateByQuat(quat, localScaled).add(pos);
 
     const localNormal: N = normalize(normalGeometry.div(max(halfExtents, vec3(1e-4))));
     const worldNormal: N = varying(rotateByQuat(quat, localNormal));
 
-    const sleepingF: N = select(flagsU.bitAnd(uint(BodyFlag.Sleeping)).notEqual(uint(0)), float(1), float(0));
-    const staticF: N = select(flagsU.bitAnd(uint(BodyFlag.Static)).notEqual(uint(0)), float(1), float(0));
+    const sleepingF: N = select(bitAnd(flagsU, uint(BodyFlag.Sleeping)).notEqual(uint(0)), float(1), float(0));
+    const staticF: N = select(bitAnd(flagsU, uint(BodyFlag.Static)).notEqual(uint(0)), float(1), float(0));
+
+    // Unpack 8-bit thermal heat from bits 16..23 (BODY_HEAT_SHIFT = 16).
+    const heatU: N = bitAnd(shiftRight(flagsU, uint(BODY_HEAT_SHIFT)), uint(0xff));
+    const heatF: N = float(heatU).div(255.0);
+    const isFracChunkF: N = select(
+      bitAnd(flagsU, uint(BodyFlag.FracturedChunk)).notEqual(uint(0)),
+      float(1),
+      float(0),
+    );
 
     // Classify architectural material directly from GPU BodyFlag bits (zero-copy):
     // 0 = default M1 rubble, 1 = Asphalt, 2 = Concrete, 3 = Core, 4 = Steel, 5 = Facade, 6 = Partition
     let matCode: N = float(0);
-    matCode = select(flagsU.bitAnd(uint(BodyFlag.Concrete)).notEqual(uint(0)), float(2), matCode);
-    matCode = select(flagsU.bitAnd(uint(BodyFlag.Core)).notEqual(uint(0)), float(3), matCode);
-    matCode = select(flagsU.bitAnd(uint(BodyFlag.Facade)).notEqual(uint(0)), float(5), matCode);
-    matCode = select(flagsU.bitAnd(uint(BodyFlag.Partition)).notEqual(uint(0)), float(6), matCode);
-    matCode = select(flagsU.bitAnd(uint(BodyFlag.Steel)).notEqual(uint(0)), float(4), matCode);
-    matCode = select(flagsU.bitAnd(uint(BodyFlag.Asphalt)).notEqual(uint(0)), float(1), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Concrete)).notEqual(uint(0)), float(2), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Core)).notEqual(uint(0)), float(3), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Facade)).notEqual(uint(0)), float(5), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Partition)).notEqual(uint(0)), float(6), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Steel)).notEqual(uint(0)), float(4), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Asphalt)).notEqual(uint(0)), float(1), matCode);
 
     const instF: N = float(instanceIndex);
     const shadeHash: N = fract(sin(instF.mul(12.9898).add(78.233)).mul(43758.5453));
 
     const vState: N = varying(vec4(sleepingF, staticF, matCode, shadeHash));
+    const vThermal: N = varying(vec2(heatF, isFracChunkF));
     const vLocal: N = varying(localScaled);
 
     const material = new THREE.MeshStandardNodeMaterial();
@@ -369,6 +572,8 @@ export class SandboxRenderer {
     const isStatic = vState.y.greaterThan(0.5);
     const mCode = vState.z;
     const vHash = vState.w;
+    const vHeat: N = vThermal.x;
+    const vFracChunk: N = vThermal.y;
 
     const isAsphalt = abs(mCode.sub(1.0)).lessThan(0.3);
     const isConcrete = abs(mCode.sub(2.0)).lessThan(0.3);
@@ -406,9 +611,11 @@ export class SandboxRenderer {
     naturalCol = select(isSteel, steelCol, naturalCol);
     naturalCol = select(isAsphalt, asphaltCol, naturalCol);
 
+    // Freshly fractured Voronoi sub-chunks expose rougher, slightly dusty interior concrete aggregate.
+    const rawConcrete = naturalCol.mul(grit.mul(0.28).add(0.82)).add(vec3(0.04, 0.036, 0.03));
+    naturalCol = mix(naturalCol, rawConcrete, vFracChunk.mul(0.55));
+
     // Sleep / Stress-State overlay palette (T or 8 key / ?sleepTint=1):
-    // standing static = calm architectural grey, awake/detached dynamic = warm terracotta,
-    // sleeping settled rubble = cool blue-grey, asphalt = dark charcoal.
     const awakeTint = mix(vec3(0.76, 0.34, 0.16), vec3(0.88, 0.49, 0.24), vHash).mul(grain);
     const sleepTint = mix(vec3(0.21, 0.34, 0.48), vec3(0.32, 0.46, 0.60), vHash).mul(grain);
     const standingOverlayCol = mix(staticGrey, naturalCol, float(0.18));
@@ -429,13 +636,23 @@ export class SandboxRenderer {
     rough = select(isPartition, float(0.94), rough);
     rough = select(isAsphalt, float(0.82), rough);
     rough = select(isSteel, mix(float(0.36), float(0.72), this.uSleepTint), rough);
+    rough = mix(rough, float(0.95), vFracChunk.mul(0.5));
 
     let metal: N = float(0.02);
     metal = select(isFacade, float(0.03), metal);
     metal = select(isPartition, float(0.0), metal);
     metal = select(isSteel, mix(float(0.48), float(0.10), this.uSleepTint), metal);
 
+    // Milestone 3: Vivid blackbody heated steel emissive glow (dark cherry red -> molten orange -> white-hot).
+    const heatOn: N = smoothstep(0.02, 0.08, vHeat);
+    const cherryToOrange: N = mix(vec3(0.55, 0.02, 0.0), vec3(2.8, 0.48, 0.03), smoothstep(0.02, 0.48, vHeat));
+    const orangeToYellow: N = mix(cherryToOrange, vec3(4.8, 1.85, 0.20), smoothstep(0.48, 0.84, vHeat));
+    const whiteHotTip: N = mix(orangeToYellow, vec3(7.5, 5.4, 2.8), smoothstep(0.84, 1.0, vHeat));
+    const heatMod: N = grit.mul(0.24).add(0.88);
+    const blackbodyEmissive: N = whiteHotTip.mul(heatOn).mul(heatMod);
+
     material.colorNode = mix(naturalCol, stateCol, this.uSleepTint);
+    material.emissiveNode = blackbodyEmissive;
     material.roughnessNode = rough;
     material.metalnessNode = metal;
     return material;
@@ -463,6 +680,420 @@ export class SandboxRenderer {
       this.scene.add(hullMesh);
       this.shapeGeometries.push(hullGeom);
     }
+  }
+
+  /** Milestone 3: Zero-copy 65k GPU secondary debris pass (chips, glass shards, molten slag, sparks). */
+  private setupDebrisMesh(): void {
+    // Layout matches src/physics/gpu/debris-sim.ts (4 x vec4 = 16 floats = 64 bytes per particle):
+    // vec4[0]: pos.xyz, size
+    // vec4[1]: vel.xyz, life
+    // vec4[2]: rot.xyz (Euler rad), angSpeed
+    // vec4[3]: color.rgb, bitcast<f32>(kind | flags | heat8)
+    const at = instanceIndex.mul(DEBRIS_VEC4_COUNT);
+    const posSize: N = this.debrisNode.element(at);
+    const velLife: N = this.debrisNode.element(at.add(1));
+    const rotAng: N = this.debrisNode.element(at.add(2));
+    const colMeta: N = this.debrisNode.element(at.add(3));
+
+    const pPos: N = posSize.xyz;
+    const pSize: N = posSize.w;
+    const pVel: N = velLife.xyz;
+    const pLife: N = velLife.w;
+    const pRot: N = rotAng.xyz;
+    const pCol: N = colMeta.xyz;
+    const metaU: N = floatBitsToUint(colMeta.w);
+
+    const kindU: N = bitAnd(metaU, uint(0x0f));
+    const heatU: N = bitAnd(shiftRight(metaU, uint(8)), uint(0xff));
+    const heatF: N = float(heatU).div(255.0);
+    const kindF: N = float(kindU);
+
+    const alive: N = pSize.greaterThan(1e-4).and(pLife.greaterThan(1e-4));
+    const isGlass: N = kindU.equal(uint(DebrisKind.GlassShard));
+    const isSlag: N = kindU.equal(uint(DebrisKind.MoltenSlag));
+    const isSpark: N = kindU.equal(uint(DebrisKind.Spark));
+
+    // Shape distortion by debris kind: flat razor splinters for glass, elongated streaks for sparks.
+    let localScale: N = vec3(pSize, pSize.mul(0.85), pSize.mul(0.75));
+    localScale = select(isGlass, vec3(pSize.mul(1.5), pSize.mul(1.05), pSize.mul(0.22)), localScale);
+    localScale = select(isSlag, vec3(pSize.mul(1.15), pSize.mul(0.95), pSize.mul(0.95)), localScale);
+    localScale = select(isSpark, vec3(pSize.mul(2.4), pSize.mul(0.55), pSize.mul(0.55)), localScale);
+
+    const localPos: N = positionGeometry.mul(localScale);
+    const rotPos: N = rotateByEuler(pRot, localPos);
+    const rotNorm: N = normalize(rotateByEuler(pRot, normalGeometry));
+
+    // Stretch sparks slightly along motion direction for streaking hot arcs.
+    const speed: N = length(pVel);
+    const velDir: N = select(speed.greaterThan(0.5), pVel.div(max(speed, float(0.5))), vec3(1, 0, 0));
+    const sparkStreak: N = velDir.mul(positionGeometry.x.mul(min(speed.mul(0.018), float(0.45))));
+    const worldPos: N = pPos.add(select(isSpark, rotPos.add(sparkStreak), rotPos));
+
+    const vCol: N = varying(pCol);
+    const vKindHeat: N = varying(vec2(kindF, heatF));
+    const vWorldNorm: N = varying(rotNorm);
+
+    const mat = new THREE.MeshStandardNodeMaterial();
+    mat.positionNode = select(alive, worldPos, vec3(0, 0, -5000));
+    mat.normalNode = transformNormalToView(normalize(vWorldNorm));
+
+    const kCode: N = vKindHeat.x;
+    const vHeat: N = vKindHeat.y;
+    const fIsGlass: N = abs(kCode.sub(float(DebrisKind.GlassShard))).lessThan(0.3);
+    const fIsSlag: N = abs(kCode.sub(float(DebrisKind.MoltenSlag))).lessThan(0.3);
+    const fIsSpark: N = abs(kCode.sub(float(DebrisKind.Spark))).lessThan(0.3);
+    const fIsHot: N = fIsSlag.or(fIsSpark);
+
+    const viewDir: N = normalize(positionWorld.sub(cameraPosition));
+    const nrm: N = normalize(vWorldNorm);
+    const reflDir: N = reflect(viewDir, nrm);
+    const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
+    const sunGlint: N = pow(max(dot(reflDir, this.uSunDir), 0.0), 42.0);
+    const fresnel: N = pow(float(1.0).sub(abs(dot(viewDir, nrm))), 3.0).mul(0.7).add(0.3);
+
+    // Glass shards glitter brightly with sky reflection + razor sun glints.
+    const glassBase: N = mix(vCol, vec3(0.55, 0.78, 0.88), float(0.5));
+    const glassEmissive: N = skyRefl.mul(vec3(0.75, 0.90, 1.0)).mul(fresnel).mul(0.75).add(
+      vec3(4.5, 4.3, 3.8).mul(sunGlint),
+    );
+
+    // Molten slag & sparks glow bright blackbody orange -> white-hot based on heat.
+    const hotCol: N = mix(vec3(1.8, 0.25, 0.01), vec3(8.0, 5.2, 1.9), clamp(vHeat, 0.0, 1.0));
+    const hotEmissive: N = hotCol.mul(select(fIsSpark, float(1.45), float(1.0))).mul(smoothstep(0.02, 0.15, vHeat));
+
+    let baseCol: N = vCol;
+    baseCol = select(fIsGlass, glassBase, baseCol);
+    baseCol = select(fIsHot, vec3(0.12, 0.05, 0.03), baseCol);
+
+    let emCol: N = vec3(0, 0, 0);
+    emCol = select(fIsGlass, glassEmissive, emCol);
+    emCol = select(fIsHot, hotEmissive, emCol);
+
+    mat.colorNode = baseCol;
+    mat.emissiveNode = emCol;
+    mat.roughnessNode = select(fIsGlass, float(0.08), select(fIsHot, float(0.45), float(0.90)));
+    mat.metalnessNode = select(fIsGlass, float(0.15), select(fIsSlag, float(0.35), float(0.0)));
+
+    const geom = buildDebrisShardGeometry();
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    this.scene.add(mesh);
+    this.debrisGeometry = geom;
+  }
+
+  /** Milestone 3: 3-Stage Instanced Glass Renderer (intact -> spiderweb cracks -> partial jagged teeth -> broken). */
+  private setupGlassMesh(): void {
+    const quad = new THREE.PlaneGeometry(2, 2);
+    const geom = new THREE.InstancedBufferGeometry();
+    geom.index = quad.index;
+    geom.setAttribute('position', quad.getAttribute('position'));
+    geom.setAttribute('normal', quad.getAttribute('normal'));
+
+    this.glassPosAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_GLASS_PANES * 4), 4);
+    this.glassRightAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_GLASS_PANES * 4), 4);
+    this.glassUpAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_GLASS_PANES * 4), 4);
+    this.glassFracAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_GLASS_PANES * 4), 4);
+
+    this.glassPosAttr.setUsage(THREE.DynamicDrawUsage);
+    this.glassRightAttr.setUsage(THREE.DynamicDrawUsage);
+    this.glassUpAttr.setUsage(THREE.DynamicDrawUsage);
+    this.glassFracAttr.setUsage(THREE.DynamicDrawUsage);
+
+    geom.setAttribute('aGlassPos', this.glassPosAttr);
+    geom.setAttribute('aGlassRight', this.glassRightAttr);
+    geom.setAttribute('aGlassUp', this.glassUpAttr);
+    geom.setAttribute('aGlassFrac', this.glassFracAttr);
+    geom.instanceCount = 0;
+
+    const aPos: N = attribute('aGlassPos', 'vec4'); // xyz = center, w = halfWidth
+    const aRight: N = attribute('aGlassRight', 'vec4'); // xyz = right, w = halfHeight
+    const aUp: N = attribute('aGlassUp', 'vec4'); // xyz = up, w = stress
+    const aFrac: N = attribute('aGlassFrac', 'vec4'); // x = impactU, y = impactV, z = sectorMask, w = seed
+
+    const uCoord: N = positionGeometry.x; // [-1, +1]
+    const vCoord: N = positionGeometry.y; // [-1, +1]
+    const hasAnySector: N = aFrac.z.greaterThan(0.5);
+
+    const worldPos: N = aPos.xyz
+      .add(aRight.xyz.mul(uCoord.mul(aPos.w)))
+      .add(aUp.xyz.mul(vCoord.mul(aRight.w)));
+    const paneNormal: N = normalize(cross(aRight.xyz, aUp.xyz));
+
+    const vUV: N = varying(vec2(uCoord, vCoord));
+    const vNormal: N = varying(paneNormal);
+    const vStress: N = varying(aUp.w);
+    const vFrac: N = varying(aFrac);
+
+    const mat = new THREE.MeshStandardNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    mat.positionNode = select(hasAnySector, worldPos, vec3(0, 0, -5000));
+    mat.normalNode = transformNormalToView(normalize(vNormal));
+
+    // Sector mask evaluation around (impactU, impactV) -> 12 radial Voronoi sectors.
+    const impactU: N = vFrac.x;
+    const impactV: N = vFrac.y;
+    const maskVal: N = vFrac.z;
+    const seed: N = vFrac.w;
+    const maskU: N = uint(floor(maskVal.add(0.5)));
+    const isPartial: N = maskU.lessThan(uint(GLASS_ALL_SECTORS));
+
+    const du: N = vUV.x.sub(impactU);
+    const dv: N = vUV.y.sub(impactV);
+    const dist: N = length(vec2(du, dv));
+    const ang: N = atan(dv, du); // [-PI, PI]
+    // Match HeroGlassSystem sectorIndexFromUV: norm = (atan2(dv, du) + PI) / (2 * PI)
+    const ang01: N = fract(ang.add(PI).div(TWO_PI)); // [0, 1)
+
+    // Slight jagged edge wobble so missing sectors leave razor-sharp triangular glass teeth.
+    const toothJitter: N = sin(dist.mul(13.0).add(seed.mul(19.0))).mul(0.014);
+    const sectorF: N = clamp(floor(fract(ang01.add(toothJitter)).mul(float(GLASS_SECTOR_COUNT))), 0.0, float(GLASS_SECTOR_COUNT - 1));
+    const sectorU: N = uint(sectorF);
+    const shiftedMask: N = shiftRight(maskU, sectorU);
+    const sectorAlive: N = bitAnd(shiftedMask, uint(1)).notEqual(uint(0));
+
+    // Punch a crisp jagged central hole around impact point on partial panes so teeth visibly point inward from frame.
+    const holeRad: N = float(0.18).add(sin(ang.mul(5.0).add(seed.mul(7.0))).mul(0.055));
+    const inCenterHole: N = isPartial.and(dist.lessThan(holeRad));
+
+    // Keep thin outer aluminum mullion frame visible even around partial holes unless pane is fully broken.
+    const edgeDist: N = max(abs(vUV.x), abs(vUV.y));
+    const inMullion: N = edgeDist.greaterThan(0.935);
+    const pixelVisible: N = inMullion.or(sectorAlive.and(inCenterHole.not()));
+
+    // Stage 1 & 2: Procedural bright spiderweb radial + concentric fracture lines when stress >= 0.15.
+    const spokePhase: N = fract(ang01.mul(float(GLASS_SECTOR_COUNT)).add(sin(dist.mul(8.5).add(seed.mul(11.0))).mul(0.035)));
+    const spokeDist: N = min(spokePhase, float(1.0).sub(spokePhase)).mul(dist.add(0.08));
+    const spoke2Phase: N = fract(ang01.mul(24.0).add(0.25).add(sin(dist.mul(11.0).add(seed.mul(5.0))).mul(0.04)));
+    const spoke2Dist: N = min(spoke2Phase, float(1.0).sub(spoke2Phase)).mul(dist.add(0.10));
+    const radialCrack: N = max(
+      smoothstep(0.022, 0.004, spokeDist),
+      smoothstep(0.014, 0.003, spoke2Dist).mul(smoothstep(0.95, 0.15, dist)).mul(0.75),
+    );
+
+    const ringPhase: N = fract(dist.mul(5.2).add(sin(ang.mul(6.0).add(seed.mul(13.0))).mul(0.16)));
+    const ringDist: N = min(ringPhase, float(1.0).sub(ringPhase));
+    const ringCrack: N = smoothstep(0.085, 0.018, ringDist)
+      .mul(smoothstep(0.06, 0.14, dist))
+      .mul(smoothstep(1.38, 0.30, dist));
+
+    const crackStrength: N = smoothstep(0.14, 0.55, vStress);
+    const fractureEdge: N = select(
+      isPartial,
+      max(
+        smoothstep(0.055, 0.0, min(spokePhase, float(1.0).sub(spokePhase))).mul(0.85),
+        smoothstep(holeRad.add(0.08), holeRad, dist),
+      ),
+      float(0),
+    );
+    const crackMask: N = clamp(max(max(radialCrack, ringCrack.mul(0.88)).mul(crackStrength), fractureEdge), 0.0, 1.0);
+
+    // Sky reflection + Fresnel highlight + sunlit spiderweb cracks.
+    const frameMask: N = smoothstep(0.92, 0.96, edgeDist);
+    const viewDir: N = normalize(positionWorld.sub(cameraPosition));
+    const nrm: N = normalize(vNormal);
+    const ndotv: N = abs(dot(viewDir.negate(), nrm));
+    const fresnel: N = pow(float(1.0).sub(ndotv), 4.0).mul(0.62).add(0.38);
+
+    const wobble: N = vec3(
+      mx_noise_float(vec3(seed.mul(7.3), vUV.x.mul(1.5), 0.3)),
+      mx_noise_float(vec3(seed.mul(4.1), vUV.y.mul(1.5), 1.7)),
+      0.0,
+    ).mul(0.025);
+    const reflDir: N = normalize(reflect(viewDir, nrm).add(wobble));
+    const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
+    const sunSpec: N = pow(max(dot(reflDir, this.uSunDir), 0.0), 64.0);
+
+    const glassTint: N = vec3(0.56, 0.78, 0.88);
+    const frameCol: N = vec3(0.055, 0.062, 0.070);
+    const glassBodyCol: N = vec3(0.04, 0.09, 0.12);
+    const crackGlow: N = vec3(1.55, 1.68, 1.80).mul(crackMask);
+
+    const glassEmissive: N = skyRefl
+      .mul(glassTint)
+      .mul(fresnel)
+      .mul(0.78)
+      .add(vec3(1.8, 1.65, 1.4).mul(sunSpec))
+      .add(crackGlow)
+      .mul(float(1.0).sub(frameMask));
+
+    const baseOpacity: N = clamp(
+      mix(float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.45)), float(0.96), frameMask),
+      0.0,
+      0.98,
+    );
+
+    mat.colorNode = mix(mix(glassBodyCol, vec3(0.86, 0.92, 0.96), crackMask.mul(0.7)), frameCol, frameMask);
+    mat.emissiveNode = glassEmissive;
+    mat.roughnessNode = mix(mix(float(0.06), float(0.38), crackMask), float(0.45), frameMask);
+    mat.metalnessNode = mix(float(0.10), float(0.55), frameMask);
+    mat.opacityNode = select(pixelVisible, baseOpacity, float(0.0));
+    mat.alphaTestNode = float(0.05);
+
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.renderOrder = 3;
+    this.scene.add(mesh);
+    this.glassGeometry = geom;
+  }
+
+  /** Milestone 3: Exposed rusted steel rebar cage instanced mesh (2 bent half-segments per exposed rod). */
+  private setupRebarMesh(): void {
+    const cyl = new THREE.CylinderGeometry(1, 1, 1, 6, 1);
+    const mat = new THREE.MeshStandardNodeMaterial({
+      roughness: 0.62,
+      metalness: 0.68,
+    });
+    const rustNoise: N = mx_noise_float(positionWorld.mul(4.5)).mul(0.5).add(0.5);
+    mat.colorNode = mix(hexVec3('#4a362c'), hexVec3('#6b422d'), rustNoise);
+
+    const mesh = new THREE.InstancedMesh(cyl, mat, MAX_REBAR_HALVES);
+    mesh.count = 0;
+    mesh.frustumCulled = false;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    this.scene.add(mesh);
+    this.rebarMesh = mesh;
+  }
+
+  /** Milestone 3: Twin intense thermal cutting laser beams + blazing impact flare sphere. */
+  private setupThermalBeams(): void {
+    const tube = new THREE.CylinderGeometry(0.5, 0.5, 1, 12, 1, true).translate(0, 0.5, 0);
+    const makeBeamMat = (color: THREE.Color, soft: number) => {
+      const m = new THREE.MeshBasicNodeMaterial({
+        transparent: true,
+        depthWrite: false,
+        fog: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      const facing: N = pow(abs(dot(normalView, positionViewDirection)), soft);
+      const at: N = positionGeometry;
+      const shimmer: N = sin(at.y.mul(120).sub(this.uBeamTime.mul(85))).mul(0.14).add(0.86);
+      const wide: N = at.y.mul(this.uBeamFar.sub(1)).add(1);
+      m.positionNode = vec3(at.x.mul(wide), at.y, at.z.mul(wide));
+      m.colorNode = uniform(color).mul(this.uBeamPower).mul(shimmer);
+      m.opacityNode = facing.mul(this.uBeamPower);
+      return m;
+    };
+
+    const coreMat = makeBeamMat(new THREE.Color(7.5, 6.4, 5.2), 0.45);
+    const glowMat = makeBeamMat(new THREE.Color(3.8, 0.52, 0.06), 1.35);
+
+    const flareGeo = new THREE.SphereGeometry(1, 16, 12);
+    const makeFlareMat = (color: THREE.Color, falloff: number) => {
+      const m = new THREE.MeshBasicNodeMaterial({
+        transparent: true,
+        depthWrite: false,
+        fog: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const rim: N = pow(abs(dot(normalView, positionViewDirection)), falloff);
+      m.colorNode = uniform(color).mul(this.uBeamPower);
+      m.opacityNode = rim.mul(this.uBeamPower);
+      return m;
+    };
+
+    const eyeFlareMat = makeFlareMat(new THREE.Color(4.5, 1.4, 0.25), 1.6);
+    const impactCoreMat = makeFlareMat(new THREE.Color(9.0, 7.6, 5.2), 0.7);
+    const impactHaloMat = makeFlareMat(new THREE.Color(4.2, 0.75, 0.08), 2.1);
+
+    for (let k = 0; k < 2; k++) {
+      const core = new THREE.Mesh(tube, coreMat);
+      const glow = new THREE.Mesh(tube, glowMat);
+      for (const m of [core, glow]) {
+        m.frustumCulled = false;
+        m.renderOrder = 8;
+        this.beamGroup.add(m);
+      }
+      this.beamLines.push({ core, glow });
+
+      const originFlare = new THREE.Mesh(flareGeo, eyeFlareMat);
+      originFlare.frustumCulled = false;
+      originFlare.renderOrder = 9;
+      this.beamOriginFlares.push(originFlare);
+      this.beamGroup.add(originFlare);
+    }
+
+    this.beamImpactCore = new THREE.Mesh(flareGeo, impactCoreMat);
+    this.beamImpactCore.frustumCulled = false;
+    this.beamImpactCore.renderOrder = 9;
+
+    this.beamImpactHalo = new THREE.Mesh(flareGeo, impactHaloMat);
+    this.beamImpactHalo.frustumCulled = false;
+    this.beamImpactHalo.renderOrder = 8;
+
+    this.beamGroup.add(this.beamImpactCore, this.beamImpactHalo);
+    this.beamGroup.visible = false;
+    this.scene.add(this.beamGroup);
+  }
+
+  /** Milestone 3: Instanced additive glowing orange-red thermal scars on concrete/core/ground. */
+  private setupThermalScars(): void {
+    const quad = new THREE.PlaneGeometry(2, 2);
+    const geom = new THREE.InstancedBufferGeometry();
+    geom.index = quad.index;
+    geom.setAttribute('position', quad.getAttribute('position'));
+
+    this.scarPosAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_THERMAL_SCARS * 4), 4);
+    this.scarRightAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_THERMAL_SCARS * 4), 4);
+    this.scarUpAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_THERMAL_SCARS * 4), 4);
+
+    this.scarPosAttr.setUsage(THREE.DynamicDrawUsage);
+    this.scarRightAttr.setUsage(THREE.DynamicDrawUsage);
+    this.scarUpAttr.setUsage(THREE.DynamicDrawUsage);
+
+    geom.setAttribute('aScarPos', this.scarPosAttr); // xyz = pos, w = radius
+    geom.setAttribute('aScarRight', this.scarRightAttr); // xyz = right, w = heat
+    geom.setAttribute('aScarUp', this.scarUpAttr); // xyz = up, w = age
+    geom.instanceCount = 0;
+
+    const aPos: N = attribute('aScarPos', 'vec4');
+    const aRight: N = attribute('aScarRight', 'vec4');
+    const aUp: N = attribute('aScarUp', 'vec4');
+
+    const worldPos: N = aPos.xyz
+      .add(aRight.xyz.mul(positionGeometry.x.mul(aPos.w)))
+      .add(aUp.xyz.mul(positionGeometry.y.mul(aPos.w)));
+
+    const vUV: N = varying(positionGeometry.xy);
+    const vHeatAge: N = varying(vec2(aRight.w, aUp.w));
+
+    const mat = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    mat.positionNode = worldPos;
+
+    const heat: N = clamp(vHeatAge.x, 0.0, 1.0);
+    const noise: N = mx_noise_float(vec3(vUV.mul(3.8), vHeatAge.y.mul(0.5))).mul(0.22);
+    const r: N = length(vUV).add(noise);
+    const glowFalloff: N = smoothstep(1.0, 0.12, r);
+    const coreFalloff: N = smoothstep(0.55, 0.0, r);
+
+    const outerEmber: N = vec3(2.4, 0.28, 0.02);
+    const hotOrange: N = vec3(4.5, 1.35, 0.12);
+    const whiteCore: N = vec3(7.2, 5.2, 2.4);
+    const col: N = mix(outerEmber, hotOrange, smoothstep(0.15, 0.75, heat)).add(
+      whiteCore.mul(coreFalloff).mul(smoothstep(0.55, 1.0, heat)),
+    );
+
+    mat.colorNode = col.mul(glowFalloff).mul(heat);
+    mat.opacityNode = glowFalloff.mul(heat);
+
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 6;
+    this.scene.add(mesh);
+    this.scarGeometry = geom;
   }
 
   private setupGround(hf: DeformableHeightfield): void {
@@ -589,11 +1220,235 @@ export class SandboxRenderer {
     return true;
   }
 
+  /** Sync 3-stage glass instance attributes whenever glass.version bumps. */
+  syncGlass(panes: readonly GlassPaneState[], version: number): void {
+    if (!this.glassGeometry || version === this.lastGlassVersion) return;
+    this.lastGlassVersion = version;
+
+    const count = Math.min(panes.length, MAX_GLASS_PANES);
+    const posArr = this.glassPosAttr.array as Float32Array;
+    const rightArr = this.glassRightAttr.array as Float32Array;
+    const upArr = this.glassUpAttr.array as Float32Array;
+    const fracArr = this.glassFracAttr.array as Float32Array;
+
+    for (let i = 0; i < count; i++) {
+      const p = panes[i];
+      const o = i * 4;
+      posArr[o + 0] = p.pos[0];
+      posArr[o + 1] = p.pos[1];
+      posArr[o + 2] = p.pos[2];
+      posArr[o + 3] = p.halfWidth;
+
+      rightArr[o + 0] = p.right[0];
+      rightArr[o + 1] = p.right[1];
+      rightArr[o + 2] = p.right[2];
+      rightArr[o + 3] = p.halfHeight;
+
+      upArr[o + 0] = p.up[0];
+      upArr[o + 1] = p.up[1];
+      upArr[o + 2] = p.up[2];
+      upArr[o + 3] = p.stress;
+
+      fracArr[o + 0] = p.impactU;
+      fracArr[o + 1] = p.impactV;
+      fracArr[o + 2] = p.sectorMask & GLASS_ALL_SECTORS;
+      fracArr[o + 3] = ((p.id * 0.6180339887) % 1 + 1) % 1;
+    }
+
+    this.glassPosAttr.needsUpdate = true;
+    this.glassRightAttr.needsUpdate = true;
+    this.glassUpAttr.needsUpdate = true;
+    this.glassFracAttr.needsUpdate = true;
+    this.glassGeometry.instanceCount = count;
+  }
+
+  clearGlass(): void {
+    if (this.glassGeometry) {
+      this.glassGeometry.instanceCount = 0;
+    }
+    this.lastGlassVersion = -1;
+  }
+
+  /** Sync exposed rebar cage segments (2 bent half-segments per exposed rod) when rebar.version changes. */
+  syncRebar(segments: readonly RebarSegment[], version: number): void {
+    if (!this.rebarMesh || version === this.lastRebarVersion) return;
+    this.lastRebarVersion = version;
+
+    let written = 0;
+    const writeRod = (ax: number, ay: number, az: number, bx: number, by: number, bz: number, radius: number) => {
+      if (written >= MAX_REBAR_HALVES) return;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const dz = bz - az;
+      const len = Math.hypot(dx, dy, dz);
+      if (len < 1e-4) return;
+
+      this.tmpPos.set((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5);
+      this.tmpDir.set(dx / len, dy / len, dz / len);
+      this.tmpQuat.setFromUnitVectors(UNIT_Y, this.tmpDir);
+      const r = Math.max(0.024, radius * 1.25);
+      this.tmpScale.set(r, len, r);
+      this.tmpMat4.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
+      this.rebarMesh!.setMatrixAt(written++, this.tmpMat4);
+    };
+
+    for (let i = 0; i < segments.length && written < MAX_REBAR_HALVES; i++) {
+      const seg = segments[i];
+      if (!seg.exposed) continue;
+      const mx = (seg.a[0] + seg.b[0]) * 0.5 + seg.bendOffset[0];
+      const my = (seg.a[1] + seg.b[1]) * 0.5 + seg.bendOffset[1];
+      const mz = (seg.a[2] + seg.b[2]) * 0.5 + seg.bendOffset[2];
+      writeRod(seg.a[0], seg.a[1], seg.a[2], mx, my, mz, seg.radius);
+      writeRod(mx, my, mz, seg.b[0], seg.b[1], seg.b[2], seg.radius);
+    }
+
+    this.rebarMesh.count = written;
+    this.rebarMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  clearRebar(): void {
+    if (this.rebarMesh) {
+      this.rebarMesh.count = 0;
+    }
+    this.lastRebarVersion = -1;
+  }
+
+  /** Update twin thermal cutting laser beams & bright impact flare sphere. */
+  updateThermalBeam(
+    active: boolean,
+    origins: [Vec3, Vec3] | null,
+    hitPoint: Vec3 | null,
+    dt: number,
+  ): void {
+    this.beamTime += dt;
+    this.uBeamTime.value = this.beamTime;
+
+    const isFiring = active && origins !== null && hitPoint !== null;
+    this.beamPower = Math.max(0, Math.min(1, this.beamPower + (isFiring ? dt / 0.04 : -dt / 0.08)));
+    this.uBeamPower.value = this.beamPower;
+
+    if (this.beamPower <= 0.001) {
+      this.beamGroup.visible = false;
+      return;
+    }
+
+    this.beamGroup.visible = true;
+    if (!origins || !hitPoint) return;
+
+    const flicker = 1 + 0.10 * Math.sin(this.beamTime * 87) + 0.06 * Math.sin(this.beamTime * 143);
+    const to = new THREE.Vector3(hitPoint[0], hitPoint[1], hitPoint[2]);
+    let reach = 1;
+
+    for (let k = 0; k < 2; k++) {
+      const from = new THREE.Vector3(origins[k][0], origins[k][1], origins[k][2]);
+      const d = to.clone().sub(from);
+      const len = Math.max(0.05, d.length());
+      if (k === 0) reach = len;
+      const q = new THREE.Quaternion().setFromUnitVectors(UNIT_Y, d.divideScalar(len));
+
+      const pair = this.beamLines[k];
+      pair.core.position.copy(from);
+      pair.core.quaternion.copy(q);
+      pair.core.scale.set(0.11, len, 0.11);
+
+      pair.glow.position.copy(from);
+      pair.glow.quaternion.copy(q);
+      pair.glow.scale.set(0.62 * flicker, len, 0.62 * flicker);
+
+      const eyeFlare = this.beamOriginFlares[k];
+      eyeFlare.position.copy(from);
+      eyeFlare.scale.setScalar(Math.max(0.01, 0.26 * this.beamPower * flicker));
+    }
+
+    this.uBeamFar.value = 1 + reach * 0.02;
+
+    // Pull impact flare slightly back toward beam origin so building face doesn't bisect it.
+    const backDir = new THREE.Vector3(origins[0][0] - hitPoint[0], origins[0][1] - hitPoint[1], origins[0][2] - hitPoint[2]);
+    const backLen = backDir.length();
+    if (backLen > 1e-4) backDir.multiplyScalar(Math.min(0.35, backLen * 0.25) / backLen);
+    const flarePos = to.clone().add(backDir);
+
+    this.beamImpactCore.position.copy(flarePos);
+    this.beamImpactCore.scale.setScalar(Math.max(0.01, (0.48 + reach * 0.008) * this.beamPower * flicker));
+
+    this.beamImpactHalo.position.copy(flarePos);
+    this.beamImpactHalo.scale.setScalar(Math.max(0.01, (1.45 + reach * 0.02) * this.beamPower * (0.9 + 0.2 * flicker)));
+  }
+
+  /** Sync glowing additive thermal scar decals on concrete/core/ground. */
+  syncThermalScars(scars: readonly ThermalScar[]): void {
+    if (!this.scarGeometry) return;
+    const posArr = this.scarPosAttr.array as Float32Array;
+    const rightArr = this.scarRightAttr.array as Float32Array;
+    const upArr = this.scarUpAttr.array as Float32Array;
+
+    let written = 0;
+    for (let i = 0; i < scars.length && written < MAX_THERMAL_SCARS; i++) {
+      const s = scars[i];
+      if (s.heat <= 0.01 || s.radius <= 0.01) continue;
+
+      // Orthonormal tangent basis (right, up) perpendicular to scar.normal.
+      const nx = s.normal[0];
+      const ny = s.normal[1];
+      const nz = s.normal[2];
+      const nLen = Math.hypot(nx, ny, nz) || 1;
+      const ux = nx / nLen;
+      const uy = ny / nLen;
+      const uz = nz / nLen;
+
+      // Pick reference axis not parallel to normal
+      const refX = Math.abs(uz) < 0.9 ? 0 : 1;
+      const refY = 0;
+      const refZ = Math.abs(uz) < 0.9 ? 1 : 0;
+
+      let rx = refY * uz - refZ * uy;
+      let ry = refZ * ux - refX * uz;
+      let rz = refX * uy - refY * ux;
+      const rLen = Math.hypot(rx, ry, rz) || 1;
+      rx /= rLen;
+      ry /= rLen;
+      rz /= rLen;
+
+      const tx = uy * rz - uz * ry;
+      const ty = uz * rx - ux * rz;
+      const tz = ux * ry - uy * rx;
+
+      const o = written * 4;
+      // Offset 0.035m along surface normal to prevent z-fighting.
+      posArr[o + 0] = s.pos[0] + ux * 0.035;
+      posArr[o + 1] = s.pos[1] + uy * 0.035;
+      posArr[o + 2] = s.pos[2] + uz * 0.035;
+      posArr[o + 3] = s.radius;
+
+      rightArr[o + 0] = rx;
+      rightArr[o + 1] = ry;
+      rightArr[o + 2] = rz;
+      rightArr[o + 3] = s.heat;
+
+      upArr[o + 0] = tx;
+      upArr[o + 1] = ty;
+      upArr[o + 2] = tz;
+      upArr[o + 3] = s.age;
+
+      written++;
+    }
+
+    this.scarPosAttr.needsUpdate = true;
+    this.scarRightAttr.needsUpdate = true;
+    this.scarUpAttr.needsUpdate = true;
+    this.scarGeometry.instanceCount = written;
+  }
+
   setBodyCount(count: number): void {
     const clamped = Math.max(0, Math.min(count, this.maxBodies));
     for (const geom of this.shapeGeometries) {
       geom.instanceCount = clamped;
     }
+  }
+
+  setDebrisCount(count: number): void {
+    if (!this.debrisGeometry) return;
+    this.debrisGeometry.instanceCount = Math.max(0, Math.min(count, this.maxDebris));
   }
 
   setSleepTint(on: boolean): void {
@@ -620,6 +1475,14 @@ export class SandboxRenderer {
     }
     this.hfGeometry?.dispose();
     for (const g of this.shapeGeometries) g.dispose();
+    this.debrisGeometry?.dispose();
+    this.glassGeometry?.dispose();
+    this.scarGeometry?.dispose();
+    if (this.rebarMesh) {
+      this.rebarMesh.geometry.dispose();
+      this.scene.remove(this.rebarMesh);
+    }
+    this.scene.remove(this.beamGroup);
     this.renderer.dispose();
   }
 }

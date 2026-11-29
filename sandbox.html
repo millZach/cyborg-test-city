@@ -148,13 +148,14 @@
   <body>
     <canvas id="view"></canvas>
     <div id="hud">
-      <div class="title">WEBGPU AVBD SANDBOX · M2</div>
+      <div class="title">WEBGPU AVBD SANDBOX · M3</div>
       <div class="row"><span class="label">FPS / Frame</span><span class="val" id="h-fps">--</span></div>
       <div class="row"><span class="label">GPU Physics</span><span class="val" id="h-gpu">--</span></div>
       <div class="row"><span class="label">Bodies (T/A/S/F)</span><span class="val" id="h-bodies">--</span></div>
       <div class="row"><span class="label">Contacts</span><span class="val" id="h-contacts">--</span></div>
       <div class="row"><span class="label">Bonds (A/B/Y)</span><span class="val" id="h-bonds">0 / 0 / 0</span></div>
       <div class="row"><span class="label">Stress Solve</span><span class="val" id="h-stress">--</span></div>
+      <div class="row"><span class="label">M3 (Frac/Rebar/Glass/Debris)</span><span class="val" id="h-m3">0 / 0 / 0 / 0</span></div>
       <div class="row"><span class="label">NaN Count</span><span class="val ok" id="h-nan">0</span></div>
       <div class="row"><span class="label">Sleep Tint</span><span class="val" id="h-tint">OFF</span></div>
       <div class="status" id="h-status">Initializing WebGPU...</div>
@@ -169,12 +170,13 @@
       <button data-act="5" id="btn-hero"><span class="key">5</span>15-Storey Hero</button>
       <button data-act="6"><span class="key">6</span>Corner Blast</button>
       <button data-act="7"><span class="key">7</span>Mid-Core Blast</button>
+      <button data-act="9" id="btn-beam"><span class="key">9</span>Beam Sweep</button>
       <button data-act="8" id="btn-state"><span class="key">8</span>State Overlay</button>
       <span class="sep"></span>
       <button data-act="t" id="btn-tint"><span class="key">T</span>Sleep Tint</button>
       <button data-act="r"><span class="key">R</span>Reset</button>
     </div>
-    <div id="hint">Drag: orbit · Click tower: blast · Scroll: zoom · WASD/QE: pan</div>
+    <div id="hint">Drag: orbit · Click tower: blast · Hold F: thermal beams · 9: beam sweep · Scroll: zoom · WASD/QE: pan</div>
     <script type="module" src="/src/sandbox/main.ts"></script>
   </body>
 </html>

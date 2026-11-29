@@ -10,6 +10,7 @@ const FLAG_STATIC: u32 = 1u;
 const FLAG_SLEEPING: u32 = 2u;
 const FLAG_WAKE_PENDING: u32 = 4u;
 const FLAG_KINEMATIC: u32 = 16u;
+const FLAG_PARKED: u32 = 2048u;
 
 const BOND_FLAG_ACTIVE: u32 = 1u;
 const BOND_FLAG_BROKEN: u32 = 2u;
@@ -109,6 +110,11 @@ struct Bond {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn isBodyParked(b: Body) -> bool {
+  let flags = bitcast<u32>(b.ang_flags.w);
+  return (flags & FLAG_PARKED) != 0u;
+}
 
 fn isBodyStatic(b: Body) -> bool {
   let flags = bitcast<u32>(b.ang_flags.w);
@@ -243,7 +249,7 @@ fn wake_box(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   var b = bodies[i];
-  if (isBodyStatic(b)) {
+  if (isBodyParked(b) || isBodyStatic(b)) {
     return;
   }
 
@@ -277,7 +283,7 @@ fn apply_blast(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   var b = bodies[i];
-  if (isBodyStatic(b)) {
+  if (isBodyParked(b) || isBodyStatic(b)) {
     return;
   }
 
@@ -331,7 +337,7 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   var b = bodies[i];
-  if (isBodyStatic(b)) {
+  if (isBodyParked(b) || isBodyStatic(b)) {
     return;
   }
 
@@ -396,6 +402,9 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
               continue;
             }
             let bJ = bodies[j];
+            if (isBodyParked(bJ)) {
+              continue;
+            }
             let aabbJ = bodyAabbs[j];
             let trueMinJ = aabbJ.minP.xyz + vec3<f32>(AABB_MARGIN);
             let trueMaxJ = aabbJ.maxP.xyz - vec3<f32>(AABB_MARGIN);
@@ -543,15 +552,17 @@ fn compute_stats(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (i < params.bodyCount) {
     let b = bodies[i];
-    if (hasNaNBody(b)) {
-      atomicAdd(&statsBuf[3u], 1u);
-    }
-    if (isBodyStatic(b)) {
-      atomicAdd(&statsBuf[2u], 1u);
-    } else if (isBodySleeping(b)) {
-      atomicAdd(&statsBuf[1u], 1u);
-    } else {
-      atomicAdd(&statsBuf[0u], 1u);
+    if (!isBodyParked(b)) {
+      if (hasNaNBody(b)) {
+        atomicAdd(&statsBuf[3u], 1u);
+      }
+      if (isBodyStatic(b)) {
+        atomicAdd(&statsBuf[2u], 1u);
+      } else if (isBodySleeping(b)) {
+        atomicAdd(&statsBuf[1u], 1u);
+      } else {
+        atomicAdd(&statsBuf[0u], 1u);
+      }
     }
   }
 

@@ -1,14 +1,21 @@
-// Milestone 1 + Milestone 2 WebGPU AVBD Physics Sandbox — entry point, camera controls,
-// scene spawners (M1 piles/crater + M2 15-Storey Hero Building), HUD readout, and
-// automated verification hook (window.__sandbox).
+// Milestone 1 + Milestone 2 + Milestone 3 WebGPU AVBD Physics Sandbox — entry point,
+// camera controls, scene spawners (M1 piles/crater + M2/M3 15-Storey Hero Building with
+// Voronoi sub-fracture, exposed rebar, 3-stage glass, thermal cutting beams, 65k GPU debris,
+// and progressive lower-storey crush-down), HUD readout, and automated verification hook
+// (window.__sandbox).
 
 import * as THREE from 'three/webgpu';
+import { canFracturePiece, fracturePiece } from '../destruction/fracture.ts';
+import { HeroGlassSystem } from '../destruction/glass.ts';
 import {
   buildHeroBuilding,
   HeroBuildingSim,
   type HeroDamageResult,
 } from '../destruction/hero-building.ts';
-import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
+import { RebarCageStore } from '../destruction/rebar.ts';
+import { ThermalBeamController, type ThermalBeamResult } from '../destruction/thermal-beam.ts';
+import { computeDownwardImpactLoads, GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
+import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
 import { DEFAULT_HEIGHTFIELD, DeformableHeightfield } from '../physics/heightfield.ts';
 import { buildHullLibrary } from '../physics/shapes.ts';
 import {
@@ -33,16 +40,24 @@ import {
   B_VEL_Z,
   BODY_STRIDE_FLOATS,
   BodyFlag,
+  DEFAULT_MAX_DEBRIS,
+  DebrisKind,
+  SHAPE_OBB,
   type BodySpawn,
+  type DebrisObstacleBox,
+  type DynamicBodyPatch,
+  type HeroPieceMeta,
+  type M3Stats,
+  type MicroDebrisSpawn,
   type PackedHullLibrary,
   type Quat,
-  SHAPE_OBB,
+  type RebarSegment,
   type SolverStats,
   type Vec3,
 } from '../physics/types.ts';
 import { type SandboxAdapterInfo, SandboxRenderer } from './render.ts';
 
-const MAX_BODIES = 12_288;
+const MAX_BODIES = 16_384;
 const MAX_BONDS = 16_384;
 const FIXED_DT = 1 / 60;
 const FRAME_HISTORY_LIMIT = 600;
@@ -89,6 +104,15 @@ export interface HeroStateResult {
   floatingStandingPieces: number;
 }
 
+export interface BeamSweepSummary {
+  steps: number;
+  fracturedPieces: number;
+  exposedRebar: number;
+  steelSevered: number;
+  glassAffected: number;
+  debrisEmitted: number;
+}
+
 export interface SandboxApi {
   ready: Promise<void>;
   adapter: SandboxAdapterInfo;
@@ -106,6 +130,8 @@ export interface SandboxApi {
   loadHeroBuilding(): Promise<HeroLoadResult>;
   blastHero(x: number, y: number, z: number, radius: number, strength?: number): HeroBlastSummary;
   getHeroState(): Promise<HeroStateResult>;
+  sweepHeroBeam(from: Vec3, to: Vec3, durationSec?: number): Promise<BeamSweepSummary>;
+  getM3Stats(): M3Stats;
   setCamera(eye: [number, number, number], target: [number, number, number]): void;
   setSleepTint(on: boolean): void;
   getStats(): Promise<SolverStats & { fps: number; frameMsHistory: number[] }>;
@@ -154,7 +180,6 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
   const pitchXY = clampedCount > 3000 ? 1.06 : 1.10;
   const pitchZ = clampedCount > 3000 ? 1.02 : 1.06;
 
-  // Define column footprints: single tight column over (0,0) for <=3k; 5-column cluster for 10k.
   const columns: { cx: number; cy: number; r: number }[] =
     clampedCount <= 3000
       ? [{ cx: 0, cy: 0, r: Math.max(3.6, Math.min(6.4, Math.sqrt(clampedCount / 48))) }]
@@ -166,7 +191,6 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
           { cx: 0, cy: -12.2, r: 5.2 },
         ];
 
-  // Collect all (x, y) grid slots per layer across all columns.
   const layerSlots: [number, number][] = [];
   for (const col of columns) {
     const steps = Math.ceil(col.r / pitchXY);
@@ -183,7 +207,6 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
 
   let layer = 0;
   while (spawns.length < clampedCount) {
-    // Rotate slot order per layer deterministically for organic top surface.
     const offset = (layer * 29) % layerSlots.length;
     const baseZ = 0.62 + layer * pitchZ;
 
@@ -203,7 +226,6 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
         const hx = 0.22 + rng() * 0.16;
         const hy = 0.18 + rng() * 0.16;
         const hz = 0.14 + rng() * 0.14;
-        // Clamp bounding radius <= 0.46 m so neighboring cells never overlap on spawn.
         const bound = Math.hypot(hx, hy, hz);
         const s = bound > 0.45 ? 0.45 / bound : 1.0;
         halfExtents = [hx * s, hy * s, hz * s];
@@ -212,7 +234,7 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
       } else {
         const tmpl = hulls.templates[Math.floor(rng() * hullCount)];
         shapeId = tmpl.id;
-        const scale = 0.30 + rng() * 0.14; // uniform scale -> boundingRadius <= 0.45 m
+        const scale = 0.30 + rng() * 0.14;
         halfExtents = [scale, scale, scale];
         const vol = tmpl.unitVolume * scale * scale * scale;
         mass = Math.max(0.08, vol * CONCRETE_DENSITY);
@@ -235,6 +257,53 @@ function generatePileSpawns(count: number, hulls: PackedHullLibrary, seed = 1337
   }
 
   return spawns;
+}
+
+/** Build up to 64 standing building ledge/floor obstacle boxes (4 quadrants per storey = max 60). */
+function buildStandingObstacles(sim: HeroBuildingSim): DebrisObstacleBox[] {
+  const { pieces, storeys, center } = sim.data;
+  const [cx, cy] = center;
+  const boxes: DebrisObstacleBox[] = [];
+
+  for (let s = 0; s < storeys; s++) {
+    // 4 floor quadrants per storey so blast holes let debris drop cleanly through while ledges catch chips.
+    const qMinX = [Infinity, Infinity, Infinity, Infinity];
+    const qMinY = [Infinity, Infinity, Infinity, Infinity];
+    const qMinZ = [Infinity, Infinity, Infinity, Infinity];
+    const qMaxX = [-Infinity, -Infinity, -Infinity, -Infinity];
+    const qMaxY = [-Infinity, -Infinity, -Infinity, -Infinity];
+    const qMaxZ = [-Infinity, -Infinity, -Infinity, -Infinity];
+
+    for (let i = 0; i < pieces.length; i++) {
+      if (sim.standing[i] !== 1) continue;
+      const p = pieces[i];
+      if (p.storey !== s || p.kind !== 'slab') continue;
+      const qx = p.pos[0] >= cx ? 1 : 0;
+      const qy = p.pos[1] >= cy ? 2 : 0;
+      const q = qx | qy;
+      qMinX[q] = Math.min(qMinX[q], p.pos[0] - p.halfExtents[0]);
+      qMinY[q] = Math.min(qMinY[q], p.pos[1] - p.halfExtents[1]);
+      qMinZ[q] = Math.min(qMinZ[q], p.pos[2] - p.halfExtents[2]);
+      qMaxX[q] = Math.max(qMaxX[q], p.pos[0] + p.halfExtents[0]);
+      qMaxY[q] = Math.max(qMaxY[q], p.pos[1] + p.halfExtents[1]);
+      qMaxZ[q] = Math.max(qMaxZ[q], p.pos[2] + p.halfExtents[2]);
+    }
+
+    for (let q = 0; q < 4 && boxes.length < 64; q++) {
+      if (Number.isFinite(qMinX[q])) {
+        boxes.push({
+          minX: qMinX[q],
+          minY: qMinY[q],
+          minZ: qMinZ[q],
+          maxX: qMaxX[q],
+          maxY: qMaxY[q],
+          maxZ: qMaxZ[q],
+        });
+      }
+    }
+  }
+
+  return boxes;
 }
 
 /** Compute exact world-space AABB and lowest point for a body (OBB or Voronoi hull). */
@@ -276,7 +345,6 @@ function computeBodyWorldBounds(
     const ex = Math.abs(r00) * hx + Math.abs(r01) * hy + Math.abs(r02) * hz;
     const ey = Math.abs(r10) * hx + Math.abs(r11) * hy + Math.abs(r12) * hz;
     const ez = Math.abs(r20) * hx + Math.abs(r21) * hy + Math.abs(r22) * hz;
-    // Lowest OBB corner in world space
     const sx = r20 >= 0 ? -hx : hx;
     const sy = r21 >= 0 ? -hy : hy;
     const sz = r22 >= 0 ? -hz : hz;
@@ -456,7 +524,6 @@ class OrbitCameraController {
   update(dt: number): void {
     if (this.keys.size === 0) return;
     const speed = (this.keys.has('shift') ? 2.4 : 1.0) * Math.max(6, this.distance * 0.65) * dt;
-    // Forward direction in XY plane from camera toward target
     const fwdX = -Math.cos(this.yaw);
     const fwdY = -Math.sin(this.yaw);
     const rightX = -fwdY;
@@ -510,6 +577,22 @@ class OrbitCameraController {
   }
 }
 
+interface ActiveBeamSweep {
+  from: Vec3;
+  to: Vec3;
+  durationSec: number;
+  elapsed: number;
+  vantageCenter: Vec3;
+  eyeOrigins: [Vec3, Vec3];
+  steps: number;
+  fracturedPieces: number;
+  startExposedRebar: number;
+  steelSevered: number;
+  startGlassAffected: number;
+  debrisEmitted: number;
+  resolve: (summary: BeamSweepSummary) => void;
+}
+
 // ---------------------------------------------------------------------------
 // Main bootstrap
 // ---------------------------------------------------------------------------
@@ -524,6 +607,7 @@ const hudBodies = document.getElementById('h-bodies') as HTMLElement;
 const hudContacts = document.getElementById('h-contacts') as HTMLElement;
 const hudBonds = document.getElementById('h-bonds') as HTMLElement;
 const hudStress = document.getElementById('h-stress') as HTMLElement;
+const hudM3 = document.getElementById('h-m3') as HTMLElement | null;
 const hudNan = document.getElementById('h-nan') as HTMLElement;
 const hudTint = document.getElementById('h-tint') as HTMLElement;
 const hudStatus = document.getElementById('h-status') as HTMLElement;
@@ -531,6 +615,7 @@ const hudAdapter = document.getElementById('h-adapter') as HTMLElement;
 const btnTint = document.getElementById('btn-tint') as HTMLButtonElement;
 const btnState = document.getElementById('btn-state') as HTMLButtonElement | null;
 const btnHero = document.getElementById('btn-hero') as HTMLButtonElement | null;
+const btnBeam = document.getElementById('btn-beam') as HTMLButtonElement | null;
 
 const errors: string[] = [];
 function pushError(msg: string): void {
@@ -551,7 +636,7 @@ const readyPromise = new Promise<void>((res, rej) => {
 async function boot(): Promise<void> {
   const hulls = buildHullLibrary(12, 42);
   const heightfield = new DeformableHeightfield(DEFAULT_HEIGHTFIELD);
-  const sandboxRenderer = new SandboxRenderer(canvas, MAX_BODIES);
+  const sandboxRenderer = new SandboxRenderer(canvas, MAX_BODIES, DEFAULT_MAX_DEBRIS);
   const camCtrl = new OrbitCameraController(canvas);
 
   const handleResize = () => {
@@ -562,9 +647,13 @@ async function boot(): Promise<void> {
   };
   window.addEventListener('resize', handleResize);
 
-  // Expose early stub so automated test harnesses can await window.__sandbox.ready immediately.
   let solver!: GpuAvbdSolver;
+  let debrisSim!: GpuDebrisSim;
   let heroSim: HeroBuildingSim | null = null;
+  let heroGlass: HeroGlassSystem | null = null;
+  let rebarStore: RebarCageStore | null = null;
+  let thermalBeam: ThermalBeamController | null = null;
+
   let currentMode: 'pile' | 'hero' = 'pile';
   let currentSceneCount = 2000;
   let statusText = 'Initializing...';
@@ -593,14 +682,66 @@ async function boot(): Promise<void> {
   let statsInFlight = false;
   let lastHudStatsPoll = 0;
 
+  // Milestone 3 live state & counters
+  let m3FracturedPieces = 0;
+  let m3SpawnedVoronoiChunks = 0;
+  let m3HeatedSteelSevered = 0;
+  const crushedStoreySet = new Set<number>();
+  let blastSeedSeq = 1;
+  const clingingBeamChunks: Array<{
+    bodyId: number;
+    storey: number;
+    mass: number;
+    halfExtents: Vec3;
+    shapeId: number;
+    flags: number;
+  }> = [];
+
+  // Progressive lower-storey crush-down async readback scheduler
+  let heroDynamicActive = false;
+  let impactCheckCounter = 0;
+  let impactCooldownFrames = 0;
+  let impactReadInFlight = false;
+  let impactIdleChecks = 0;
+
+  // Interactive thermal beam & scripted sweep state
+  let beamKeyHeld = false;
+  let mouseClientX = window.innerWidth * 0.5;
+  let mouseClientY = window.innerHeight * 0.5;
+  let activeSweep: ActiveBeamSweep | null = null;
+
+  canvas.addEventListener('pointermove', (e) => {
+    mouseClientX = e.clientX;
+    mouseClientY = e.clientY;
+  });
+  window.addEventListener('blur', () => {
+    beamKeyHeld = false;
+  });
+
   const raycaster = new THREE.Raycaster();
-  const clickNdc = new THREE.Vector2();
+  const pointerNdc = new THREE.Vector2();
 
   const clearAutoBlastTimer = () => {
     if (autoBlastTimer !== null) {
       window.clearTimeout(autoBlastTimer);
       autoBlastTimer = null;
     }
+  };
+
+  const cancelActiveSweep = () => {
+    if (!activeSweep) return;
+    const sw = activeSweep;
+    activeSweep = null;
+    btnBeam?.classList.remove('active');
+    const gCounts = heroGlass ? heroGlass.getCounts() : { total: 0, intact: 0, cracked: 0, partial: 0, broken: 0 };
+    sw.resolve({
+      steps: sw.steps,
+      fracturedPieces: sw.fracturedPieces,
+      exposedRebar: Math.max(0, (rebarStore?.exposedCount ?? 0) - sw.startExposedRebar),
+      steelSevered: sw.steelSevered,
+      glassAffected: Math.max(0, gCounts.total - gCounts.intact - sw.startGlassAffected),
+      debrisEmitted: sw.debrisEmitted,
+    });
   };
 
   const setStatus = (text: string) => {
@@ -613,6 +754,29 @@ async function boot(): Promise<void> {
     hudTint.className = on ? 'val warn' : 'val';
     btnTint.classList.toggle('active', on);
     btnState?.classList.toggle('active', on);
+  };
+
+  const getM3Stats = (): M3Stats => {
+    const gCounts = heroGlass
+      ? heroGlass.getCounts()
+      : { total: 0, intact: 0, cracked: 0, partial: 0, broken: 0 };
+    const dStats = debrisSim
+      ? debrisSim.getStats()
+      : { capacity: DEFAULT_MAX_DEBRIS, emittedTotal: 0, activeEstimate: 0, gpuDebrisMs: 0 };
+    return {
+      fracturedPieces: m3FracturedPieces,
+      spawnedVoronoiChunks: m3SpawnedVoronoiChunks,
+      exposedRebarCount: rebarStore?.exposedCount ?? 0,
+      glassTotal: gCounts.total,
+      glassIntact: gCounts.intact,
+      glassCracked: gCounts.cracked,
+      glassPartial: gCounts.partial,
+      glassBroken: gCounts.broken,
+      debrisActive: dStats.activeEstimate,
+      heatedSteelSevered: m3HeatedSteelSevered,
+      crushedLowerStoreys: crushedStoreySet.size,
+      thermalScarsActive: thermalBeam?.scars.length ?? 0,
+    };
   };
 
   const updateHudDom = () => {
@@ -628,22 +792,233 @@ async function boot(): Promise<void> {
     const yldB = cachedStats.yieldedBondCount ?? 0;
     hudBonds.textContent = `${actB.toLocaleString()} / ${brkB.toLocaleString()} / ${yldB.toLocaleString()}`;
     hudStress.textContent = lastStressText;
+    if (hudM3) {
+      const m3 = getM3Stats();
+      hudM3.textContent = `${m3.fracturedPieces} / ${m3.exposedRebarCount} / ${m3.glassIntact}:${m3.glassCracked}:${m3.glassPartial}:${m3.glassBroken} / ${m3.debrisActive.toLocaleString()}`;
+    }
     hudNan.textContent = String(cachedStats.nanCount);
     hudNan.className = cachedStats.nanCount === 0 ? 'val ok' : 'val bad';
     hudStatus.textContent = statusText;
   };
 
+  const emitDebris = (spawns: MicroDebrisSpawn[]) => {
+    if (!debrisSim || spawns.length === 0) return;
+    debrisSim.emit(spawns);
+    const stats = debrisSim.getStats();
+    sandboxRenderer.setDebrisCount(Math.min(stats.emittedTotal, debrisSim.maxDebris));
+  };
+
+  const spawnVoronoiChunks = (chunks: BodySpawn[]): number => {
+    if (chunks.length === 0) return 0;
+    const room = Math.max(0, solver.maxBodies - solver.bodyCount);
+    if (room === 0) return 0;
+    const slice = chunks.length <= room ? chunks : chunks.slice(0, room);
+    solver.addBodies(slice);
+    sandboxRenderer.setBodyCount(solver.bodyCount);
+    m3SpawnedVoronoiChunks += slice.length;
+    return slice.length;
+  };
+
+  /** Ensure every Voronoi sub-chunk of a detached/blasted/crushed piece is dynamic (never floating static!). */
+  const forceChunksDynamic = (
+    chunks: BodySpawn[],
+    piece: HeroPieceMeta,
+    impactCenter: Vec3,
+    mode: 'blast' | 'impact',
+  ): BodySpawn[] => {
+    const fallbackMass = Math.max(0.08, piece.dynamicMass / Math.max(1, chunks.length));
+    return chunks.map((c) => {
+      const wasStatic = c.mass <= 0 || ((c.flags ?? 0) & BodyFlag.Static) !== 0;
+      const flags = ((c.flags ?? 0) & ~(BodyFlag.Static | BodyFlag.Sleeping)) >>> 0;
+      if (!wasStatic) {
+        return { ...c, flags };
+      }
+      const dx = c.pos[0] - impactCenter[0];
+      const dy = c.pos[1] - impactCenter[1];
+      const dz = c.pos[2] - impactCenter[2];
+      const dLen = Math.hypot(dx, dy, dz) || 1;
+      const vel: Vec3 =
+        mode === 'blast'
+          ? [(dx / dLen) * 5.2, (dy / dLen) * 5.2, (dz / dLen) * 3.0 + 1.2]
+          : [(dx / dLen) * 2.2, (dy / dLen) * 2.2, -2.4];
+      return {
+        ...c,
+        mass: fallbackMass,
+        vel: c.vel && Math.hypot(c.vel[0], c.vel[1], c.vel[2]) > 0.1 ? c.vel : vel,
+        flags,
+      };
+    });
+  };
+
+  /** Convert any clinging static beam sub-chunks whose host storey has collapsed to dynamic bodies. */
+  const releaseCollapsedBeamChunks = (): void => {
+    if (!heroSim || clingingBeamChunks.length === 0) return;
+    const standingByStorey = heroSim.getStandingByStorey();
+    const patches: DynamicBodyPatch[] = [];
+    for (let i = clingingBeamChunks.length - 1; i >= 0; i--) {
+      const ch = clingingBeamChunks[i];
+      if (ch.storey < 0 || ch.storey >= standingByStorey.length || standingByStorey[ch.storey] === 0) {
+        patches.push({
+          index: ch.bodyId,
+          mass: ch.mass,
+          halfExtents: ch.halfExtents,
+          shapeId: ch.shapeId,
+          vel: [0, 0, -1.6],
+          angVel: [0.4, -0.3, 0.2],
+          flags: (ch.flags & ~(BodyFlag.Static | BodyFlag.Sleeping)) >>> 0,
+        });
+        clingingBeamChunks.splice(i, 1);
+      }
+    }
+    if (patches.length > 0) {
+      solver.setBodiesDynamic(patches);
+    }
+  };
+
+  let lastRebarSyncKey = -1;
+
+  /** Sync only rebar segments anchored to still-standing storeys (or sheared top rim directly above them). */
+  const syncVisibleRebar = (): void => {
+    if (!rebarStore || !heroSim) return;
+    const standingByStorey = heroSim.getStandingByStorey();
+    let standingMask = 0;
+    for (let s = 0; s < standingByStorey.length && s < 24; s++) {
+      if (standingByStorey[s] === 1) standingMask |= 1 << s;
+    }
+    const syncKey = rebarStore.version * 65536 + (standingMask & 0xffff);
+    if (syncKey === lastRebarSyncKey) return;
+    lastRebarSyncKey = syncKey;
+
+    const allExposed = rebarStore.getExposedSegments();
+    if (allExposed.length === 0 || standingMask === 0) {
+      sandboxRenderer.syncRebar([], syncKey);
+      return;
+    }
+    const { pieces } = heroSim.data;
+    const visible: RebarSegment[] = [];
+    for (let i = 0; i < allExposed.length; i++) {
+      const seg = allExposed[i];
+      const host = pieces[seg.hostBodyId];
+      if (!host) continue;
+      const st = host.storey;
+      const onStanding = st >= 0 && st < standingByStorey.length && standingByStorey[st] === 1;
+      const onShearedRim = st > 0 && st - 1 < standingByStorey.length && standingByStorey[st - 1] === 1;
+      if (onStanding || onShearedRim) {
+        visible.push(seg);
+      }
+    }
+    sandboxRenderer.syncRebar(visible, syncKey);
+  };
+
+  const applyThermalBeamResult = (res: ThermalBeamResult): void => {
+    if (!heroSim || !heroGlass || !rebarStore) return;
+
+    if (res.heatUpdates.length > 0) {
+      solver.setBodyHeat(res.heatUpdates);
+    }
+
+    if (res.fractured.length > 0) {
+      const toPark: number[] = [];
+      for (const f of res.fractured) {
+        toPark.push(f.originalBodyId);
+        m3FracturedPieces++;
+        const hostPiece = heroSim.data.pieces[f.originalBodyId];
+        const fallbackMass = Math.max(
+          0.08,
+          (hostPiece?.dynamicMass ?? 1.0) / Math.max(1, f.chunks.length),
+        );
+        const startId = solver.bodyCount;
+        const added = spawnVoronoiChunks(f.chunks);
+        for (let k = 0; k < added; k++) {
+          const ch = f.chunks[k];
+          if (ch.mass <= 0 || ((ch.flags ?? 0) & BodyFlag.Static) !== 0) {
+            clingingBeamChunks.push({
+              bodyId: startId + k,
+              storey: hostPiece?.storey ?? 0,
+              mass: fallbackMass,
+              halfExtents: ch.halfExtents,
+              shapeId: ch.shapeId ?? SHAPE_OBB,
+              flags: ch.flags ?? BodyFlag.Concrete,
+            });
+          }
+        }
+      }
+      if (toPark.length > 0) {
+        solver.parkBodies(toPark);
+      }
+      heroDynamicActive = true;
+      impactIdleChecks = 0;
+    }
+
+    if (res.damage) {
+      if (res.damage.brokenBondIds.length > 0) {
+        solver.breakBonds(res.damage.brokenBondIds);
+      }
+      if (res.damage.dynamicPatches.length > 0) {
+        solver.setBodiesDynamic(res.damage.dynamicPatches);
+        heroDynamicActive = true;
+        impactIdleChecks = 0;
+      }
+      solver.wakeBox(res.damage.wakeVolume);
+      releaseCollapsedBeamChunks();
+
+      const stressed = heroSim.getStressedStoreys(0.52);
+      if (stressed.size > 0) {
+        const distDebris = heroGlass.applyFrameDistortion(stressed, 0.55);
+        if (distDebris.length > 0) {
+          for (const d of distDebris) res.debris.push(d);
+        }
+      }
+      debrisSim.setObstacles(buildStandingObstacles(heroSim));
+      if (res.damage.stressSolveMs > 0) {
+        lastStressText = `${res.damage.stressSolveMs.toFixed(1)} ms (${res.damage.failedElementsCount} fail / ${res.damage.detachedCount} det)`;
+      }
+    }
+
+    if (res.steelSevered) {
+      m3HeatedSteelSevered++;
+      heroDynamicActive = true;
+      impactIdleChecks = 0;
+    }
+
+    if (res.debris.length > 0) {
+      emitDebris(res.debris);
+    }
+  };
+
   const spawnPile = (count: number) => {
     clearAutoBlastTimer();
+    cancelActiveSweep();
     heroSim = null;
+    heroGlass = null;
+    rebarStore = null;
+    thermalBeam = null;
+    heroDynamicActive = false;
+    impactIdleChecks = 0;
+    m3FracturedPieces = 0;
+    m3SpawnedVoronoiChunks = 0;
+    m3HeatedSteelSevered = 0;
+    crushedStoreySet.clear();
+    clingingBeamChunks.length = 0;
+    impactCooldownFrames = 0;
+
     currentMode = 'pile';
     currentSceneCount = count;
     lastStressText = '--';
     btnHero?.classList.remove('active');
+    btnBeam?.classList.remove('active');
 
     heightfield.reset();
     solver.uploadHeightfield(heightfield);
     sandboxRenderer.syncHeightfield(heightfield);
+
+    debrisSim.reset();
+    sandboxRenderer.setDebrisCount(0);
+    sandboxRenderer.clearGlass();
+    sandboxRenderer.clearRebar();
+    lastRebarSyncKey = -1;
+    sandboxRenderer.syncThermalScars([]);
+    sandboxRenderer.updateThermalBeam(false, null, null, 0);
 
     const spawns = generatePileSpawns(count, hulls, 1337);
     solver.reset(spawns);
@@ -660,8 +1035,10 @@ async function boot(): Promise<void> {
 
   const loadHeroBuilding = async (): Promise<HeroLoadResult> => {
     clearAutoBlastTimer();
+    cancelActiveSweep();
     currentMode = 'hero';
     btnHero?.classList.add('active');
+    btnBeam?.classList.remove('active');
 
     heightfield.reset();
     solver.uploadHeightfield(heightfield);
@@ -669,10 +1046,32 @@ async function boot(): Promise<void> {
 
     const data = buildHeroBuilding();
     heroSim = new HeroBuildingSim(data);
+    rebarStore = new RebarCageStore(data.pieces, 3031);
+    heroGlass = new HeroGlassSystem(data, 2026);
+    thermalBeam = new ThermalBeamController(data.bodies.length, 7771);
+
+    m3FracturedPieces = 0;
+    m3SpawnedVoronoiChunks = 0;
+    m3HeatedSteelSevered = 0;
+    crushedStoreySet.clear();
+    clingingBeamChunks.length = 0;
+    impactCooldownFrames = 0;
+    heroDynamicActive = false;
+    impactCheckCounter = 0;
+    impactIdleChecks = 0;
 
     solver.reset(data.bodies);
     solver.setBonds(data.bonds);
     sandboxRenderer.setBodyCount(solver.bodyCount);
+
+    debrisSim.reset();
+    debrisSim.setObstacles(buildStandingObstacles(heroSim));
+    sandboxRenderer.setDebrisCount(0);
+    sandboxRenderer.syncGlass(heroGlass.panes, heroGlass.version);
+    lastRebarSyncKey = -1;
+    syncVisibleRebar();
+    sandboxRenderer.syncThermalScars([]);
+    sandboxRenderer.updateThermalBeam(false, null, null, 0);
 
     camCtrl.setPose([62, -68, 40], [0, 0, 27]);
     sandboxRenderer.render(camCtrl.camera);
@@ -684,7 +1083,7 @@ async function boot(): Promise<void> {
 
     cachedStats = await solver.readStats();
     setStatus(
-      `Hero ${data.storeys}F loaded: ${data.bodies.length.toLocaleString()} pcs · ${data.bonds.length.toLocaleString()} bonds · ${data.totalMass.toFixed(0)}t`,
+      `Hero ${data.storeys}F loaded: ${data.bodies.length.toLocaleString()} pcs · ${data.bonds.length.toLocaleString()} bonds · ${heroGlass.panes.length} glass · ${rebarStore.totalCount} rebar`,
     );
     updateHudDom();
 
@@ -699,7 +1098,7 @@ async function boot(): Promise<void> {
   };
 
   const blastHero = (x: number, y: number, z: number, radius: number, strength = 22): HeroBlastSummary => {
-    if (!heroSim) {
+    if (!heroSim || !heroGlass || !rebarStore) {
       return {
         removedCount: 0,
         stressSolveMs: 0,
@@ -710,7 +1109,7 @@ async function boot(): Promise<void> {
       };
     }
 
-    // Apply radial blast impulse to any already-dynamic debris first (static pieces are ignored by GPU shader).
+    // Apply radial blast impulse to any already-dynamic debris first.
     solver.applyBlast({
       center: [x, y, z],
       radius,
@@ -719,18 +1118,109 @@ async function boot(): Promise<void> {
     });
 
     const res: HeroDamageResult = heroSim.applyBlast([x, y, z], radius, strength);
-    if (res.brokenBondIds.length > 0) {
-      solver.breakBonds(res.brokenBondIds);
+    const allBrokenBonds = [...res.brokenBondIds];
+    const allDebris: MicroDebrisSpawn[] = [];
+
+    // Milestone 3: Voronoi sub-fracture directly blasted concrete/facade/core/partition pieces!
+    // Leave detached upper-tower island pieces intact so their live GPU bonds tear realistically on impact.
+    const blastFracRadius = radius * 1.15;
+    const fracCandidates: { pid: number; dist2: number }[] = [];
+    for (const patch of res.dynamicPatches) {
+      const pid = patch.index;
+      if (heroSim.fractured[pid] === 1) continue;
+      const piece = heroSim.data.pieces[pid];
+      if (!canFracturePiece(piece)) continue;
+      const dx = piece.pos[0] - x;
+      const dy = piece.pos[1] - y;
+      const dz = piece.pos[2] - z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 <= blastFracRadius * blastFracRadius) {
+        fracCandidates.push({ pid, dist2: d2 });
+      }
     }
-    if (res.dynamicPatches.length > 0) {
-      solver.setBodiesDynamic(res.dynamicPatches);
+    fracCandidates.sort((a, b) => a.dist2 - b.dist2);
+
+    const MAX_BLAST_FRACTURE_PIECES = 28;
+    const parkedSet = new Set<number>();
+    const parkedList: number[] = [];
+    const voronoiChunks: BodySpawn[] = [];
+
+    blastSeedSeq++;
+    const chosenCount = Math.min(fracCandidates.length, MAX_BLAST_FRACTURE_PIECES);
+    for (let k = 0; k < chosenCount; k++) {
+      const pid = fracCandidates[k].pid;
+      const piece = heroSim.data.pieces[pid];
+      const fracRes = fracturePiece(piece, {
+        impactCenter: [x, y, z],
+        impactRadius: radius * 1.25,
+        strength,
+        hullCount: hulls.templates.length,
+        seed: (blastSeedSeq * 7919 + pid * 131) >>> 0,
+        rebar: rebarStore,
+        mode: 'blast',
+      });
+
+      const extraBroken = heroSim.markPieceFractured(pid, false);
+      for (const bid of extraBroken) allBrokenBonds.push(bid);
+
+      parkedSet.add(pid);
+      parkedList.push(pid);
+      m3FracturedPieces++;
+      const dynChunks = forceChunksDynamic(fracRes.chunks, piece, [x, y, z], 'blast');
+      for (const c of dynChunks) voronoiChunks.push(c);
+      for (const d of fracRes.debris) allDebris.push(d);
+    }
+
+    if (allBrokenBonds.length > 0) {
+      solver.breakBonds(allBrokenBonds);
+    }
+    if (parkedList.length > 0) {
+      solver.parkBodies(parkedList);
+    }
+
+    const remainingPatches =
+      parkedSet.size > 0
+        ? res.dynamicPatches.filter((p) => !parkedSet.has(p.index))
+        : res.dynamicPatches;
+    if (remainingPatches.length > 0) {
+      solver.setBodiesDynamic(remainingPatches);
+    }
+    if (voronoiChunks.length > 0) {
+      spawnVoronoiChunks(voronoiChunks);
     }
     solver.wakeBox(res.wakeVolume);
+    releaseCollapsedBeamChunks();
+
+    // 3-Stage Glass shock + host destruction + frame distortion
+    const shockDebris = heroGlass.applyBlastShock([x, y, z], radius, strength);
+    for (const d of shockDebris) allDebris.push(d);
+
+    const releasedIds = res.dynamicPatches.map((p) => p.index);
+    if (releasedIds.length > 0) {
+      const hostDebris = heroGlass.applyHostDestroyed(releasedIds);
+      for (const d of hostDebris) allDebris.push(d);
+    }
+
+    const stressedStoreys = heroSim.getStressedStoreys(0.50);
+    if (stressedStoreys.size > 0) {
+      const distortDebris = heroGlass.applyFrameDistortion(stressedStoreys, 0.72);
+      for (const d of distortDebris) allDebris.push(d);
+    }
+
+    emitDebris(allDebris);
+    debrisSim.setObstacles(buildStandingObstacles(heroSim));
+    sandboxRenderer.syncGlass(heroGlass.panes, heroGlass.version);
+    syncVisibleRebar();
+
+    if (res.dynamicPatches.length > 0 || parkedList.length > 0) {
+      heroDynamicActive = true;
+      impactIdleChecks = 0;
+    }
 
     const stressSolveMs = Number(res.stressSolveMs.toFixed(2));
     lastStressText = `${stressSolveMs.toFixed(1)} ms (${res.failedElementsCount} fail / ${res.detachedCount} det)`;
     setStatus(
-      `Hero blast (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)}) r=${radius}m · ${res.removedCount} blast, ${res.failedElementsCount} fail, ${res.detachedCount} detached, ${res.brokenBondIds.length} bonds (${stressSolveMs.toFixed(1)} ms)`,
+      `Hero blast (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)}) r=${radius}m · ${res.removedCount} blast, ${parkedList.length} frac, ${res.detachedCount} det, ${allDebris.length} debris (${stressSolveMs.toFixed(1)} ms)`,
     );
     updateHudDom();
 
@@ -740,8 +1230,359 @@ async function boot(): Promise<void> {
       failedElementsCount: res.failedElementsCount,
       yieldingElementsCount: res.yieldingElementsCount,
       detachedCount: res.detachedCount,
-      brokenBondsCount: res.brokenBondIds.length,
+      brokenBondsCount: allBrokenBonds.length,
     };
+  };
+
+  /** Async progressive lower-storey crush-down tick (~every 8 frames during active collapse). */
+  const scheduleImpactOverloadCheck = (): void => {
+    if (!heroSim || !heroGlass || !rebarStore || !heroDynamicActive || impactReadInFlight) return;
+    if (impactCooldownFrames > 0) {
+      impactCooldownFrames--;
+      return;
+    }
+    impactCheckCounter++;
+    if (impactCheckCounter < 8) return;
+    impactCheckCounter = 0;
+
+    const standingByStorey = heroSim.getStandingByStorey();
+    let anyStanding = false;
+    for (let s = 0; s < standingByStorey.length; s++) {
+      if (standingByStorey[s] === 1) {
+        anyStanding = true;
+        break;
+      }
+    }
+    if (!anyStanding) {
+      heroDynamicActive = false;
+      return;
+    }
+
+    const simRef = heroSim;
+    const glassRef = heroGlass;
+    const rebarRef = rebarStore;
+    const readCount = Math.min(solver.bodyCount, simRef.data.bodies.length + 2048);
+    if (readCount <= 0) return;
+
+    impactReadInFlight = true;
+    solver
+      .readBodies(readCount)
+      .then((bodiesData) => {
+        if (heroSim !== simRef || heroGlass !== glassRef || rebarStore !== rebarRef) return;
+        const currentStanding = simRef.getStandingByStorey();
+        const halfFootprint = Math.max(simRef.data.footprint[0], simRef.data.footprint[1]) * 0.5;
+        const nBodies = Math.floor(bodiesData.length / BODY_STRIDE_FLOATS);
+
+        const loads = computeDownwardImpactLoads(
+          bodiesData,
+          nBodies,
+          simRef.data.storeys,
+          simRef.data.storeyHeight,
+          halfFootprint,
+          currentStanding,
+        );
+
+        if (loads.length === 0) {
+          impactIdleChecks++;
+          if (impactIdleChecks >= 24) {
+            heroDynamicActive = false;
+          }
+          return;
+        }
+
+        impactIdleChecks = 0;
+        const { damage, crushedStoreys } = simRef.applyImpactOverload(loads);
+        if (!damage) return;
+
+        for (const s of crushedStoreys) {
+          crushedStoreySet.add(s);
+        }
+
+        // Peak impact center for slab Voronoi chipping
+        let peakLoad = loads[0];
+        for (let i = 1; i < loads.length; i++) {
+          if (loads[i].forceKN > peakLoad.forceKN) peakLoad = loads[i];
+        }
+        const impactZ = (peakLoad.storey + 1) * simRef.data.storeyHeight;
+        const impactCenter: Vec3 = [peakLoad.x, peakLoad.y, impactZ];
+
+        const allBrokenBonds = [...damage.brokenBondIds];
+        const parkedSet = new Set<number>();
+        const parkedList: number[] = [];
+        const voronoiChunks: BodySpawn[] = [];
+        const crushDebris: MicroDebrisSpawn[] = [];
+
+        // Voronoi-fracture up to 10 concrete slabs/core-walls/facades from the crushed storeys
+        const crushedSet = new Set<number>(crushedStoreys);
+        const fracTargets: number[] = [];
+        for (const patch of damage.dynamicPatches) {
+          const pid = patch.index;
+          if (simRef.fractured[pid] === 1) continue;
+          const p = simRef.data.pieces[pid];
+          if (!canFracturePiece(p)) continue;
+          if (crushedSet.size === 0 || crushedSet.has(p.storey)) {
+            if (p.kind === 'slab' || p.kind === 'core-wall' || p.kind === 'facade') {
+              fracTargets.push(pid);
+              if (fracTargets.length >= 10) break;
+            }
+          }
+        }
+
+        blastSeedSeq++;
+        for (const pid of fracTargets) {
+          const p = simRef.data.pieces[pid];
+          const fracRes = fracturePiece(p, {
+            impactCenter,
+            impactDir: [0, 0, -1],
+            impactRadius: 8.0,
+            strength: 16,
+            hullCount: hulls.templates.length,
+            seed: (blastSeedSeq * 6151 + pid * 197) >>> 0,
+            rebar: rebarRef,
+            mode: 'impact',
+          });
+          const extraBroken = simRef.markPieceFractured(pid, false);
+          for (const bid of extraBroken) allBrokenBonds.push(bid);
+          parkedSet.add(pid);
+          parkedList.push(pid);
+          m3FracturedPieces++;
+          const dynChunks = forceChunksDynamic(fracRes.chunks, p, impactCenter, 'impact');
+          for (const c of dynChunks) voronoiChunks.push(c);
+          for (const d of fracRes.debris) crushDebris.push(d);
+        }
+
+        if (allBrokenBonds.length > 0) {
+          solver.breakBonds(allBrokenBonds);
+        }
+        if (parkedList.length > 0) {
+          solver.parkBodies(parkedList);
+        }
+        const remainingPatches =
+          parkedSet.size > 0
+            ? damage.dynamicPatches.filter((p) => !parkedSet.has(p.index))
+            : damage.dynamicPatches;
+        if (remainingPatches.length > 0) {
+          solver.setBodiesDynamic(remainingPatches);
+        }
+        if (voronoiChunks.length > 0) {
+          spawnVoronoiChunks(voronoiChunks);
+        }
+        solver.wakeBox(damage.wakeVolume);
+        releaseCollapsedBeamChunks();
+
+        // Shatter glass hosted on crushed storeys & spiderweb stressed storeys below
+        const releasedIds = damage.dynamicPatches.map((p) => p.index);
+        if (releasedIds.length > 0) {
+          const gHost = glassRef.applyHostDestroyed(releasedIds, [0, 0, -1]);
+          for (const d of gHost) crushDebris.push(d);
+        }
+        const stressed = simRef.getStressedStoreys(0.45);
+        if (stressed.size > 0) {
+          const gDist = glassRef.applyFrameDistortion(stressed, 0.78);
+          for (const d of gDist) crushDebris.push(d);
+        }
+
+        emitDebris(crushDebris);
+        debrisSim.setObstacles(buildStandingObstacles(simRef));
+        sandboxRenderer.syncGlass(glassRef.panes, glassRef.version);
+        syncVisibleRebar();
+        impactCooldownFrames = 24; // ~0.40s realistic floor-to-floor crush cadence
+
+        lastStressText = `CRUSH F${crushedStoreys.join(',')} (${damage.stressSolveMs.toFixed(1)} ms)`;
+        setStatus(
+          `Lower-storey crush-down: F${crushedStoreys.join(',')} overloaded (${peakLoad.forceKN.toFixed(0)} kN) · +${damage.detachedCount} released`,
+        );
+      })
+      .catch((err: unknown) => pushError(`impactOverload: ${String(err)}`))
+      .finally(() => {
+        impactReadInFlight = false;
+      });
+  };
+
+  /** Scripted world-space thermal beam sweep (used by hotkey 9 and window.__sandbox.sweepHeroBeam). */
+  const sweepHeroBeam = async (
+    from: Vec3,
+    to: Vec3,
+    durationSec = 2.8,
+  ): Promise<BeamSweepSummary> => {
+    if (!heroSim || !heroGlass || !rebarStore || !thermalBeam) {
+      await loadHeroBuilding();
+    }
+    cancelActiveSweep();
+
+    const safeDur = Math.max(0.1, durationSec);
+    const midX = (from[0] + to[0]) * 0.5;
+    const midY = (from[1] + to[1]) * 0.5;
+    const midZ = (from[2] + to[2]) * 0.5;
+
+    const cx = heroSim?.data.center[0] ?? 0;
+    const cy = heroSim?.data.center[1] ?? 0;
+    let outX = midX - cx;
+    let outY = midY - cy;
+    const outLen = Math.hypot(outX, outY);
+    if (outLen > 0.5) {
+      outX /= outLen;
+      outY /= outLen;
+    } else {
+      outX = 0;
+      outY = -1;
+    }
+
+    const vantageCenter: Vec3 = [midX + outX * 26, midY + outY * 26, midZ + 1.5];
+    // Horizontal eye separation perpendicular to beam axis
+    const rightX = -outY;
+    const rightY = outX;
+    const eyeHalfSep = 0.34;
+    const eyeOrigins: [Vec3, Vec3] = [
+      [vantageCenter[0] - rightX * eyeHalfSep, vantageCenter[1] - rightY * eyeHalfSep, vantageCenter[2]],
+      [vantageCenter[0] + rightX * eyeHalfSep, vantageCenter[1] + rightY * eyeHalfSep, vantageCenter[2]],
+    ];
+
+    const gStart = heroGlass!.getCounts();
+    btnBeam?.classList.add('active');
+    setStatus(`Thermal beam sweep active (${safeDur.toFixed(1)}s)...`);
+
+    return new Promise<BeamSweepSummary>((resolve) => {
+      activeSweep = {
+        from: [from[0], from[1], from[2]],
+        to: [to[0], to[1], to[2]],
+        durationSec: safeDur,
+        elapsed: 0,
+        vantageCenter,
+        eyeOrigins,
+        steps: 0,
+        fracturedPieces: 0,
+        startExposedRebar: rebarStore!.exposedCount,
+        steelSevered: 0,
+        startGlassAffected: gStart.total - gStart.intact,
+        debrisEmitted: 0,
+        resolve,
+      };
+    });
+  };
+
+  /** Step active scripted beam sweep OR live hold-F mouse beam, or cool scars/steel when idle. */
+  const stepThermalBeamFrame = (dt: number): void => {
+    if (!heroSim || !heroGlass || !rebarStore || !thermalBeam) {
+      sandboxRenderer.updateThermalBeam(false, null, null, dt);
+      return;
+    }
+
+    if (activeSweep) {
+      const sw = activeSweep;
+      sw.elapsed += dt;
+      const u = Math.max(0, Math.min(1, sw.elapsed / sw.durationSec));
+      const tx = sw.from[0] + (sw.to[0] - sw.from[0]) * u;
+      const ty = sw.from[1] + (sw.to[1] - sw.from[1]) * u;
+      const tz = sw.from[2] + (sw.to[2] - sw.from[2]) * u;
+
+      const dx = tx - sw.vantageCenter[0];
+      const dy = ty - sw.vantageCenter[1];
+      const dz = tz - sw.vantageCenter[2];
+      const dLen = Math.hypot(dx, dy, dz) || 1;
+      const dir: Vec3 = [dx / dLen, dy / dLen, dz / dLen];
+
+      const res = thermalBeam.stepBeam({
+        origin: sw.vantageCenter,
+        dir,
+        dt,
+        maxDist: 160,
+        sim: heroSim,
+        glass: heroGlass,
+        rebar: rebarStore,
+        heightfield,
+        hullCount: hulls.templates.length,
+      });
+
+      applyThermalBeamResult(res);
+      sw.steps++;
+      sw.fracturedPieces += res.fractured.length;
+      if (res.steelSevered) sw.steelSevered++;
+      sw.debrisEmitted += res.debris.length;
+
+      const beamHit: Vec3 = res.hitPoint ?? [tx, ty, tz];
+      sandboxRenderer.updateThermalBeam(true, sw.eyeOrigins, beamHit, dt);
+
+      if (sw.elapsed >= sw.durationSec) {
+        activeSweep = null;
+        btnBeam?.classList.remove('active');
+        const gEnd = heroGlass.getCounts();
+        const summary: BeamSweepSummary = {
+          steps: sw.steps,
+          fracturedPieces: sw.fracturedPieces,
+          exposedRebar: Math.max(0, rebarStore.exposedCount - sw.startExposedRebar),
+          steelSevered: sw.steelSevered,
+          glassAffected: Math.max(0, gEnd.total - gEnd.intact - sw.startGlassAffected),
+          debrisEmitted: sw.debrisEmitted,
+        };
+        setStatus(
+          `Beam sweep done: ${summary.fracturedPieces} frac · ${summary.exposedRebar} rebar · ${summary.steelSevered} steel cut · ${summary.glassAffected} glass · ${summary.debrisEmitted} debris`,
+        );
+        sw.resolve(summary);
+      }
+      return;
+    }
+
+    if (beamKeyHeld) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        pointerNdc.x = ((mouseClientX - rect.left) / rect.width) * 2 - 1;
+        pointerNdc.y = -((mouseClientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointerNdc, camCtrl.camera);
+
+        const orig = raycaster.ray.origin;
+        const dirV = raycaster.ray.direction;
+        const origin: Vec3 = [orig.x, orig.y, orig.z];
+        const dir: Vec3 = [dirV.x, dirV.y, dirV.z];
+
+        const res = thermalBeam.stepBeam({
+          origin,
+          dir,
+          dt,
+          maxDist: 220,
+          sim: heroSim,
+          glass: heroGlass,
+          rebar: rebarStore,
+          heightfield,
+          hullCount: hulls.templates.length,
+        });
+        applyThermalBeamResult(res);
+
+        // Compute twin eye origins offset slightly below & left/right of the camera for cinematic beams.
+        const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camCtrl.camera.quaternion);
+        const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(camCtrl.camera.quaternion);
+        const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camCtrl.camera.quaternion);
+        const baseEye = camCtrl.camera.position
+          .clone()
+          .addScaledVector(camFwd, 1.2)
+          .addScaledVector(camUp, -0.55);
+        const eyeL = baseEye.clone().addScaledVector(camRight, -0.45);
+        const eyeR = baseEye.clone().addScaledVector(camRight, 0.45);
+        const hitPt: Vec3 = res.hitPoint ?? [
+          origin[0] + dir[0] * 120,
+          origin[1] + dir[1] * 120,
+          origin[2] + dir[2] * 120,
+        ];
+
+        sandboxRenderer.updateThermalBeam(
+          true,
+          [
+            [eyeL.x, eyeL.y, eyeL.z],
+            [eyeR.x, eyeR.y, eyeR.z],
+          ],
+          hitPt,
+          dt,
+        );
+        return;
+      }
+    }
+
+    // Beam idle: cool active scars and glowing steel smoothly.
+    const coolUpdates = thermalBeam.cool(dt);
+    if (coolUpdates.length > 0) {
+      solver.setBodyHeat(coolUpdates);
+    }
+    sandboxRenderer.updateThermalBeam(false, null, null, dt);
   };
 
   const getHeroState = async (): Promise<HeroStateResult> => {
@@ -776,7 +1617,6 @@ async function boot(): Promise<void> {
     solver.uploadHeightfield(heightfield);
     sandboxRenderer.syncHeightfield(heightfield);
 
-    // Wake entire vertical column above and around the crater rim so 0 sleeping chunks float.
     solver.wakeBox({
       minX: res.dirtyBounds[0] - 2.0,
       minY: res.dirtyBounds[1] - 2.0,
@@ -805,6 +1645,24 @@ async function boot(): Promise<void> {
       sandboxRenderer.setBodyCount(solver.bodyCount);
     }
 
+    // Emit dark asphalt gravel micro-chips from the crater lip
+    const rng = createRng(9901 + Math.round(x * 31 + y * 57 + radius * 13));
+    const gravel: MicroDebrisSpawn[] = [];
+    for (let i = 0; i < 64; i++) {
+      const ang = rng() * Math.PI * 2;
+      const rr = rng() * radius * 0.85;
+      const spd = 4 + rng() * 9;
+      gravel.push({
+        pos: [x + Math.cos(ang) * rr, y + Math.sin(ang) * rr, 0.15 + rng() * 0.4],
+        vel: [Math.cos(ang) * spd * 0.6, Math.sin(ang) * spd * 0.6, 4 + rng() * 8],
+        size: 0.05 + rng() * 0.08,
+        kind: DebrisKind.AsphaltGravel,
+        color: [0.16, 0.16, 0.17],
+        life: 32,
+      });
+    }
+    emitDebris(gravel);
+
     setStatus(
       `Crater carved at (${x.toFixed(1)}, ${y.toFixed(1)}) r=${radius}m d=${depth}m · minZ=${res.minZ.toFixed(2)}m · +${slabList.length} asphalt slabs`,
     );
@@ -818,13 +1676,17 @@ async function boot(): Promise<void> {
   const triggerCornerBlast = async () => {
     if (!heroSim) await loadHeroBuilding();
     blastHero(9, 9, 4.5, 8.5, 22);
-    // Subtle ground crater beneath the blasted corner so the toppling wing drops into broken tarmac.
     carveCrater(9, 9, 5.2, 1.3);
   };
 
   const triggerMidBlast = async () => {
     if (!heroSim) await loadHeroBuilding();
     blastHero(0, 0, 25, 12, 26);
+  };
+
+  const triggerBeamSweep = async () => {
+    if (!heroSim) await loadHeroBuilding();
+    await sweepHeroBeam([-9.5, -9.2, 16.5], [9.5, -9.2, 23.0], 2.8);
   };
 
   const blast = (x: number, y: number, z: number, radius: number, strength: number) => {
@@ -843,9 +1705,9 @@ async function boot(): Promise<void> {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    clickNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    clickNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-    raycaster.setFromCamera(clickNdc, camCtrl.camera);
+    pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointerNdc, camCtrl.camera);
 
     const orig = raycaster.ray.origin;
     const dir = raycaster.ray.direction;
@@ -885,7 +1747,6 @@ async function boot(): Promise<void> {
       return;
     }
 
-    // Fallback: click on asphalt test pad / ground around the building
     if (dir.z < -1e-4) {
       const tGround = -orig.z / dir.z;
       if (tGround > 0 && tGround < 400) {
@@ -901,8 +1762,22 @@ async function boot(): Promise<void> {
 
   const stepAndRender = (dt: number) => {
     camCtrl.update(dt);
+    stepThermalBeamFrame(FIXED_DT);
     solver.step(FIXED_DT);
+    debrisSim.step(FIXED_DT);
+    scheduleImpactOverloadCheck();
+
     sandboxRenderer.syncHeightfield(heightfield);
+    if (heroGlass) {
+      sandboxRenderer.syncGlass(heroGlass.panes, heroGlass.version);
+    }
+    if (rebarStore) {
+      syncVisibleRebar();
+    }
+    if (thermalBeam) {
+      sandboxRenderer.syncThermalScars(thermalBeam.scars);
+    }
+
     sandboxRenderer.render(camCtrl.camera);
   };
 
@@ -950,6 +1825,10 @@ async function boot(): Promise<void> {
 
     for (let i = 0; i < count; i++) {
       const b = i * BODY_STRIDE_FLOATS;
+      const flags = u32[b + B_FLAGS];
+      // Skip parked Level-0 bodies (replaced by Voronoi sub-chunks).
+      if ((flags & BodyFlag.Parked) !== 0) continue;
+
       const px = data[b + B_POS_X];
       const py = data[b + B_POS_Y];
       const pz = data[b + B_POS_Z];
@@ -967,7 +1846,6 @@ async function boot(): Promise<void> {
       const hx = data[b + B_HALF_X];
       const hy = data[b + B_HALF_Y];
       const hz = data[b + B_HALF_Z];
-      const flags = u32[b + B_FLAGS];
       const shapeId = u32[b + B_SHAPE_ID];
 
       if (
@@ -1009,7 +1887,6 @@ async function boot(): Promise<void> {
         }
       }
 
-      // Sample ground beneath center, lowest corner/vertex, and 4 mid-footprint points so sloped rims are exact.
       const halfSpanX = (bounds.maxX - bounds.minX) * 0.35;
       const halfSpanY = (bounds.maxY - bounds.minY) * 0.35;
       const maxFootprintGroundZ = Math.max(
@@ -1053,7 +1930,6 @@ async function boot(): Promise<void> {
       }
     }
 
-    // BFS ground-support reachability so even multi-body disconnected floating islands are caught.
     const nBoxes = boxes.length;
     const grounded = new Uint8Array(nBoxes);
     const queue: number[] = [];
@@ -1109,7 +1985,6 @@ async function boot(): Promise<void> {
       if (!b.isSleeping) continue;
       if (grounded[i]) continue;
 
-      // Measure gap to nearest grounded body beneath it or heightfield directly beneath it.
       let bestGap = Math.max(0, b.gapToGround);
       const gx0 = Math.floor((b.minX - HORIZ_TOL) / cellSize);
       const gx1 = Math.floor((b.maxX + HORIZ_TOL) / cellSize);
@@ -1198,6 +2073,8 @@ async function boot(): Promise<void> {
     loadHeroBuilding,
     blastHero,
     getHeroState,
+    sweepHeroBeam,
+    getM3Stats,
     setCamera: (eye, target) => {
       camCtrl.setPose(eye, target);
       sandboxRenderer.render(camCtrl.camera);
@@ -1230,7 +2107,6 @@ async function boot(): Promise<void> {
     stepAndRender(dtSec);
     recordFrameMs(dtMs);
 
-    // Poll GPU stats at most every 500 ms so readbacks never interfere with 60 FPS timing.
     if (!statsInFlight && now - lastHudStatsPoll >= 500) {
       statsInFlight = true;
       lastHudStatsPoll = now;
@@ -1252,7 +2128,7 @@ async function boot(): Promise<void> {
   };
 
   try {
-    const { device, bodyBuffer, adapter } = await sandboxRenderer.init(hulls, heightfield);
+    const { device, bodyBuffer, debrisBuffer, adapter } = await sandboxRenderer.init(hulls, heightfield);
     api.adapter = adapter;
     hudAdapter.textContent = `${adapter.vendor || 'WebGPU'} · ${adapter.architecture || adapter.description || ''}`;
 
@@ -1273,11 +2149,18 @@ async function boot(): Promise<void> {
       },
     });
 
+    debrisSim = new GpuDebrisSim({
+      device,
+      debrisBuffer,
+      maxDebris: DEFAULT_MAX_DEBRIS,
+      heightfield,
+      heightfieldBuffer: solver.heightfieldBuffer,
+    });
+
     handleResize();
     sandboxRenderer.setSleepTint(initialSleepTint);
     updateTintUi(initialSleepTint);
 
-    // Wire keyboard shortcuts & bottom control bar.
     const triggerAction = (act: string) => {
       switch (act) {
         case '1':
@@ -1301,6 +2184,9 @@ async function boot(): Promise<void> {
         case '7':
           void triggerMidBlast();
           break;
+        case '9':
+          void triggerBeamSweep();
+          break;
         case '8':
         case 't': {
           const next = !sandboxRenderer.getSleepTint();
@@ -1320,8 +2206,12 @@ async function boot(): Promise<void> {
     };
 
     window.addEventListener('keydown', (e) => {
-      if (e.repeat) return;
       const k = e.key.toLowerCase();
+      if (k === 'f') {
+        beamKeyHeld = true;
+        return;
+      }
+      if (e.repeat) return;
       if (
         k === '1' ||
         k === '2' ||
@@ -1331,10 +2221,17 @@ async function boot(): Promise<void> {
         k === '6' ||
         k === '7' ||
         k === '8' ||
+        k === '9' ||
         k === 't' ||
         k === 'r'
       ) {
         triggerAction(k);
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.key.toLowerCase() === 'f') {
+        beamKeyHeld = false;
       }
     });
 
@@ -1345,7 +2242,7 @@ async function boot(): Promise<void> {
       });
     }
 
-    // Launch initial scene from URL query (?scene=drop2k|drop10k|crater|hero|hero-corner|hero-mid).
+    // Launch initial scene from URL query (?scene=drop2k|drop10k|crater|hero|hero-corner|hero-mid|hero-beam).
     if (initialScene === 'drop10k') {
       spawnPile(10_000);
     } else if (initialScene === 'crater') {
@@ -1364,6 +2261,12 @@ async function boot(): Promise<void> {
       autoBlastTimer = window.setTimeout(() => {
         autoBlastTimer = null;
         void triggerMidBlast();
+      }, 1000);
+    } else if (initialScene === 'hero-beam') {
+      await loadHeroBuilding();
+      autoBlastTimer = window.setTimeout(() => {
+        autoBlastTimer = null;
+        void triggerBeamSweep();
       }, 1000);
     } else {
       spawnPile(2000);

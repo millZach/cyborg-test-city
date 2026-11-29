@@ -4,6 +4,7 @@
 // and support-graph sleep with zero-floating auto-wake.
 
 import {
+  BODY_HEAT_MASK,
   BODY_STRIDE_BYTES,
   BODY_STRIDE_FLOATS,
   BOND_STRIDE_BYTES,
@@ -45,6 +46,7 @@ import {
   GRAVITY_Z,
   MAX_BODY_BONDS,
   SHAPE_OBB,
+  packBodyHeat,
   type BlastImpulse,
   type BodySpawn,
   type BondSpawn,
@@ -53,6 +55,7 @@ import {
   type PackedHullLibrary,
   type SolverConfig,
   type SolverStats,
+  type StoreyImpactLoad,
   type Vec3,
   type WakeVolume,
 } from '../types.ts';
@@ -474,6 +477,135 @@ export const WGSL_SOURCES = {
 } as const;
 
 export const BONDS_WGSL_SOURCE = bondsWgsl;
+
+/**
+ * Inspects dynamic bodies descending fast (vz < -3.0 m/s) into the top Z-band of the highest
+ * surviving standing storey beneath them, estimates downward dynamic slam force
+ * (F_kN = mass * |vz| / 0.12) summed per storey grid zone, and returns StoreyImpactLoad[]
+ * for progressive lower-storey crush-down in HeroBuildingSim.applyImpactOverload().
+ */
+export function computeDownwardImpactLoads(
+  bodiesData: Float32Array,
+  bodyCount: number,
+  storeys: number,
+  storeyHeight: number,
+  halfFootprint: number,
+  standingByStorey: Uint8Array,
+): StoreyImpactLoad[] {
+  if (storeys <= 0 || storeyHeight <= 0 || bodyCount <= 0 || halfFootprint <= 0) {
+    return [];
+  }
+
+  const maxCount = Math.min(bodyCount, Math.floor(bodiesData.length / BODY_STRIDE_FLOATS));
+  if (maxCount <= 0) return [];
+
+  const maxStoreyIdx = Math.min(storeys, standingByStorey.length) - 1;
+  if (maxStoreyIdx < 0) return [];
+
+  // Quick check: if no storeys are standing at all, nothing to overload.
+  let anyStanding = false;
+  for (let s = 0; s <= maxStoreyIdx; s++) {
+    if (standingByStorey[s] !== 0) {
+      anyStanding = true;
+      break;
+    }
+  }
+  if (!anyStanding) return [];
+
+  const GRID_N = 4;
+  const footMargin = halfFootprint + 1.0;
+  const invSpan = GRID_N / (2 * halfFootprint);
+  const skipMask = BodyFlag.Static | BodyFlag.Kinematic | BodyFlag.Parked | BodyFlag.Sleeping;
+
+  interface ZoneAccum {
+    storey: number;
+    forceKN: number;
+    wx: number;
+    wy: number;
+  }
+  const zones = new Map<number, ZoneAccum>();
+
+  for (let i = 0; i < maxCount; i++) {
+    const off = i * BODY_STRIDE_FLOATS;
+    const invMass = bodiesData[off + B_INV_MASS];
+    if (!(invMass > 0)) continue;
+
+    const flags = f32ToU32Bits(bodiesData[off + B_FLAGS]);
+    if ((flags & skipMask) !== 0) continue;
+
+    const vz = bodiesData[off + B_VEL_Z];
+    if (!(vz < -3.0)) continue;
+
+    const px = bodiesData[off + B_POS_X];
+    const py = bodiesData[off + B_POS_Y];
+    const pz = bodiesData[off + B_POS_Z];
+    if (
+      !Number.isFinite(px) ||
+      !Number.isFinite(py) ||
+      !Number.isFinite(pz) ||
+      Math.abs(px) > footMargin ||
+      Math.abs(py) > footMargin
+    ) {
+      continue;
+    }
+
+    const hz = Math.max(0.1, bodiesData[off + B_HALF_Z]);
+    const bodyBottom = pz - hz;
+    const speedDown = -vz;
+
+    // Find the highest surviving standing storey beneath (or at) this falling body.
+    let hitStorey = -1;
+    const upperMargin = Math.max(1.8, speedDown * 0.16);
+    const lowerMargin = storeyHeight * 0.45;
+    for (let s = maxStoreyIdx; s >= 0; s--) {
+      if (standingByStorey[s] === 0) continue;
+      const slabZ = (s + 1) * storeyHeight;
+      if (slabZ <= pz + lowerMargin) {
+        // Highest standing storey below this body — check if the body is inside its impact Z-band
+        if (bodyBottom >= slabZ - lowerMargin && bodyBottom <= slabZ + upperMargin) {
+          hitStorey = s;
+        }
+        break;
+      }
+    }
+
+    if (hitStorey < 0) continue;
+
+    const mass = 1 / invMass;
+    const forceKN = (mass * speedDown) / 0.12;
+    if (!(forceKN > 0) || !Number.isFinite(forceKN)) continue;
+
+    const gx = Math.max(0, Math.min(GRID_N - 1, Math.floor((px + halfFootprint) * invSpan)));
+    const gy = Math.max(0, Math.min(GRID_N - 1, Math.floor((py + halfFootprint) * invSpan)));
+    const key = (hitStorey << 8) | (gy << 4) | gx;
+
+    const prev = zones.get(key);
+    if (prev) {
+      prev.forceKN += forceKN;
+      prev.wx += px * forceKN;
+      prev.wy += py * forceKN;
+    } else {
+      zones.set(key, {
+        storey: hitStorey,
+        forceKN,
+        wx: px * forceKN,
+        wy: py * forceKN,
+      });
+    }
+  }
+
+  const loads: StoreyImpactLoad[] = [];
+  for (const z of zones.values()) {
+    loads.push({
+      storey: z.storey,
+      x: z.wx / z.forceKN,
+      y: z.wy / z.forceKN,
+      forceKN: z.forceKN,
+    });
+  }
+  loads.sort((a, b) => b.forceKN - a.forceKN);
+  return loads;
+}
 
 export interface GpuAvbdSolverOptions {
   device: GPUDevice;
@@ -1189,6 +1321,11 @@ export class GpuAvbdSolver {
     }
   }
 
+  /** Exposes the GPU heightfield storage buffer so secondary passes (e.g. GpuDebrisSim) can share it zero-copy. */
+  get heightfieldBuffer(): GPUBuffer {
+    return this.heightfieldBuf;
+  }
+
   /**
    * Transitions static standing bodies to live dynamic rigid bodies without resetting other bodies
    * or altering their standing poses (pos/quat/prevPos/prevQuat/halfExtents/shapeId remain intact).
@@ -1206,7 +1343,11 @@ export class GpuAvbdSolver {
 
       const invMass = 1 / p.mass;
       const invI = computeBodyInvInertia(p.halfExtents, p.mass, p.shapeId, this.hulls);
-      const baseFlags = p.flags !== undefined ? p.flags : this.bodyFlagsCache[p.index];
+      const existingHeat = this.bodyFlagsCache[p.index] & BODY_HEAT_MASK;
+      const baseFlags =
+        p.flags !== undefined
+          ? ((p.flags & BODY_HEAT_MASK) !== 0 ? p.flags : ((p.flags | existingHeat) >>> 0))
+          : this.bodyFlagsCache[p.index];
       const nextFlags = (baseFlags & clearMask) >>> 0;
       this.bodyFlagsCache[p.index] = nextFlags;
 
@@ -1243,6 +1384,68 @@ export class GpuAvbdSolver {
         this.bodyBuffer,
         bodyBase + B_VEL_X * 4,
         blockStaging.subarray(bOff, bOff + 12) as BufferSource,
+      );
+    }
+  }
+
+  /**
+   * Parks replaced Level-0 concrete/facade bodies far out of bounds, zeroes invMass/vel/ang/invI,
+   * sets BodyFlag.Static | BodyFlag.Parked, and clears Sleeping/WakePending so broadphase, sleep,
+   * stats, and the zero-copy renderer skip them cleanly.
+   */
+  parkBodies(indices: number[]): void {
+    if (this.destroyed || indices.length === 0 || this.bodyCount === 0) return;
+
+    const posInvMass = new Float32Array([-40000, -40000, -5000, 0]);
+    const prevPos = new Float32Array([-40000, -40000, -5000]);
+    const kinStaging = new Float32Array(indices.length * 12); // vel_sleep(4) + ang_flags(4) + invI_fric(4)
+    const clearMask = ~(BodyFlag.Sleeping | BodyFlag.WakePending);
+
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i];
+      if (idx < 0 || idx >= this.bodyCount) continue;
+
+      const nextFlags =
+        (((this.bodyFlagsCache[idx] & clearMask) | BodyFlag.Static | BodyFlag.Parked) >>> 0);
+      this.bodyFlagsCache[idx] = nextFlags;
+
+      const off = i * 12;
+      kinStaging[off + 7] = u32ToF32Bits(nextFlags);
+      kinStaging[off + 11] = this.bodyFrictionCache[idx];
+
+      const bodyBase = idx * BODY_STRIDE_BYTES;
+      this.device.queue.writeBuffer(this.bodyBuffer, bodyBase + B_POS_X * 4, posInvMass as BufferSource);
+      this.device.queue.writeBuffer(
+        this.bodyBuffer,
+        bodyBase + B_VEL_X * 4,
+        kinStaging.subarray(off, off + 12) as BufferSource,
+      );
+      this.device.queue.writeBuffer(this.bodyBuffer, bodyBase + B_PREV_POS_X * 4, prevPos as BufferSource);
+    }
+  }
+
+  /**
+   * Updates bits 16..23 (BODY_HEAT_MASK) of Body.flags in bodyBuffer for real-time thermal glow
+   * while cleanly preserving all lower flag bits 0..15.
+   */
+  setBodyHeat(updates: { index: number; heat: number }[]): void {
+    if (this.destroyed || updates.length === 0 || this.bodyCount === 0) return;
+
+    const flagStaging = new Uint32Array(updates.length);
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      if (u.index < 0 || u.index >= this.bodyCount) continue;
+
+      const prevFlags = this.bodyFlagsCache[u.index];
+      const nextFlags = packBodyHeat(prevFlags, u.heat);
+      if (nextFlags === prevFlags) continue;
+
+      this.bodyFlagsCache[u.index] = nextFlags;
+      flagStaging[i] = nextFlags;
+      this.device.queue.writeBuffer(
+        this.bodyBuffer,
+        u.index * BODY_STRIDE_BYTES + B_FLAGS * 4,
+        flagStaging.subarray(i, i + 1) as BufferSource,
       );
     }
   }

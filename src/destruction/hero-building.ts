@@ -13,6 +13,7 @@ import {
   type HeroElementKind,
   type HeroPieceMeta,
   type Quat,
+  type StoreyImpactLoad,
   type StressSolveResult,
   type StructuralElement,
   type StructuralNode,
@@ -1364,6 +1365,7 @@ export class HeroBuildingSim {
   readonly data: HeroBuildingData;
   readonly solver: StructuralStressSolver;
   readonly standing: Uint8Array;
+  readonly fractured: Uint8Array;
   readonly bondBroken: Uint8Array;
   readonly elementStress: Float32Array;
   readonly initialStress: StressSolveResult;
@@ -1379,6 +1381,7 @@ export class HeroBuildingSim {
     this.solver = new StructuralStressSolver(data.nodes, data.elements);
     this.standing = new Uint8Array(data.bodies.length);
     this.standing.fill(1);
+    this.fractured = new Uint8Array(data.bodies.length);
     this.bondBroken = new Uint8Array(data.bonds.length);
     this.elementStress = new Float32Array(data.elements.length);
 
@@ -1459,6 +1462,7 @@ export class HeroBuildingSim {
 
   reset(): void {
     this.standing.fill(1);
+    this.fractured.fill(0);
     this.bondBroken.fill(0);
     this.solver.restoreAll();
     this.blastCounter = 0;
@@ -2000,6 +2004,823 @@ export class HeroBuildingSim {
       detachedCount,
       stressSolveMs: totalSolveMs,
       wakeVolume: { minX, minY, minZ, maxX, maxY, maxZ },
+    };
+  }
+
+  /**
+   * Returns a Uint8Array of length `storeys` where entry `s` is 1 if storey `s`
+   * still has at least one standing structural piece (0 otherwise).
+   */
+  getStandingByStorey(): Uint8Array {
+    const res = new Uint8Array(this.data.storeys);
+    const { pieces } = this.data;
+    for (let i = 0; i < pieces.length; i++) {
+      if (this.standing[i] !== 1) continue;
+      const p = pieces[i];
+      if (p.structural && p.storey >= 0 && p.storey < res.length) {
+        res[p.storey] = 1;
+      }
+    }
+    return res;
+  }
+
+  /**
+   * Returns the set of storeys whose alive structural elements exceed `threshold` utilization.
+   */
+  getStressedStoreys(threshold = 0.55): Set<number> {
+    const out = new Set<number>();
+    const { elements } = this.data;
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (!el.alive) continue;
+      if (this.elementStress[el.id] >= threshold) {
+        out.add(el.storey);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Marks a Level-0 piece as fractured/replaced by Voronoi sub-chunks.
+   * Always clears `standing[bodyId]` and breaks all GPU bonds attached to the parked piece
+   * so parked bodies never yank neighbors. If `fullyRemoved` is true (all sub-chunks detached),
+   * also removes its structural/virtual elements from the 6-DOF stress solver; otherwise keeps
+   * structural support intact while clinging Voronoi chunks & rebar remain on the facade/wall.
+   */
+  markPieceFractured(bodyId: number, fullyRemoved = false): number[] {
+    const { pieces, bodyToBonds } = this.data;
+    if (bodyId < 0 || bodyId >= pieces.length) return [];
+
+    this.fractured[bodyId] = 1;
+    this.standing[bodyId] = 0;
+
+    const brokenBondIds: number[] = [];
+    for (const bondId of bodyToBonds[bodyId]) {
+      this.breakBond(bondId, brokenBondIds);
+    }
+
+    if (fullyRemoved) {
+      const p = pieces[bodyId];
+      const toRemove: number[] = [];
+      if (p.elementId >= 0) {
+        toRemove.push(p.elementId);
+      }
+      const virtList = this.bodyToVirtualElements.get(bodyId);
+      if (virtList) {
+        for (const vId of virtList) toRemove.push(vId);
+      }
+      if (toRemove.length > 0) {
+        this.solver.removeElements(toRemove);
+      }
+    }
+
+    return brokenBondIds;
+  }
+
+  /**
+   * Shared helper: runs 6-DOF progressive stress waves, zero-floating standing cleanup,
+   * boundary bond separation (keeping detached internal GPU bonds LIVE), and builds
+   * DynamicBodyPatch[] for failed + detached pieces.
+   */
+  private resolveProgressiveFailure(opts: {
+    brokenBondIds: number[];
+    excludedPieces: Set<number>;
+    rng: () => number;
+    extraNodalLoads?: Map<number, Vec3>;
+    initialSolveResult?: StressSolveResult;
+    crushBias?: boolean;
+    affectedStoreys?: Set<number>;
+    minFailStorey?: number;
+  }): {
+    failedPieces: Set<number>;
+    detachedPieces: Set<number>;
+    detachedNodeMotion: Map<number, CantileverMotion>;
+    failedElementsCount: number;
+    yieldingElementsCount: number;
+    totalSolveMs: number;
+  } {
+    const { pieces, elements, bonds, bodyToBonds, nodes } = this.data;
+    const {
+      brokenBondIds,
+      excludedPieces,
+      extraNodalLoads,
+      crushBias,
+      affectedStoreys,
+      minFailStorey = 0,
+    } = opts;
+
+    const failedPieces = new Set<number>();
+    const detachedPieces = new Set<number>();
+    const prevDisp = new Float64Array(this.solver.lastDisp);
+    const detachedNodeMotion = new Map<number, CantileverMotion>();
+
+    const releaseDetachedIslands = (islands: number[][], dispSnapshot: Float64Array): void => {
+      if (islands.length === 0) return;
+      const allIslandNodes = new Set<number>();
+      for (const island of islands) {
+        for (const nid of island) allIslandNodes.add(nid);
+
+        const motion = computeCantileverTipVelocity(nodes, dispSnapshot, island, 1.0);
+        const outDx = motion.com[0] - this.data.center[0];
+        const outDy = motion.com[1] - this.data.center[1];
+        const outLen = Math.hypot(outDx, outDy);
+        const tipDirX = outLen > 1.0 ? outDx / outLen : 0;
+        const tipDirY = outLen > 1.0 ? outDy / outLen : 0;
+
+        if (Math.hypot(motion.vel[0], motion.vel[1], motion.vel[2]) < 0.35) {
+          motion.vel = [tipDirX * 0.45, tipDirY * 0.45, Math.min(motion.vel[2], crushBias ? -1.4 : -0.85)];
+        } else {
+          motion.vel = [
+            Math.max(-3.5, Math.min(3.5, motion.vel[0] + tipDirX * 0.25)),
+            Math.max(-3.5, Math.min(3.5, motion.vel[1] + tipDirY * 0.25)),
+            Math.max(-5.0, Math.min(crushBias ? -1.0 : -0.5, motion.vel[2])),
+          ];
+        }
+        if (Math.hypot(motion.angVel[0], motion.angVel[1], motion.angVel[2]) < 0.03 && outLen > 1.5) {
+          motion.angVel = [-tipDirY * 0.08, tipDirX * 0.08, 0];
+        }
+
+        for (const nid of island) {
+          detachedNodeMotion.set(nid, motion);
+        }
+      }
+
+      const islandElementsToKill: number[] = [];
+      for (const el of elements) {
+        if (el.alive && (allIslandNodes.has(el.nodeA) || allIslandNodes.has(el.nodeB))) {
+          islandElementsToKill.push(el.id);
+        }
+      }
+      if (islandElementsToKill.length > 0) {
+        this.solver.removeElements(islandElementsToKill);
+      }
+
+      for (let i = 0; i < pieces.length; i++) {
+        if (this.standing[i] !== 1) continue;
+        const p = pieces[i];
+        let touchesIsland = false;
+        for (const nid of p.nodeIds) {
+          if (allIslandNodes.has(nid)) {
+            touchesIsland = true;
+            break;
+          }
+        }
+        if (touchesIsland) {
+          this.standing[i] = 0;
+          detachedPieces.add(i);
+        }
+      }
+    };
+
+    releaseDetachedIslands(this.solver.findDetachedIslands(), prevDisp);
+
+    let totalSolveMs = 0;
+    let failedElementsCount = 0;
+    let yieldingElementsCount = 0;
+
+    const MAX_WAVES = 2;
+    for (let wave = 0; wave < MAX_WAVES; wave++) {
+      let res: StressSolveResult;
+      if (wave === 0 && opts.initialSolveResult) {
+        res = opts.initialSolveResult;
+      } else {
+        // Wave 0 uses extraNodalLoads if not pre-solved; Wave 1 solves under pure dead load so
+        // orphaned counter-shear forces never remain on lower storeys after the slammed floor detaches!
+        const waveLoads = wave === 0 ? extraNodalLoads : undefined;
+        res = this.solver.solve({ tol: 1e-3, maxIterations: 130, extraNodalLoads: waveLoads });
+      }
+      totalSolveMs += res.solveMs;
+      this.recordStresses(res);
+      yieldingElementsCount = res.yieldingElements.length;
+
+      const hasFailed = res.failedElements.length > 0;
+      const hasIslands = res.detachedIslands.length > 0;
+      if (!hasFailed && !hasIslands) {
+        break;
+      }
+
+      if (hasIslands) {
+        releaseDetachedIslands(res.detachedIslands, prevDisp);
+      }
+
+      if (hasFailed) {
+        prevDisp.set(this.solver.lastDisp);
+
+        let worstPhysUtil = 1.0;
+        let alivePhysFailed = 0;
+        for (const elId of res.failedElements) {
+          const el = elements[elId];
+          if (!el.alive || el.bodyId < 0 || el.storey < minFailStorey) continue;
+          alivePhysFailed++;
+          const u = res.stresses[elId]?.utilization ?? 1.0;
+          if (u > worstPhysUtil) worstPhysUtil = u;
+        }
+
+        const physCutoff = alivePhysFailed > 60 ? Math.max(1.0, worstPhysUtil * 0.42) : 1.0;
+        const maxPhysPerWave = alivePhysFailed > 60 ? 48 : alivePhysFailed;
+
+        const waveFailBatch: number[] = [];
+        let physAdded = 0;
+        for (const elId of res.failedElements) {
+          const el = elements[elId];
+          if (!el.alive || el.storey < minFailStorey) continue;
+          const u = res.stresses[elId]?.utilization ?? 1.0;
+          if (el.bodyId < 0) {
+            waveFailBatch.push(elId);
+          } else if (u >= physCutoff && physAdded < maxPhysPerWave) {
+            waveFailBatch.push(elId);
+            physAdded++;
+          }
+        }
+        if (waveFailBatch.length === 0) {
+          for (const elId of res.failedElements) {
+            if (elements[elId].alive && elements[elId].storey >= minFailStorey) {
+              waveFailBatch.push(elId);
+              if (waveFailBatch.length >= 16) break;
+            }
+          }
+        }
+
+        if (waveFailBatch.length === 0) {
+          if (!hasIslands) break;
+          continue;
+        }
+
+        failedElementsCount += waveFailBatch.length;
+        this.solver.removeElements(waveFailBatch);
+
+        for (const elId of waveFailBatch) {
+          const el = elements[elId];
+          if (affectedStoreys && el.bodyId >= 0) {
+            affectedStoreys.add(el.storey);
+          }
+          for (const bondId of el.bondIds) {
+            this.breakBond(bondId, brokenBondIds);
+          }
+          if (el.bodyId >= 0 && this.standing[el.bodyId] === 1) {
+            this.standing[el.bodyId] = 0;
+            failedPieces.add(el.bodyId);
+            for (const bondId of bodyToBonds[el.bodyId]) {
+              this.breakBond(bondId, brokenBondIds);
+            }
+            const virtList = this.bodyToVirtualElements.get(el.bodyId);
+            if (virtList) {
+              this.solver.removeElements(virtList);
+            }
+          } else if (el.bodyId < 0) {
+            const backing = this.virtualElementToBodies.get(elId);
+            if (backing) {
+              for (const bid of backing) {
+                for (const bondId of bodyToBonds[bid]) {
+                  const bd = bonds[bondId];
+                  const other = bd.bodyA === bid ? bd.bodyB : bd.bodyA;
+                  if (
+                    pieces[other].kind === el.kind &&
+                    pieces[other].storey === el.storey &&
+                    this.standing[other] === 0
+                  ) {
+                    this.breakBond(bondId, brokenBondIds);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        const postFailIslands = this.solver.findDetachedIslands();
+        if (postFailIslands.length > 0) {
+          releaseDetachedIslands(postFailIslands, prevDisp);
+        }
+      } else {
+        prevDisp.set(this.solver.lastDisp);
+        break;
+      }
+    }
+
+    // Zero-Floating Standing Cleanup (fixed-point BFS guarantee)
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const grounded = this.computeGroundedNodes();
+      const extraDeadElements: number[] = [];
+
+      for (let i = 0; i < pieces.length; i++) {
+        if (this.standing[i] !== 1) continue;
+        const p = pieces[i];
+        let supported = p.nodeIds.length > 0;
+        if (supported && p.elementId >= 0) {
+          const el = elements[p.elementId];
+          if (!el.alive || grounded[el.nodeA] === 0 || grounded[el.nodeB] === 0) {
+            supported = false;
+          }
+        }
+        if (supported) {
+          for (const nid of p.nodeIds) {
+            if (grounded[nid] === 0) {
+              supported = false;
+              break;
+            }
+          }
+        }
+        if (!supported) {
+          this.standing[i] = 0;
+          detachedPieces.add(i);
+          changed = true;
+          if (p.elementId >= 0 && elements[p.elementId].alive) {
+            extraDeadElements.push(p.elementId);
+          }
+          const virtList = this.bodyToVirtualElements.get(i);
+          if (virtList) {
+            for (const vId of virtList) {
+              if (elements[vId].alive) extraDeadElements.push(vId);
+            }
+          }
+        }
+      }
+
+      if (extraDeadElements.length > 0) {
+        this.solver.removeElements(extraDeadElements);
+      }
+    }
+
+    // Boundary bond separation: break ONLY bonds crossing detached -> standing
+    for (const pid of detachedPieces) {
+      if (excludedPieces.has(pid)) continue;
+      for (const bondId of bodyToBonds[pid]) {
+        if (this.bondBroken[bondId] === 1) continue;
+        const bd = bonds[bondId];
+        const other = bd.bodyA === pid ? bd.bodyB : bd.bodyA;
+        if (this.standing[other] === 1) {
+          this.breakBond(bondId, brokenBondIds);
+        }
+      }
+    }
+
+    return {
+      failedPieces,
+      detachedPieces,
+      detachedNodeMotion,
+      failedElementsCount,
+      yieldingElementsCount,
+      totalSolveMs,
+    };
+  }
+
+  /**
+   * Severs a single standing structural/non-structural piece (e.g. molten thermal beam cut
+   * through a steel girder/column or gouged-through core wall), breaks its bonds, runs the
+   * 6-DOF stress solver to check cantilever/tower stability, and releases newly detached islands
+   * with their internal GPU bonds kept live.
+   */
+  severPiece(bodyId: number, hitPoint: Vec3, pushDir: Vec3): HeroDamageResult {
+    const { pieces, bodyToBonds } = this.data;
+    if (bodyId < 0 || bodyId >= pieces.length || this.standing[bodyId] !== 1) {
+      return {
+        dynamicPatches: [],
+        brokenBondIds: [],
+        removedCount: 0,
+        failedElementsCount: 0,
+        yieldingElementsCount: 0,
+        detachedCount: 0,
+        stressSolveMs: 0,
+        wakeVolume: { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0 },
+      };
+    }
+
+    this.blastCounter++;
+    const rng = createRng(4099 + this.blastCounter * 7919 + bodyId * 131);
+    const brokenBondIds: number[] = [];
+
+    this.standing[bodyId] = 0;
+    for (const bondId of bodyToBonds[bodyId]) {
+      this.breakBond(bondId, brokenBondIds);
+    }
+
+    const pHit = pieces[bodyId];
+    const toRemoveElements: number[] = [];
+    if (pHit.elementId >= 0) {
+      toRemoveElements.push(pHit.elementId);
+    }
+    const virtList = this.bodyToVirtualElements.get(bodyId);
+    if (virtList) {
+      for (const vId of virtList) toRemoveElements.push(vId);
+    }
+    if (toRemoveElements.length > 0) {
+      this.solver.removeElements(toRemoveElements);
+    }
+
+    const severedSet = new Set<number>([bodyId]);
+    const cascade = this.resolveProgressiveFailure({
+      brokenBondIds,
+      excludedPieces: severedSet,
+      rng,
+    });
+
+    const dynamicPatches: DynamicBodyPatch[] = [];
+    let minX = pHit.pos[0] - pHit.halfExtents[0] - 2.0;
+    let minY = pHit.pos[1] - pHit.halfExtents[1] - 2.0;
+    let minZ = Math.max(0, pHit.pos[2] - pHit.halfExtents[2] - 2.0);
+    let maxX = pHit.pos[0] + pHit.halfExtents[0] + 2.0;
+    let maxY = pHit.pos[1] + pHit.halfExtents[1] + 2.0;
+    let maxZ = pHit.pos[2] + pHit.halfExtents[2] + 2.0;
+
+    const expandWake = (p: HeroPieceMeta): void => {
+      minX = Math.min(minX, p.pos[0] - p.halfExtents[0] - 2.0);
+      minY = Math.min(minY, p.pos[1] - p.halfExtents[1] - 2.0);
+      minZ = Math.min(minZ, Math.max(0, p.pos[2] - p.halfExtents[2] - 2.0));
+      maxX = Math.max(maxX, p.pos[0] + p.halfExtents[0] + 2.0);
+      maxY = Math.max(maxY, p.pos[1] + p.halfExtents[1] + 2.0);
+      maxZ = Math.max(maxZ, p.pos[2] + p.halfExtents[2] + 2.0);
+    };
+
+    // Severed piece kick along beam pushDir + lever-arm spin around hitPoint
+    const unitPush = normalize3(pushDir);
+    const leverX = hitPoint[0] - pHit.pos[0];
+    const leverY = hitPoint[1] - pHit.pos[1];
+    const leverZ = hitPoint[2] - pHit.pos[2];
+    const kickSpeed = 3.8;
+    const angX = Math.max(-2.5, Math.min(2.5, (leverY * unitPush[2] - leverZ * unitPush[1]) * 0.75 + (rng() - 0.5) * 0.6));
+    const angY = Math.max(-2.5, Math.min(2.5, (leverZ * unitPush[0] - leverX * unitPush[2]) * 0.75 + (rng() - 0.5) * 0.6));
+    const angZ = Math.max(-2.5, Math.min(2.5, (leverX * unitPush[1] - leverY * unitPush[0]) * 0.75 + (rng() - 0.5) * 0.6));
+
+    dynamicPatches.push({
+      index: bodyId,
+      mass: pHit.dynamicMass,
+      halfExtents: pHit.halfExtents,
+      shapeId: pHit.shapeId,
+      vel: [unitPush[0] * kickSpeed, unitPush[1] * kickSpeed, unitPush[2] * kickSpeed - 1.1],
+      angVel: [angX, angY, angZ],
+      flags: pHit.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
+    });
+
+    // Failed structural members
+    for (const pid of cascade.failedPieces) {
+      if (severedSet.has(pid)) continue;
+      const p = pieces[pid];
+      const outDx = p.pos[0] - this.data.center[0];
+      const outDy = p.pos[1] - this.data.center[1];
+      const outLen = Math.hypot(outDx, outDy) || 1;
+      dynamicPatches.push({
+        index: pid,
+        mass: p.dynamicMass,
+        halfExtents: p.halfExtents,
+        shapeId: p.shapeId,
+        vel: [(outDx / outLen) * 0.7, (outDy / outLen) * 0.7, -1.1],
+        angVel: [(rng() - 0.5) * 0.7, (rng() - 0.5) * 0.7, (rng() - 0.5) * 0.5],
+        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
+      });
+      expandWake(p);
+    }
+
+    // Detached island pieces (coherent cantilever release velocity)
+    for (const pid of cascade.detachedPieces) {
+      if (severedSet.has(pid) || cascade.failedPieces.has(pid)) continue;
+      const p = pieces[pid];
+      let vx = 0;
+      let vy = 0;
+      let vz = -0.8;
+      let wx = 0;
+      let wy = 0;
+      let wz = 0;
+      let matched = 0;
+      for (const nid of p.nodeIds) {
+        const m = cascade.detachedNodeMotion.get(nid);
+        if (m) {
+          const rx = p.pos[0] - m.com[0];
+          const ry = p.pos[1] - m.com[1];
+          const rz = p.pos[2] - m.com[2];
+          vx += m.vel[0] + (m.angVel[1] * rz - m.angVel[2] * ry);
+          vy += m.vel[1] + (m.angVel[2] * rx - m.angVel[0] * rz);
+          vz += m.vel[2] + (m.angVel[0] * ry - m.angVel[1] * rx);
+          wx += m.angVel[0];
+          wy += m.angVel[1];
+          wz += m.angVel[2];
+          matched++;
+        }
+      }
+      if (matched > 0) {
+        const invM = 1 / matched;
+        vx *= invM;
+        vy *= invM;
+        vz *= invM;
+        wx *= invM;
+        wy *= invM;
+        wz *= invM;
+      }
+      dynamicPatches.push({
+        index: pid,
+        mass: p.dynamicMass,
+        halfExtents: p.halfExtents,
+        shapeId: p.shapeId,
+        vel: [vx, vy, vz],
+        angVel: [wx, wy, wz],
+        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
+      });
+      expandWake(p);
+    }
+
+    return {
+      dynamicPatches,
+      brokenBondIds,
+      removedCount: 1,
+      failedElementsCount: cascade.failedElementsCount,
+      yieldingElementsCount: cascade.yieldingElementsCount,
+      detachedCount: cascade.failedPieces.size + cascade.detachedPieces.size,
+      stressSolveMs: cascade.totalSolveMs,
+      wakeVolume: { minX, minY, minZ, maxX, maxY, maxZ },
+    };
+  }
+
+  /**
+   * Impact-to-Stress Progressive Lower-Storey Crush-Down:
+   * Maps dynamic downward impact loads onto nearest grounded structural nodes at `storey + 1`,
+   * solves 6-DOF equilibrium with `extraNodalLoads`, and progressively crushes overloaded lower
+   * storeys downward while guaranteeing zero floating standing pieces.
+   */
+  applyImpactOverload(
+    impacts: StoreyImpactLoad[],
+  ): { damage: HeroDamageResult | null; crushedStoreys: number[] } {
+    if (impacts.length === 0) {
+      return { damage: null, crushedStoreys: [] };
+    }
+
+    const { nodes, pieces, elements, storeys, center } = this.data;
+    const grounded = this.computeGroundedNodes();
+    const extraNodalLoads = new Map<number, Vec3>();
+
+    // Dynamic impact amplification (shock wave / punching shear) + self-equilibrating
+    // storey-local eccentric racking couple so upper-tower slams crush storeys TOP-DOWN
+    // (one storey at a time) rather than generating artificial cantilever overturning at F0!
+    // Calibrated so:
+    // - Light rubble scatter (< 3,200 kN, e.g. 200-1,500 kN) leaves standing floors untouched.
+    // - Heavy upper-tower slams (> 4,000-25,000 kN) progressively pancake storeys 5 -> 4 -> 3 -> 2.
+    // - Reinforced bedrock-anchored foundation podium storeys F0-F1 resist post-cascade rubble
+    //   (F1 >= 45,000 kN, F0 >= 90,000 kN) so a realistic jagged 1-2 storey base remains standing
+    //   with visible spiderweb-cracked & partial-teeth glass and grounded exposed rebar!
+    const MIN_STOREY_IMPACT_KN = 3200;
+    const PODIUM_F1_MIN_KN = 45000;
+    const PODIUM_F0_MIN_KN = 90000;
+    const VERTICAL_DAF = 2.4;
+    const PODIUM_VERTICAL_DAF = 1.0;
+    const LATERAL_ECCENTRIC = 0.45;
+    const PODIUM_LATERAL_ECCENTRIC = 0.04;
+
+    const minForceForStorey = (storeyIdx: number): number => {
+      if (storeyIdx <= 0) return PODIUM_F0_MIN_KN;
+      if (storeyIdx === 1) return PODIUM_F1_MIN_KN;
+      return MIN_STOREY_IMPACT_KN;
+    };
+
+    // Aggregate total impact force per target storey first to reject light scatter cleanly
+    const storeyTotals = new Map<number, number>();
+    for (const imp of impacts) {
+      if (!(imp.forceKN > 0) || !Number.isFinite(imp.forceKN)) continue;
+      const sKey = Math.max(0, Math.min(storeys - 1, Math.floor(imp.storey)));
+      storeyTotals.set(sKey, (storeyTotals.get(sKey) ?? 0) + imp.forceKN);
+    }
+
+    const addNodalLoad = (nid: number, fx: number, fy: number, fz: number): void => {
+      const prev = extraNodalLoads.get(nid);
+      if (prev) {
+        prev[0] += fx;
+        prev[1] += fy;
+        prev[2] += fz;
+      } else {
+        extraNodalLoads.set(nid, [fx, fy, fz]);
+      }
+    };
+
+    for (const imp of impacts) {
+      if (!(imp.forceKN > 0) || !Number.isFinite(imp.forceKN)) continue;
+      const sKey = Math.max(0, Math.min(storeys - 1, Math.floor(imp.storey)));
+      const storeySum = storeyTotals.get(sKey) ?? 0;
+      if (storeySum < minForceForStorey(sKey)) continue;
+
+      let targetIz = Math.max(1, Math.min(storeys, sKey + 1));
+      let floorNodes: Array<{ id: number; dist: number }> = [];
+
+      // Find grounded free nodes on the slammed floor slab (or step downward if already cleared)
+      while (targetIz >= 1 && floorNodes.length === 0) {
+        const baseIdx = targetIz * 16;
+        for (let k = 0; k < 16; k++) {
+          const nid = baseIdx + k;
+          if (nid >= nodes.length) continue;
+          if (grounded[nid] === 1 && !nodes[nid].fixed) {
+            const dx = nodes[nid].pos[0] - imp.x;
+            const dy = nodes[nid].pos[1] - imp.y;
+            floorNodes.push({ id: nid, dist: Math.hypot(dx, dy) });
+          }
+        }
+        if (floorNodes.length === 0) targetIz--;
+      }
+
+      if (floorNodes.length === 0) continue;
+      // Re-check tiered threshold if fallback stepped down into foundation storeys (iz <= 2 -> storey <= 1)
+      const effectiveStorey = targetIz - 1;
+      if (storeySum < minForceForStorey(effectiveStorey)) continue;
+
+      floorNodes.sort((a, b) => a.dist - b.dist);
+
+      // Select up to 4 nearest grounded nodes within 10.5 m (always at least 1)
+      const selected: Array<{ id: number; weight: number }> = [];
+      let wSum = 0;
+      for (let k = 0; k < floorNodes.length && selected.length < 4; k++) {
+        if (k > 0 && floorNodes[k].dist > 10.5) break;
+        const d = floorNodes[k].dist;
+        const w = 1.0 / (d * d + 4.0);
+        selected.push({ id: floorNodes[k].id, weight: w });
+        wSum += w;
+      }
+      if (wSum <= 0) continue;
+
+      // Eccentric impact sway direction (eccentricity from tower center, or deterministic drift)
+      const ex = imp.x - center[0];
+      const ey = imp.y - center[1];
+      const eLen = Math.hypot(ex, ey);
+      const swayX = eLen > 0.75 ? ex / eLen : 0.86;
+      const swayY = eLen > 0.75 ? ey / eLen : 0.51;
+
+      const vertDaf = effectiveStorey <= 1 ? PODIUM_VERTICAL_DAF : VERTICAL_DAF;
+      const latRatio = effectiveStorey <= 1 ? PODIUM_LATERAL_ECCENTRIC : LATERAL_ECCENTRIC;
+      const fzTotal = -imp.forceKN * vertDaf;
+      const fxTotal = imp.forceKN * latRatio * swayX;
+      const fyTotal = imp.forceKN * latRatio * swayY;
+
+      for (const s of selected) {
+        const frac = s.weight / wSum;
+        const fx = fxTotal * frac;
+        const fy = fyTotal * frac;
+        const fz = fzTotal * frac;
+        addNodalLoad(s.id, fx, fy, fz);
+
+        // Apply equal-and-opposite horizontal counter-shear on the node directly beneath (targetIz - 1)
+        // so the lateral impact racking stays LOCAL to the slammed storey with ZERO net base overturning!
+        if (targetIz >= 2) {
+          const belowNid = s.id - 16;
+          if (belowNid >= 0 && grounded[belowNid] === 1 && !nodes[belowNid].fixed) {
+            addNodalLoad(belowNid, -fx, -fy, 0);
+          }
+        }
+      }
+    }
+
+    if (extraNodalLoads.size === 0) {
+      return { damage: null, crushedStoreys: [] };
+    }
+
+    // Solve 6-DOF equilibrium with dynamic slam loads
+    const initialRes = this.solver.solve({
+      tol: 1e-3,
+      maxIterations: 130,
+      extraNodalLoads,
+    });
+    this.recordStresses(initialRes);
+
+    // Determine minimum storey allowed to crush based on reinforced podium thresholds
+    const f0Sum = storeyTotals.get(0) ?? 0;
+    const f1Sum = storeyTotals.get(1) ?? 0;
+    const minFailStorey = f0Sum >= PODIUM_F0_MIN_KN ? 0 : f1Sum >= PODIUM_F1_MIN_KN ? 1 : 2;
+
+    // Require at least one real physical structural element at/above minFailStorey to overload
+    let hasPhysicalFailure = false;
+    for (const elId of initialRes.failedElements) {
+      const el = elements[elId];
+      if (el && el.bodyId >= 0 && el.storey >= minFailStorey) {
+        hasPhysicalFailure = true;
+        break;
+      }
+    }
+    if (!hasPhysicalFailure && initialRes.detachedIslands.length === 0) {
+      return { damage: null, crushedStoreys: [] };
+    }
+
+    this.blastCounter++;
+    const rng = createRng(9127 + this.blastCounter * 7919);
+    const brokenBondIds: number[] = [];
+    const affectedStoreys = new Set<number>();
+
+    const cascade = this.resolveProgressiveFailure({
+      brokenBondIds,
+      excludedPieces: new Set<number>(),
+      rng,
+      extraNodalLoads,
+      initialSolveResult: initialRes,
+      crushBias: true,
+      affectedStoreys,
+      minFailStorey,
+    });
+
+    if (cascade.failedPieces.size === 0 && cascade.detachedPieces.size === 0) {
+      return { damage: null, crushedStoreys: [] };
+    }
+
+    // Also record any storey where standing structural elements dropped to 0 or failed directly
+    const crushedStoreys = Array.from(affectedStoreys).sort((a, b) => a - b);
+
+    const dynamicPatches: DynamicBodyPatch[] = [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+
+    const expandWake = (p: HeroPieceMeta): void => {
+      minX = Math.min(minX, p.pos[0] - p.halfExtents[0] - 2.0);
+      minY = Math.min(minY, p.pos[1] - p.halfExtents[1] - 2.0);
+      minZ = Math.min(minZ, Math.max(0, p.pos[2] - p.halfExtents[2] - 2.0));
+      maxX = Math.max(maxX, p.pos[0] + p.halfExtents[0] + 2.0);
+      maxY = Math.max(maxY, p.pos[1] + p.halfExtents[1] + 2.0);
+      maxZ = Math.max(maxZ, p.pos[2] + p.halfExtents[2] + 2.0);
+    };
+
+    // Crushed structural members buckle outward & downward
+    for (const pid of cascade.failedPieces) {
+      const p = pieces[pid];
+      const outDx = p.pos[0] - center[0];
+      const outDy = p.pos[1] - center[1];
+      const outLen = Math.hypot(outDx, outDy) || 1;
+      const outSpeed = 1.8 + rng() * 1.8;
+      dynamicPatches.push({
+        index: pid,
+        mass: p.dynamicMass,
+        halfExtents: p.halfExtents,
+        shapeId: p.shapeId,
+        vel: [(outDx / outLen) * outSpeed, (outDy / outLen) * outSpeed, -2.4 - rng() * 1.4],
+        angVel: [(rng() - 0.5) * 1.5, (rng() - 0.5) * 1.5, (rng() - 0.5) * 0.9],
+        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
+      });
+      expandWake(p);
+    }
+
+    // Detached pieces above/attached to crushed storeys
+    for (const pid of cascade.detachedPieces) {
+      if (cascade.failedPieces.has(pid)) continue;
+      const p = pieces[pid];
+      let vx = 0;
+      let vy = 0;
+      let vz = -1.6;
+      let wx = 0;
+      let wy = 0;
+      let wz = 0;
+      let matched = 0;
+      for (const nid of p.nodeIds) {
+        const m = cascade.detachedNodeMotion.get(nid);
+        if (m) {
+          const rx = p.pos[0] - m.com[0];
+          const ry = p.pos[1] - m.com[1];
+          const rz = p.pos[2] - m.com[2];
+          vx += m.vel[0] + (m.angVel[1] * rz - m.angVel[2] * ry);
+          vy += m.vel[1] + (m.angVel[2] * rx - m.angVel[0] * rz);
+          vz += m.vel[2] + (m.angVel[0] * ry - m.angVel[1] * rx);
+          wx += m.angVel[0];
+          wy += m.angVel[1];
+          wz += m.angVel[2];
+          matched++;
+        }
+      }
+      if (matched > 0) {
+        const invM = 1 / matched;
+        vx *= invM;
+        vy *= invM;
+        vz *= invM;
+        wx *= invM;
+        wy *= invM;
+        wz *= invM;
+      }
+      dynamicPatches.push({
+        index: pid,
+        mass: p.dynamicMass,
+        halfExtents: p.halfExtents,
+        shapeId: p.shapeId,
+        vel: [vx, vy, vz],
+        angVel: [wx, wy, wz],
+        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
+      });
+      expandWake(p);
+    }
+
+    if (!Number.isFinite(minX)) {
+      minX = center[0] - 10;
+      minY = center[1] - 10;
+      minZ = 0;
+      maxX = center[0] + 10;
+      maxY = center[1] + 10;
+      maxZ = 20;
+    }
+
+    return {
+      damage: {
+        dynamicPatches,
+        brokenBondIds,
+        removedCount: 0,
+        failedElementsCount: cascade.failedElementsCount,
+        yieldingElementsCount: cascade.yieldingElementsCount,
+        detachedCount: dynamicPatches.length,
+        stressSolveMs: cascade.totalSolveMs,
+        wakeVolume: { minX, minY, minZ, maxX, maxY, maxZ },
+      },
+      crushedStoreys,
     };
   }
 }
