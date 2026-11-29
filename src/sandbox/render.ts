@@ -1,9 +1,11 @@
-// Zero-copy Three.js WebGPU renderer for the Milestone 1 + 2 + 3 AVBD Physics Sandbox.
-// Owns the GPU body & 65k debris StorageInstancedBufferAttributes (handed directly to
-// GpuAvbdSolver & GpuDebrisSim), renders OBBs and Voronoi convex hulls directly from GPU
-// memory via TSL (skipping BodyFlag.Parked and rendering blackbody heated steel via
-// BODY_HEAT_SHIFT), and renders 3-stage spiderweb/splintering glass, exposed bent rebar
-// cages, twin thermal cutting laser beams, cooling thermal scars, and the deformable heightfield.
+// Zero-copy Three.js WebGPU renderer for the Milestone 1 + 2 + 3 + 4 AVBD Physics Sandbox.
+// Owns the GPU body, 65k debris, and 16k 3D fluid puff StorageInstancedBufferAttributes
+// (handed directly to GpuAvbdSolver, GpuDebrisSim, and GpuFluidSim), renders OBBs and Voronoi
+// convex hulls directly from GPU memory via TSL (skipping BodyFlag.Parked, shading architectural
+// materials, metallic multi-part cars, lamp posts, charred burnt wreckage, and blackbody heated
+// steel), renders zero-copy 3D fluid dust/fireball/soot billowing clouds, dynamic explosion point
+// lights, 3-stage spiderweb/splintering glass, exposed bent rebar cages, twin thermal cutting
+// laser beams, cooling thermal scars, and the deformable heightfield.
 
 import {
   abs,
@@ -40,6 +42,7 @@ import {
   smoothstep,
   step,
   storage,
+  texture,
   transformNormalToView,
   TWO_PI,
   uint,
@@ -54,17 +57,23 @@ import * as THREE from 'three/webgpu';
 import type { DeformableHeightfield } from '../physics/heightfield.ts';
 import {
   BODY_HEAT_SHIFT,
+  BODY_PAINT_SHIFT,
   BODY_STRIDE_FLOATS,
   BODY_VEC4_COUNT,
   BodyFlag,
   DEBRIS_STRIDE_FLOATS,
   DEBRIS_VEC4_COUNT,
   DEFAULT_MAX_DEBRIS,
+  DEFAULT_MAX_FLUID_PUFFS,
   DebrisKind,
+  FLUID_PUFF_STRIDE_FLOATS,
+  FLUID_PUFF_VEC4_COUNT,
+  FluidPuffKind,
   GLASS_ALL_SECTORS,
   GLASS_SECTOR_COUNT,
   SHAPE_OBB,
   type ConvexHullTemplate,
+  type ExplosionLightState,
   type GlassPaneState,
   type PackedHullLibrary,
   type RebarSegment,
@@ -86,6 +95,7 @@ export interface SandboxAdapterInfo {
 const MAX_GLASS_PANES = 1024;
 const MAX_REBAR_HALVES = 12288;
 const MAX_THERMAL_SCARS = 64;
+const MAX_EXPLOSION_LIGHTS = 4;
 
 /** Sun direction (unit vector pointing toward the sun in Z-up world coordinates). */
 const SUN_DIR = new THREE.Vector3(-0.68, -0.42, 0.60).normalize();
@@ -276,12 +286,81 @@ function buildDebrisShardGeometry(): THREE.InstancedBufferGeometry {
   return geom;
 }
 
+/** Bake a 128x128 seamlessly tileable multi-octave FBM cloud DataTexture (R=broad billow, G=fine detail, B=swirl). */
+function buildTileableCloudTexture(size = 128): THREE.DataTexture {
+  const hash2 = (ix: number, iy: number, period: number, seed: number): number => {
+    const x = ((ix % period) + period) % period;
+    const y = ((iy % period) + period) % period;
+    let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(seed, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  };
+
+  const tileNoise = (u: number, v: number, period: number, seed: number): number => {
+    const gx = u * period;
+    const gy = v * period;
+    const x0 = Math.floor(gx);
+    const y0 = Math.floor(gy);
+    const fx = gx - x0;
+    const fy = gy - y0;
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const n00 = hash2(x0, y0, period, seed);
+    const n10 = hash2(x0 + 1, y0, period, seed);
+    const n01 = hash2(x0, y0 + 1, period, seed);
+    const n11 = hash2(x0 + 1, y0 + 1, period, seed);
+    const nx0 = n00 + (n10 - n00) * sx;
+    const nx1 = n01 + (n11 - n01) * sx;
+    return nx0 + (nx1 - nx0) * sy;
+  };
+
+  const tileFbm = (u: number, v: number, baseFreq: number, octaves: number, seed: number): number => {
+    let sum = 0;
+    let amp = 0.5;
+    let norm = 0;
+    let freq = baseFreq;
+    for (let o = 0; o < octaves; o++) {
+      sum += tileNoise(u, v, freq, seed + o * 31) * amp;
+      norm += amp;
+      amp *= 0.52;
+      freq *= 2;
+    }
+    return sum / norm;
+  };
+
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const broad = tileFbm(u, v, 4, 4, 17);
+      const detail = tileFbm(u + 0.37, v + 0.61, 8, 3, 97);
+      const swirl = tileFbm(u + 0.19, v + 0.83, 6, 3, 211);
+      const o = (y * size + x) * 4;
+      data[o + 0] = Math.max(0, Math.min(255, Math.round(broad * 255)));
+      data[o + 1] = Math.max(0, Math.min(255, Math.round(detail * 255)));
+      data[o + 2] = Math.max(0, Math.min(255, Math.round(swirl * 255)));
+      data[o + 3] = 255;
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class SandboxRenderer {
   readonly canvas: HTMLCanvasElement;
   readonly renderer: THREE.WebGPURenderer;
   readonly scene = new THREE.Scene();
   readonly maxBodies: number;
   readonly maxDebris: number;
+  readonly maxFluidPuffs: number;
 
   device!: GPUDevice;
   adapter: SandboxAdapterInfo = { vendor: '', architecture: '', description: '', fallback: false };
@@ -289,15 +368,21 @@ export class SandboxRenderer {
   bodyBuffer!: GPUBuffer;
   debrisAttr!: THREE.StorageInstancedBufferAttribute;
   debrisBuffer!: GPUBuffer;
+  fluidAttr!: THREE.StorageInstancedBufferAttribute;
+  fluidBuffer!: GPUBuffer;
 
   private bodyNode!: N;
   private debrisNode!: N;
+  private fluidNode!: N;
   private readonly uSleepTint = uniform(0);
   private readonly uSunDir = uniform(SUN_DIR.clone());
   private sleepTintOn = false;
   private dome!: THREE.Mesh;
   private shapeGeometries: THREE.InstancedBufferGeometry[] = [];
   private debrisGeometry: THREE.InstancedBufferGeometry | null = null;
+  private fluidGeometry: THREE.InstancedBufferGeometry | null = null;
+  private fluidCloudTexture: THREE.DataTexture | null = null;
+  private readonly explosionLights: THREE.PointLight[] = [];
   private hfMesh: THREE.Mesh | null = null;
   private hfGeometry: THREE.PlaneGeometry | null = null;
   private lastHfVersion = -1;
@@ -337,10 +422,16 @@ export class SandboxRenderer {
   private scarRightAttr!: THREE.InstancedBufferAttribute;
   private scarUpAttr!: THREE.InstancedBufferAttribute;
 
-  constructor(canvas: HTMLCanvasElement, maxBodies: number, maxDebris = DEFAULT_MAX_DEBRIS) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    maxBodies: number,
+    maxDebris = DEFAULT_MAX_DEBRIS,
+    maxFluidPuffs = DEFAULT_MAX_FLUID_PUFFS,
+  ) {
     this.canvas = canvas;
     this.maxBodies = maxBodies;
     this.maxDebris = maxDebris;
+    this.maxFluidPuffs = maxFluidPuffs;
 
     this.renderer = new THREE.WebGPURenderer({
       canvas,
@@ -366,6 +457,7 @@ export class SandboxRenderer {
     device: GPUDevice;
     bodyBuffer: GPUBuffer;
     debrisBuffer: GPUBuffer;
+    fluidBuffer: GPUBuffer;
     adapter: SandboxAdapterInfo;
   }> {
     const gpu = navigator.gpu;
@@ -422,8 +514,22 @@ export class SandboxRenderer {
     }
     this.debrisBuffer = gpuDebrisBuf;
 
+    // 3. Zero-copy StorageInstancedBufferAttribute for 16k GPU 3D fluid puffs (16 f32 = 4 vec4 per puff = 1 MB).
+    this.fluidAttr = new THREE.StorageInstancedBufferAttribute(
+      new Float32Array(this.maxFluidPuffs * FLUID_PUFF_STRIDE_FLOATS),
+      4,
+    );
+    this.fluidNode = storage(this.fluidAttr, 'vec4', this.maxFluidPuffs * FLUID_PUFF_VEC4_COUNT).toReadOnly();
+    backend.createStorageAttribute(this.fluidAttr);
+    const gpuFluidBuf = backend.get(this.fluidAttr)?.buffer as GPUBuffer | undefined;
+    if (!gpuFluidBuf) {
+      throw new Error('Three.js WebGPU backend failed to allocate GPU buffer for fluid puff storage attribute');
+    }
+    this.fluidBuffer = gpuFluidBuf;
+
     this.setupShapeMeshes(hulls);
     this.setupDebrisMesh();
+    this.setupFluidMesh();
     this.setupGlassMesh();
     this.setupRebarMesh();
     this.setupThermalBeams();
@@ -435,6 +541,7 @@ export class SandboxRenderer {
       device: this.device,
       bodyBuffer: this.bodyBuffer,
       debrisBuffer: this.debrisBuffer,
+      fluidBuffer: this.fluidBuffer,
       adapter: this.adapter,
     };
   }
@@ -464,6 +571,15 @@ export class SandboxRenderer {
     hemi.position.set(0, 0, 1);
 
     this.scene.add(sun, sun.target, hemi);
+
+    // Milestone 4: Pool of 4 real-time dynamic explosion point lights (intensity 0 when idle).
+    for (let i = 0; i < MAX_EXPLOSION_LIGHTS; i++) {
+      const pt = new THREE.PointLight(0xff7b24, 0, 56, 2);
+      pt.position.set(0, 0, -100);
+      pt.castShadow = false;
+      this.scene.add(pt);
+      this.explosionLights.push(pt);
+    }
   }
 
   private setupSky(): void {
@@ -538,17 +654,25 @@ export class SandboxRenderer {
     const sleepingF: N = select(bitAnd(flagsU, uint(BodyFlag.Sleeping)).notEqual(uint(0)), float(1), float(0));
     const staticF: N = select(bitAnd(flagsU, uint(BodyFlag.Static)).notEqual(uint(0)), float(1), float(0));
 
-    // Unpack 8-bit thermal heat from bits 16..23 (BODY_HEAT_SHIFT = 16).
+    // Unpack 8-bit thermal heat (bits 16..23) and 4-bit paint/variant id (bits 24..27).
     const heatU: N = bitAnd(shiftRight(flagsU, uint(BODY_HEAT_SHIFT)), uint(0xff));
     const heatF: N = float(heatU).div(255.0);
+    const paintU: N = bitAnd(shiftRight(flagsU, uint(BODY_PAINT_SHIFT)), uint(0x0f));
+    const paintF: N = float(paintU);
     const isFracChunkF: N = select(
       bitAnd(flagsU, uint(BodyFlag.FracturedChunk)).notEqual(uint(0)),
       float(1),
       float(0),
     );
+    const isBurntF: N = select(
+      bitAnd(flagsU, uint(BodyFlag.Burnt)).notEqual(uint(0)),
+      float(1),
+      float(0),
+    );
 
-    // Classify architectural material directly from GPU BodyFlag bits (zero-copy):
-    // 0 = default M1 rubble, 1 = Asphalt, 2 = Concrete, 3 = Core, 4 = Steel, 5 = Facade, 6 = Partition
+    // Classify architectural & M4 material directly from GPU BodyFlag bits (zero-copy):
+    // 0 = default M1 rubble, 1 = Asphalt, 2 = Concrete, 3 = Core, 4 = Steel, 5 = Facade, 6 = Partition,
+    // 7 = Prop (street lamp / sign steel), 8 = Car (multi-part vehicle)
     let matCode: N = float(0);
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Concrete)).notEqual(uint(0)), float(2), matCode);
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Core)).notEqual(uint(0)), float(3), matCode);
@@ -556,12 +680,14 @@ export class SandboxRenderer {
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Partition)).notEqual(uint(0)), float(6), matCode);
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Steel)).notEqual(uint(0)), float(4), matCode);
     matCode = select(bitAnd(flagsU, uint(BodyFlag.Asphalt)).notEqual(uint(0)), float(1), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Prop)).notEqual(uint(0)), float(7), matCode);
+    matCode = select(bitAnd(flagsU, uint(BodyFlag.Car)).notEqual(uint(0)), float(8), matCode);
 
     const instF: N = float(instanceIndex);
     const shadeHash: N = fract(sin(instF.mul(12.9898).add(78.233)).mul(43758.5453));
 
     const vState: N = varying(vec4(sleepingF, staticF, matCode, shadeHash));
-    const vThermal: N = varying(vec2(heatF, isFracChunkF));
+    const vThermal: N = varying(vec4(heatF, isFracChunkF, paintF, isBurntF));
     const vLocal: N = varying(localScaled);
 
     const material = new THREE.MeshStandardNodeMaterial();
@@ -574,6 +700,8 @@ export class SandboxRenderer {
     const vHash = vState.w;
     const vHeat: N = vThermal.x;
     const vFracChunk: N = vThermal.y;
+    const vPaint: N = vThermal.z;
+    const vBurnt = vThermal.w.greaterThan(0.5);
 
     const isAsphalt = abs(mCode.sub(1.0)).lessThan(0.3);
     const isConcrete = abs(mCode.sub(2.0)).lessThan(0.3);
@@ -581,6 +709,8 @@ export class SandboxRenderer {
     const isSteel = abs(mCode.sub(4.0)).lessThan(0.3);
     const isFacade = abs(mCode.sub(5.0)).lessThan(0.3);
     const isPartition = abs(mCode.sub(6.0)).lessThan(0.3);
+    const isProp = abs(mCode.sub(7.0)).lessThan(0.3);
+    const isCar = abs(mCode.sub(8.0)).lessThan(0.3);
 
     // Procedural aggregate & weathering in local chunk space so texture rolls with the body.
     const grit = mx_noise_float(vLocal.mul(6.0).add(vHash.mul(17.0))).mul(0.5).add(0.5);
@@ -603,6 +733,25 @@ export class SandboxRenderer {
     const partitionCol = hexVec3('#e2ddd3').mul(grit.mul(0.08).add(0.96));
     const asphaltCol = hexVec3('#2c2d30').mul(grit.mul(0.42).add(0.76));
 
+    // Milestone 4 street props & multi-part car paint palette:
+    const propCol = hexVec3('#4e5760').mul(grit.mul(0.14).add(0.92));
+    const isCarWheel = isCar.and(vPaint.greaterThan(14.5));
+    const isCarGlass = isCar.and(abs(vPaint.sub(14.0)).lessThan(0.4));
+    let carPaintCol: N = hexVec3('#b82424'); // 0: crimson red
+    carPaintCol = select(abs(vPaint.sub(1.0)).lessThan(0.4), hexVec3('#2f557d'), carPaintCol); // 1: slate blue
+    carPaintCol = select(abs(vPaint.sub(2.0)).lessThan(0.4), hexVec3('#b8bec7'), carPaintCol); // 2: metallic silver
+    carPaintCol = select(abs(vPaint.sub(3.0)).lessThan(0.4), hexVec3('#d99e26'), carPaintCol); // 3: taxi ochre
+    carPaintCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), hexVec3('#e2dfd7'), carPaintCol); // 4: pearl white
+    carPaintCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), hexVec3('#2d3e36'), carPaintCol); // 5: forest charcoal
+    const carTireCol = hexVec3('#16171a').mul(grit.mul(0.18).add(0.90));
+    const carGlassCol = hexVec3('#1c2e38');
+    let carCol: N = carPaintCol.mul(grit.mul(0.06).add(0.97));
+    carCol = select(isCarGlass, carGlassCol, carCol);
+    carCol = select(isCarWheel, carTireCol, carCol);
+
+    // Charred soot/twisted metal override when BodyFlag.Burnt is set.
+    const burntCol = hexVec3('#181716').mul(cloud.mul(0.38).add(0.72));
+
     let naturalCol: N = select(isStatic, staticGrey, rubbleBase.mul(grain));
     naturalCol = select(isConcrete, concreteSlabCol, naturalCol);
     naturalCol = select(isCore, coreCol, naturalCol);
@@ -610,10 +759,13 @@ export class SandboxRenderer {
     naturalCol = select(isPartition, partitionCol, naturalCol);
     naturalCol = select(isSteel, steelCol, naturalCol);
     naturalCol = select(isAsphalt, asphaltCol, naturalCol);
+    naturalCol = select(isProp, propCol, naturalCol);
+    naturalCol = select(isCar, carCol, naturalCol);
 
     // Freshly fractured Voronoi sub-chunks expose rougher, slightly dusty interior concrete aggregate.
     const rawConcrete = naturalCol.mul(grit.mul(0.28).add(0.82)).add(vec3(0.04, 0.036, 0.03));
     naturalCol = mix(naturalCol, rawConcrete, vFracChunk.mul(0.55));
+    naturalCol = select(vBurnt, burntCol, naturalCol);
 
     // Sleep / Stress-State overlay palette (T or 8 key / ?sleepTint=1):
     const awakeTint = mix(vec3(0.76, 0.34, 0.16), vec3(0.88, 0.49, 0.24), vHash).mul(grain);
@@ -636,20 +788,32 @@ export class SandboxRenderer {
     rough = select(isPartition, float(0.94), rough);
     rough = select(isAsphalt, float(0.82), rough);
     rough = select(isSteel, mix(float(0.36), float(0.72), this.uSleepTint), rough);
+    rough = select(isProp, mix(float(0.42), float(0.74), this.uSleepTint), rough);
+    const carRough: N = select(isCarWheel, float(0.92), select(isCarGlass, float(0.08), float(0.20)));
+    rough = select(isCar, mix(carRough, float(0.72), this.uSleepTint), rough);
     rough = mix(rough, float(0.95), vFracChunk.mul(0.5));
+    rough = select(vBurnt, float(0.88), rough);
 
     let metal: N = float(0.02);
     metal = select(isFacade, float(0.03), metal);
     metal = select(isPartition, float(0.0), metal);
     metal = select(isSteel, mix(float(0.48), float(0.10), this.uSleepTint), metal);
+    metal = select(isProp, mix(float(0.62), float(0.10), this.uSleepTint), metal);
+    const carMetal: N = select(isCarWheel, float(0.02), select(isCarGlass, float(0.25), float(0.64)));
+    metal = select(isCar, mix(carMetal, float(0.08), this.uSleepTint), metal);
+    metal = select(vBurnt, float(0.18), metal);
 
-    // Milestone 3: Vivid blackbody heated steel emissive glow (dark cherry red -> molten orange -> white-hot).
+    // Milestone 3 + 4: Vivid blackbody heated steel emissive glow + glowing charred ember rim on burnt cars.
     const heatOn: N = smoothstep(0.02, 0.08, vHeat);
     const cherryToOrange: N = mix(vec3(0.55, 0.02, 0.0), vec3(2.8, 0.48, 0.03), smoothstep(0.02, 0.48, vHeat));
     const orangeToYellow: N = mix(cherryToOrange, vec3(4.8, 1.85, 0.20), smoothstep(0.48, 0.84, vHeat));
     const whiteHotTip: N = mix(orangeToYellow, vec3(7.5, 5.4, 2.8), smoothstep(0.84, 1.0, vHeat));
     const heatMod: N = grit.mul(0.24).add(0.88);
-    const blackbodyEmissive: N = whiteHotTip.mul(heatOn).mul(heatMod);
+    const emberRim: N = pow(float(1.0).sub(abs(dot(normalize(positionViewDirection), normalize(normalView)))), 2.2)
+      .mul(0.65)
+      .add(smoothstep(0.52, 0.85, cloud).mul(0.55));
+    const burntEmber: N = vec3(2.6, 0.45, 0.03).mul(emberRim).mul(heatOn).mul(vHeat.mul(0.85).add(0.15));
+    const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod));
 
     material.colorNode = mix(naturalCol, stateCol, this.uSleepTint);
     material.emissiveNode = blackbodyEmissive;
@@ -781,6 +945,160 @@ export class SandboxRenderer {
     mesh.receiveShadow = true;
     this.scene.add(mesh);
     this.debrisGeometry = geom;
+  }
+
+  /** Milestone 4: Zero-copy 16k GPU 3D fluid dust / fireball / black soot volumetric billboard pass. */
+  private setupFluidMesh(): void {
+    // Layout matches src/physics/gpu/fluid-sim.ts (4 x vec4 = 16 floats = 64 bytes per puff):
+    // vec4[0]: pos.xyz, radius (<= 0 = dead/hidden)
+    // vec4[1]: vel.xyz, life (<= 0 = dead)
+    // vec4[2]: age, density (0..1), fireTemp (0..1), sunLight (0.25..1.0)
+    // vec4[3]: color.rgb (linear albedo), bitcast<f32>(kind4 | (seed8 << 8) | (grow8 << 16))
+    const quad = new THREE.PlaneGeometry(2, 2);
+    const geom = new THREE.InstancedBufferGeometry();
+    geom.index = quad.index;
+    geom.setAttribute('position', quad.getAttribute('position'));
+    geom.instanceCount = 0;
+
+    this.fluidCloudTexture = buildTileableCloudTexture(128);
+
+    const at = instanceIndex.mul(FLUID_PUFF_VEC4_COUNT);
+    const posRad: N = this.fluidNode.element(at);
+    const velLife: N = this.fluidNode.element(at.add(1));
+    const ageDenTempLight: N = this.fluidNode.element(at.add(2));
+    const colMeta: N = this.fluidNode.element(at.add(3));
+
+    const pPos: N = posRad.xyz;
+    const pRadiusRaw: N = posRad.w;
+    const pLife: N = velLife.w;
+    const pAge: N = ageDenTempLight.x;
+    const pDensityRaw: N = ageDenTempLight.y;
+    const pTemp: N = ageDenTempLight.z;
+    const pSunLight: N = ageDenTempLight.w;
+    const pCol: N = colMeta.xyz;
+    const metaU: N = floatBitsToUint(colMeta.w);
+
+    const kindU: N = bitAnd(metaU, uint(0x0f));
+    const seedU: N = bitAnd(shiftRight(metaU, uint(8)), uint(0xff));
+    const seedF: N = float(seedU).div(255.0);
+
+    // Distance fade near camera so flying/orbiting close to dust never blacks out the viewport.
+    const toCamVec: N = cameraPosition.sub(pPos);
+    const camDist: N = max(length(toCamVec), float(1e-3));
+    const toCam: N = toCamVec.div(camDist);
+    const nearFade: N = smoothstep(2.0, 8.0, camDist);
+
+    // Smooth late-life fade + hard radius cap (<= 5.2 m) to keep fragment overdraw locked at 60 FPS.
+    const lifeFade: N = smoothstep(0.0, 0.85, pLife);
+    const effDensity: N = clamp(pDensityRaw, 0.0, 1.0).mul(lifeFade);
+    const pRadius: N = min(pRadiusRaw, float(5.2));
+
+    // Collapse dead, faded, or camera-clipped puffs to degenerate zero-area tris in vertex shader.
+    const alive: N = pRadius
+      .greaterThan(0.02)
+      .and(pLife.greaterThan(0.02))
+      .and(effDensity.greaterThan(0.015))
+      .and(nearFade.greaterThan(0.01));
+
+    // Camera-facing Z-up billboard basis with gentle per-puff swirl rotation.
+    const refUp: N = select(abs(toCam.z).lessThan(0.98), vec3(0, 0, 1), vec3(0, 1, 0));
+    const right: N = normalize(cross(refUp, toCam));
+    const up: N = cross(toCam, right);
+
+    const rotAngle: N = seedF.mul(TWO_PI).add(pAge.mul(seedF.sub(0.5)).mul(0.75));
+    const cR: N = cos(rotAngle);
+    const sR: N = sin(rotAngle);
+    const bRight: N = right.mul(cR).add(up.mul(sR));
+    const bUp: N = up.mul(cR).sub(right.mul(sR));
+
+    const worldPos: N = pPos
+      .add(bRight.mul(positionGeometry.x.mul(pRadius)))
+      .add(bUp.mul(positionGeometry.y.mul(pRadius)));
+
+    const vUV: N = varying(positionGeometry.xy);
+    const vCloud: N = varying(vec4(pAge, effDensity, pTemp, pSunLight));
+    const vColSeed: N = varying(vec4(pCol, seedF));
+    const vKindFade: N = varying(vec2(float(kindU), nearFade));
+
+    const mat = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    mat.positionNode = select(alive, worldPos, vec3(0, 0, -5000));
+
+    const vAge: N = vCloud.x;
+    const vDensity: N = clamp(vCloud.y, 0.0, 1.0);
+    const vTemp: N = clamp(vCloud.z, 0.0, 1.2);
+    const vSunLight: N = clamp(vCloud.w, 0.25, 1.0);
+    const vAlbedo: N = vColSeed.xyz;
+    const vSeed: N = vColSeed.w;
+    const vKind: N = vKindFade.x;
+    const vNearFade: N = vKindFade.y;
+
+    const isSootKind: N = abs(vKind.sub(float(FluidPuffKind.Soot))).lessThan(0.3);
+    const isFireKind: N = abs(vKind.sub(float(FluidPuffKind.Fire))).lessThan(0.3);
+
+    // Fast single-lookup pre-baked 128x128 tileable FBM cloud texture (~10x faster than per-pixel 3D FBM).
+    const r: N = length(vUV);
+    const uvNoise: N = vec2(
+      vUV.x.mul(0.42).add(vSeed.mul(1.73)).add(vAge.mul(0.03)),
+      vUV.y.mul(0.42).add(vSeed.mul(2.91)).sub(vAge.mul(0.06)),
+    );
+    const cloudSample: N = texture(this.fluidCloudTexture, uvNoise);
+    const fbm: N = cloudSample.r;
+    const detail: N = cloudSample.g;
+    const billow: N = fbm.mul(0.68).add(detail.mul(0.32));
+
+    const warpedR: N = r.add(float(0.47).sub(billow).mul(0.74));
+    const cloudMask: N = smoothstep(0.95, 0.22, warpedR);
+
+    // Volumetric shading illusion across billow crests & undersides + GPU directional sunLight.
+    const topLight: N = clamp(vUV.y.mul(0.32).add(0.72), 0.42, 1.12);
+    const crevice: N = billow.mul(0.40).add(0.66);
+    const rimScatter: N = smoothstep(0.26, 0.86, warpedR).mul(cloudMask).mul(vSunLight);
+
+    // 1. Pyroclastic concrete dust: sunlit sandy/concrete cloud with GPU self-shadowing + warm rim scatter.
+    const dustCol: N = vAlbedo
+      .mul(vSunLight)
+      .mul(topLight)
+      .mul(crevice)
+      .add(vec3(0.24, 0.17, 0.10).mul(rimScatter));
+
+    // 2. Thick rolling dark charcoal black soot (#0e0e10 base with subtle volumetric sunlit billow crests).
+    const sootBase: N = hexVec3('#0e0e10');
+    const sootCrest: N = vec3(0.055, 0.052, 0.058);
+    const sootCol: N = mix(sootBase, sootCrest, billow.mul(vSunLight).mul(topLight));
+
+    // 3. Fireball-to-Soot Blackbody Ramp: incandescent yellow-white core -> fiery orange-red -> rolling black soot.
+    const flameCore: N = smoothstep(0.88, 0.10, warpedR.sub(detail.mul(0.16)));
+    const tLocal: N = clamp(vTemp.mul(flameCore.mul(0.85).add(0.35)).mul(billow.mul(0.60).add(0.68)), 0.0, 1.25);
+    const sootToCrimson: N = mix(sootCol, vec3(2.1, 0.24, 0.015), smoothstep(0.06, 0.34, tLocal));
+    const crimsonToOrange: N = mix(sootToCrimson, vec3(5.0, 1.38, 0.09), smoothstep(0.34, 0.68, tLocal));
+    const orangeToCore: N = mix(crimsonToOrange, vec3(9.2, 6.8, 3.0), smoothstep(0.68, 1.08, tLocal));
+
+    const fireMix: N = smoothstep(0.08, 0.20, vTemp);
+    const smokeCol: N = select(isSootKind.or(isFireKind), sootCol, dustCol);
+    const finalCol: N = mix(smokeCol, orangeToCore, fireMix);
+
+    const baseOpacity: N = select(
+      fireMix.greaterThan(0.25),
+      float(0.88),
+      select(isSootKind.or(isFireKind), float(0.72), float(0.62)),
+    );
+    const alpha: N = clamp(cloudMask.mul(vDensity).mul(vNearFade).mul(baseOpacity), 0.0, 0.92);
+
+    mat.colorNode = finalCol;
+    mat.opacityNode = alpha;
+    mat.alphaTestNode = float(0.015);
+
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.renderOrder = 5;
+    this.scene.add(mesh);
+    this.fluidGeometry = geom;
   }
 
   /** Milestone 3: 3-Stage Instanced Glass Renderer (intact -> spiderweb cracks -> partial jagged teeth -> broken). */
@@ -1451,6 +1769,29 @@ export class SandboxRenderer {
     this.debrisGeometry.instanceCount = Math.max(0, Math.min(count, this.maxDebris));
   }
 
+  setFluidPuffCount(count: number): void {
+    if (!this.fluidGeometry) return;
+    this.fluidGeometry.instanceCount = Math.max(0, Math.min(count, this.maxFluidPuffs));
+  }
+
+  /** Milestone 4: Update pooled dynamic explosion PointLights from OccludedBlastManager. */
+  syncExplosionLights(lights: readonly ExplosionLightState[]): void {
+    for (let i = 0; i < this.explosionLights.length; i++) {
+      const pt = this.explosionLights[i];
+      if (i < lights.length && lights[i].intensity > 0.01) {
+        const src = lights[i];
+        pt.position.set(src.pos[0], src.pos[1], src.pos[2]);
+        // Scale physical decay=2 point light so fireballs dramatically illuminate nearby walls & asphalt.
+        pt.intensity = src.intensity * 18.0;
+        pt.distance = Math.max(18, src.radius * 2.4);
+        pt.color.setRGB(src.color[0], src.color[1], src.color[2]);
+      } else {
+        pt.intensity = 0;
+        pt.position.set(0, 0, -100);
+      }
+    }
+  }
+
   setSleepTint(on: boolean): void {
     this.sleepTintOn = on;
     this.uSleepTint.value = on ? 1 : 0;
@@ -1476,8 +1817,13 @@ export class SandboxRenderer {
     this.hfGeometry?.dispose();
     for (const g of this.shapeGeometries) g.dispose();
     this.debrisGeometry?.dispose();
+    this.fluidGeometry?.dispose();
+    this.fluidCloudTexture?.dispose();
     this.glassGeometry?.dispose();
     this.scarGeometry?.dispose();
+    for (const pt of this.explosionLights) {
+      this.scene.remove(pt);
+    }
     if (this.rebarMesh) {
       this.rebarMesh.geometry.dispose();
       this.scene.remove(this.rebarMesh);

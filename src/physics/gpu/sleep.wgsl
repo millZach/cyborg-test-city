@@ -424,9 +424,11 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
               }
             }
 
-            // Check direct vertical support from a static, sleeping, or settled resting body underneath
-            // Tighter than auditFloating tolerances (HORIZ_TOL=0.10, VERT_TOL=0.22) so 0 floatingSleeping holds
-            if (!onGround && (staticJ || sleepingJ || (speedJ < 0.65 && bJ.vel_sleep.z > -0.35))) {
+            // Check direct vertical support:
+            //   - Bonded structural/prop scenes (bondCount > 0): strict grounded DAG (static or sleeping support only)
+            //   - Unbonded loose rubble heaps (bondCount == 0): allow resting-awake support for fast deep-pile sleep cascade
+            let allowRestingAwake = (params.bondCount == 0u) && (speedJ < 0.65 && bJ.vel_sleep.z > -0.35);
+            if (!onGround && (staticJ || sleepingJ || allowRestingAwake)) {
               let horizOverlap = (trueMaxJ.x >= trueMinI.x - 0.08) && (trueMinJ.x <= trueMaxI.x + 0.08) &&
                                  (trueMaxJ.y >= trueMinI.y - 0.08) && (trueMinJ.y <= trueMaxI.y + 0.08);
               let belowAndTouching = (bJ.pos_invMass.z < b.pos_invMass.z - 0.01) &&

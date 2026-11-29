@@ -73,11 +73,28 @@ export const BodyFlag = {
   // Milestone 3 fracture / thermal bits:
   Parked: 1 << 11, // Level-0 piece replaced by Voronoi sub-chunks (hidden & skipped by solver)
   FracturedChunk: 1 << 12, // Level-1 Voronoi sub-chunk
+  // Milestone 4 cars & props bits:
+  Car: 1 << 13, // multi-part bonded vehicle body/panel
+  Burnt: 1 << 14, // charred/burnt wreckage after fuel-tank detonation
+  Prop: 1 << 15, // street lamp post, sign, or metal prop
 } as const;
 
 /** 8-bit thermal heat (0..255 -> 0.0..1.0) packed in bits 16..23 of Body.flags. */
 export const BODY_HEAT_SHIFT = 16;
 export const BODY_HEAT_MASK = 0xff << BODY_HEAT_SHIFT;
+
+/** 4-bit paint / sub-part variant (0..15) packed in bits 24..27 of Body.flags (e.g. car paint / wheel). */
+export const BODY_PAINT_SHIFT = 24;
+export const BODY_PAINT_MASK = 0x0f << BODY_PAINT_SHIFT;
+
+export function packBodyPaint(flags: number, paintId: number): number {
+  const p = Math.max(0, Math.min(15, paintId | 0));
+  return ((flags & ~BODY_PAINT_MASK) | (p << BODY_PAINT_SHIFT)) >>> 0;
+}
+
+export function unpackBodyPaint(flags: number): number {
+  return (flags >>> BODY_PAINT_SHIFT) & 0x0f;
+}
 
 export function packBodyHeat(flags: number, heat01: number): number {
   const q = Math.max(0, Math.min(255, Math.round(heat01 * 255)));
@@ -568,4 +585,144 @@ export interface M3Stats {
   heatedSteelSevered: number;
   crushedLowerStoreys: number;
   thermalScarsActive: number;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 4: Shared GPU 3D Fluid Grid (Pyroclastic Dust, Fireballs & Soot)
+// ---------------------------------------------------------------------------
+export const FLUID_PUFF_STRIDE_FLOATS = 16;
+export const FLUID_PUFF_STRIDE_BYTES = FLUID_PUFF_STRIDE_FLOATS * 4;
+export const FLUID_PUFF_VEC4_COUNT = 4;
+export const DEFAULT_MAX_FLUID_PUFFS = 16384;
+
+export const FluidPuffKind = {
+  Dust: 0, // concrete/masonry pyroclastic cloud
+  Fire: 1, // incandescent explosion fireball -> cools into black soot
+  Soot: 2, // thick rolling black fuel smoke
+} as const;
+export type FluidPuffKind = (typeof FluidPuffKind)[keyof typeof FluidPuffKind];
+
+export interface FluidGridConfig {
+  nx: number; // default 64
+  ny: number; // default 64
+  nz: number; // default 48
+  /** World bounds of the 3D fluid domain (metres, Z-up). */
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  maxPuffs?: number;
+}
+
+export interface FluidEmitter {
+  pos: Vec3;
+  radius: number;
+  vel: Vec3;
+  /** Radial outward burst speed added around pos (m/s). */
+  radialSpeed: number;
+  dust: number; // 0..1 dust density injection
+  fire: number; // 0..1 fireball temperature injection
+  soot: number; // 0..1 black soot injection
+}
+
+export interface FluidPuffSpawn {
+  pos: Vec3;
+  vel: Vec3;
+  radius: number; // initial puff radius (m)
+  growRate: number; // radius expansion (m/s)
+  life: number; // seconds
+  density: number; // 0..1 opacity/density
+  temp: number; // 0..1 fireball temperature (cools -> dark soot)
+  kind: FluidPuffKind;
+  color: Vec3; // base dust/smoke albedo (linear RGB)
+}
+
+export interface FluidStats {
+  gridVoxels: number;
+  maxPuffs: number;
+  activePuffsEstimate: number;
+  emittedTotal: number;
+  gpuFluidMs: number;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 4: Multi-Part Cars, Bending Props, Occluded Blasts & Compaction
+// ---------------------------------------------------------------------------
+export type CarPartKind =
+  | 'chassis'
+  | 'cabin'
+  | 'hood'
+  | 'trunk'
+  | 'door-l'
+  | 'door-r'
+  | 'wheel-fl'
+  | 'wheel-fr'
+  | 'wheel-rl'
+  | 'wheel-rr';
+
+export interface MultiPartCar {
+  id: number;
+  center: Vec3;
+  heading: number;
+  paintId: number;
+  /** Body indices in GpuAvbdSolver belonging to this car. */
+  bodyIds: number[];
+  chassisBodyId: number;
+  cabinBodyId: number;
+  panelBodyIds: number[]; // hood, trunk, doors
+  wheelBodyIds: number[];
+  /** GPU bond indices tying this car's parts together. */
+  bondIds: number[];
+  /** Thermal/impact fuse state. */
+  heat: number; // 0..1 (reaches 1.0 -> ignites)
+  fuseTimer: number; // < 0 unlit, >= 0 counts down to detonation
+  crushed: boolean;
+  exploded: boolean;
+  chained: boolean;
+  burnRemaining: number; // seconds wreck keeps emitting fire/black smoke
+}
+
+export interface BendingProp {
+  id: number;
+  kind: 'lamp-post' | 'street-sign';
+  basePos: Vec3;
+  bodyIds: number[];
+  bondIds: number[]; // ductile steel bonds along pole
+  bent: boolean;
+  snapped: boolean;
+}
+
+export interface ExplosionLightState {
+  pos: Vec3;
+  intensity: number;
+  radius: number;
+  color: Vec3;
+  age: number;
+  duration: number;
+}
+
+export interface CompactionResult {
+  compactedBodyIds: number[];
+  compactedCount: number;
+  dirtyBounds: [number, number, number, number] | null;
+  maxMoundZ: number;
+  volumeAddedM3: number;
+}
+
+export interface M4Stats {
+  carsTotal: number;
+  carsExploded: number;
+  carsCrushed: number;
+  carsChainExploded: number;
+  carPartsDetached: number;
+  lampPostsTotal: number;
+  lampPostsBent: number;
+  fluidActivePuffs: number;
+  fluidGpuMs: number;
+  compactedChunks: number;
+  moundMaxZ: number;
+  activeExplosionLights: number;
+  occludedBlastsCount: number;
 }

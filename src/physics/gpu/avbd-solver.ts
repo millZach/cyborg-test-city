@@ -1344,9 +1344,10 @@ export class GpuAvbdSolver {
       const invMass = 1 / p.mass;
       const invI = computeBodyInvInertia(p.halfExtents, p.mass, p.shapeId, this.hulls);
       const existingHeat = this.bodyFlagsCache[p.index] & BODY_HEAT_MASK;
+      const existingBurnt = this.bodyFlagsCache[p.index] & BodyFlag.Burnt;
       const baseFlags =
         p.flags !== undefined
-          ? ((p.flags & BODY_HEAT_MASK) !== 0 ? p.flags : ((p.flags | existingHeat) >>> 0))
+          ? ((((p.flags & BODY_HEAT_MASK) !== 0 ? p.flags : (p.flags | existingHeat)) | existingBurnt) >>> 0)
           : this.bodyFlagsCache[p.index];
       const nextFlags = (baseFlags & clearMask) >>> 0;
       this.bodyFlagsCache[p.index] = nextFlags;
@@ -1446,6 +1447,58 @@ export class GpuAvbdSolver {
         this.bodyBuffer,
         u.index * BODY_STRIDE_BYTES + B_FLAGS * 4,
         flagStaging.subarray(i, i + 1) as BufferSource,
+      );
+    }
+  }
+
+  /**
+   * Cleanly sets and/or clears flag bits (e.g. BodyFlag.Burnt) in bodyBuffer on GPU
+   * without touching pos/vel/quat/heat/paint bits.
+   */
+  markBodiesFlags(updates: { index: number; setMask?: number; clearMask?: number }[]): void {
+    if (this.destroyed || updates.length === 0 || this.bodyCount === 0) return;
+
+    const flagStaging = new Uint32Array(updates.length);
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      if (u.index < 0 || u.index >= this.bodyCount) continue;
+
+      const prevFlags = this.bodyFlagsCache[u.index];
+      const cleared = u.clearMask !== undefined ? (prevFlags & ~u.clearMask) >>> 0 : prevFlags;
+      const nextFlags = u.setMask !== undefined ? (cleared | u.setMask) >>> 0 : cleared;
+      if (nextFlags === prevFlags) continue;
+
+      this.bodyFlagsCache[u.index] = nextFlags;
+      flagStaging[i] = nextFlags;
+      this.device.queue.writeBuffer(
+        this.bodyBuffer,
+        u.index * BODY_STRIDE_BYTES + B_FLAGS * 4,
+        flagStaging.subarray(i, i + 1) as BufferSource,
+      );
+    }
+  }
+
+  /**
+   * Updates half_shape.xyz (half-extents) in bodyBuffer without altering shapeId or pose/velocity
+   * (e.g. physically flattening/crushing a car cabin roof under a falling concrete slab).
+   */
+  scaleBodyHalfExtents(updates: { index: number; halfExtents: Vec3 }[]): void {
+    if (this.destroyed || updates.length === 0 || this.bodyCount === 0) return;
+
+    const halfStaging = new Float32Array(updates.length * 3);
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i];
+      if (u.index < 0 || u.index >= this.bodyCount) continue;
+
+      const off = i * 3;
+      halfStaging[off + 0] = Math.max(1e-3, u.halfExtents[0]);
+      halfStaging[off + 1] = Math.max(1e-3, u.halfExtents[1]);
+      halfStaging[off + 2] = Math.max(1e-3, u.halfExtents[2]);
+
+      this.device.queue.writeBuffer(
+        this.bodyBuffer,
+        u.index * BODY_STRIDE_BYTES + B_HALF_X * 4,
+        halfStaging.subarray(off, off + 3) as BufferSource,
       );
     }
   }
