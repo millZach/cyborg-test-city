@@ -139,6 +139,8 @@ class Bits {
 // ------------------------------------------------------------------------------------------
 
 const MAX_DUST = 6000;
+/** Metres from the camera: dust nearer than the first is not drawn, and it is at full strength from the second on. */
+const NEAR_FADE = [1.5, 9];
 /** The grid dust shades itself against: cells of CELL metres over the district. */
 const CELL = 4;
 const GRID = [72, 72, 26];
@@ -239,7 +241,9 @@ class Dust {
     // soft where it meets the ground and the pieces
     const sceneZ = perspectiveDepthToViewZ(viewportDepthTexture(screenUV).r, cameraNear, cameraFar);
     const soft = clamp(positionView.z.sub(sceneZ).div(vSize.mul(0.45)), 0, 1);
-    material.opacityNode = puff.a.mul(vCol.a).mul(soft);
+    // thin close to the camera: a camera inside a cloud sees a few metres through it, not a flat sheet
+    const near = clamp(positionView.z.negate().sub(NEAR_FADE[0]).div(NEAR_FADE[1] - NEAR_FADE[0]), 0, 1);
+    material.opacityNode = puff.a.mul(vCol.a).mul(soft).mul(near.mul(near));
     const quad = new THREE.PlaneGeometry(2, 2);
     const geometry = new THREE.InstancedBufferGeometry();
     geometry.index = quad.index;
@@ -485,20 +489,25 @@ export class Effects {
     this.dust.puff(at, [vel[0] * 0.6 + rand(-2, 2), vel[1] * 0.6 + rand(-2, 2), vel[2] * 0.6 + rand(-1, 1)], { size: rand(0.7, 1.2), growth: rand(1.5, 2.8), life: rand(3, 6), alpha: rand(0.16, 0.26), drag: 1.1, lift: 0.05, tint });
   }
 
-  /** A shock through the ground at `at`: a ring of the desert floor thrown up and out to `radius`, and a column over the middle. */
+  /**
+   * A shock through the ground at `at`: a low wall of the desert floor that races out from the
+   * middle and dies at about `radius`, and a thin haze behind it that is gone in a second or two.
+   * The middle is left clear: what made the shock is standing there, and so is the mark it leaves.
+   */
   ring(at: ArrayLike<number>, radius: number): void {
-    const n = Math.round(20 + radius * 1.5);
+    const n = Math.round(24 + radius * 2);
     for (let k = 0; k < n; k++) {
       const a = (k / n) * 6.283 + rand(-0.1, 0.1);
-      const r = rand(0.2, 0.5) * radius;
-      const sp = rand(0.9, 1.6) * radius;
-      this.dust.puff([at[0] + Math.cos(a) * r, at[1] + Math.sin(a) * r, 0.7], [Math.cos(a) * sp, Math.sin(a) * sp, rand(0.5, 3)], {
-        size: rand(1.2, 2.2), growth: rand(2.5, 4.5), life: rand(4, 7.5), alpha: rand(0.3, 0.44), drag: 1.5, lift: 0.08, tint: Math.random() < 0.7 ? DUST.sand : DUST.concrete,
+      const r = rand(0.12, 0.3) * radius;
+      const sp = rand(1.6, 2.4) * radius;
+      this.dust.puff([at[0] + Math.cos(a) * r, at[1] + Math.sin(a) * r, 0.6], [Math.cos(a) * sp, Math.sin(a) * sp, rand(0.3, 1.5)], {
+        size: rand(0.8, 1.3), growth: rand(1.4, 2.4), life: rand(3, 5.5), alpha: rand(0.3, 0.42), drag: 2.2, lift: 0.05, tint: Math.random() < 0.7 ? DUST.sand : DUST.concrete,
       });
     }
-    // (it clears in seconds, so the mark it leaves shows)
-    for (let k = 0; k < 10; k++) {
-      this.dust.puff([at[0] + rand(-2, 2), at[1] + rand(-2, 2), 1], [rand(-2, 2), rand(-2, 2), rand(6, 16)], { size: rand(1.4, 2.4), growth: rand(2, 3.5), life: rand(3.5, 6), alpha: rand(0.3, 0.42), drag: 1.2, lift: 0.3, tint: DUST.sand });
+    for (let k = 0; k < 8; k++) {
+      const a = Math.random() * 6.283;
+      const r = rand(0.1, 0.45) * radius;
+      this.dust.puff([at[0] + Math.cos(a) * r, at[1] + Math.sin(a) * r, 0.5], [Math.cos(a) * rand(1, 4), Math.sin(a) * rand(1, 4), rand(0.5, 2)], { size: rand(0.8, 1.2), growth: rand(1, 1.8), life: rand(1.4, 2.4), alpha: rand(0.1, 0.16), drag: 1.5, lift: 0.3, tint: DUST.sand });
     }
   }
 }
