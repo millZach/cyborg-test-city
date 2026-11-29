@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-29T00:14:18.635Z",
+  "when": "2026-11-29T00:59:14.758Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -14,9 +14,9 @@
   "end": {
     "time": 24,
     "pos": [
-      61.51,
-      25.44,
-      37.33
+      64.09,
+      3.44,
+      38.09
     ],
     "vel": [
       0,
@@ -37,9 +37,9 @@
     },
     "camera": {
       "eye": [
-        62.08,
-        20.95,
-        40.25
+        64.66,
+        -1.05,
+        41.01
       ],
       "distance": 5.39,
       "fov": 56
@@ -51,14 +51,14 @@
       "bodies": 12363,
       "panes": 3892,
       "fixed": 10213,
-      "loose": 1393,
-      "frozen": 429,
-      "carried": 75,
-      "gone": 253,
+      "loose": 1222,
+      "frozen": 260,
+      "carried": 499,
+      "gone": 169,
       "looseCap": 3000,
-      "peakLoose": 1509,
+      "peakLoose": 1222,
       "glassBroken": 1928,
-      "damage": 10980312,
+      "damage": 10165813,
       "value": 39099952,
       "buildingsDown": 0,
       "blocks": 1,
@@ -74,7 +74,9 @@
       "waveGlass": 4769,
       "blasts": 3,
       "bumps": 0,
-      "rubble": 44,
+      "rubble": 50,
+      "cars": 5,
+      "cut": 12,
       "buildingsDown": [],
       "log": [
         "0.42 takeoff",
@@ -82,13 +84,18 @@
         "1.83 boost dash",
         "3.33 boost end",
         "11.63 slam at 55 m/s, shock radius 10.5 m",
+        "11.82 a car goes up",
+        "11.82 a car goes up",
+        "11.85 a car goes up",
+        "11.85 a car goes up",
+        "11.87 a car goes up",
         "13.32 takeoff",
-        "14.22 blast at 51,48,31: 123 pieces, 112 panes",
-        "14.58 blast at 49,63,37: 137 pieces, 77 panes",
-        "16.43 rubble: 1 pieces knocked aside, 4 m/s off her",
-        "16.88 ram at 41 m/s into building 27",
-        "19.43 rubble: 2 pieces knocked aside, 13 m/s off her",
-        "19.45 ram at 56 m/s into building 27"
+        "15.62 blast at 51,48,31: 123 pieces, 109 panes",
+        "15.98 blast at 49,63,37: 136 pieces, 85 panes",
+        "17.88 rubble: 2 pieces knocked aside, 15 m/s off her",
+        "18.28 ram at 41 m/s into building 27",
+        "20.77 rubble: 1 pieces knocked aside, 2 m/s off her",
+        "20.85 ram at 67 m/s into building 27"
       ]
     },
     "errors": [],
@@ -121,26 +128,30 @@
     ],
     [
       11.6,
-      "slam in the parking lot"
+      "slam in the parking lot: the cars go up"
     ],
     [
       14.2,
-      "blast building 27"
+      "the beams across building 27"
     ],
     [
-      15,
+      15.6,
+      "blast it"
+    ],
+    [
+      16.4,
       "through the rubble and the tower"
     ],
     [
-      17.9,
+      19.3,
       "turn round"
     ],
     [
-      19.3,
+      20.7,
       "back through its top as it falls"
     ],
     [
-      20.4,
+      22.1,
       "watch it go"
     ]
   ]

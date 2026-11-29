@@ -45,7 +45,7 @@ Seed 7: 10 buildings, 12,363 solver bodies and 3,892 panes, worth $39.1 million.
 
 ## Damage, and what a building does about it
 
-Four calls, each usable from code with no player (`src/world/api.ts` has the exact contracts):
+Five calls, each usable from code with no player (`src/world/api.ts` has the exact contracts):
 
 | Call | What it does |
 | --- | --- |
@@ -53,6 +53,9 @@ Four calls, each usable from code with no player (`src/world/api.ts` has the exa
 | `tube(from, to, radius, speed)` | A body flying through: knocks loose the pieces along the path and pushes them along it, leaving a hole |
 | `groundShock(at, radius, power)` | A crater mark, the ground-floor supports inside the radius crushed, cars lifted, glass broken further out |
 | `pressureWave(from, to, radius, speed)` | Glass only, each pane breaking as the wave reaches it |
+| `beam(at, dir, depth, radius)` | A cutting beam where it strikes: the pieces there are cut out and drop, the glass breaks, and a scar is left glowing. Called a dozen times a second while a beam is held |
+
+**Cars go up.** A blast, a tube, a ground shock or a beam that reaches a car sets it off. A moment later it explodes: a small blast of its own (radius 3.2 m), a ball of fire that cools to black smoke, sparks, the car thrown and left burnt out and burning for a few seconds. Cars within 5.5 m are set off in turn, 0.2 to 0.5 s later, so a row of parked cars goes up one after another. The world tells listeners with a `carExploded` event. Nothing else in the district burns.
 
 After any of them the building answers by two rules (`src/world/structure.ts`):
 
@@ -69,6 +72,7 @@ So nobody mistakes one for the other. "Rules" run on the CPU and are authored: t
 | --- | --- | --- |
 | Standing | Every piece is a fixed body; nothing is stepped while nothing is loose (0 solver steps while standing) | Nothing |
 | A blast, a tube, a ground shock | Which pieces break out (inside the radius), which of them go straight to dust and drawn fragments (the nearest and smallest), the velocity each starts with, which neighbours are left standing but broken (the ragged edge of a hole), the crater mark | Every piece from the step it is released: flight, landing, piling, cars and lamp posts knocked about |
+| Cars | All of it: what sets one off, the fuse, the chain, how it is thrown. The fire, smoke and sparks are drawn only | The thrown car, and what its blast knocks loose |
 | Glass | All of it. A pane breaks when a call reaches it (with a delay by distance), when its host piece leaves, or at a rate while it rides a falling block. Shards are drawn only | Nothing |
 | What no longer stands | The graph search; the line between a small part and a big one (10 structural pieces); the half second a big part hangs | The pieces of a small part, falling |
 | Overload | The statics rule, the 1.7 margin, the 0.8 s beat, the 0.3 s waves, the hinge | The chunks the crushed carriers become |
@@ -111,6 +115,7 @@ The worst case is `scene=worst`: a 17-storey tower brought down at 1 s, then the
 | `A` `S` `D`, `Space`, `C` or `Ctrl` | Sideways, back, up, down at hover speed, 15 m/s. Use `C`: the browser keeps `Ctrl+W` (close the tab) for itself, and the page can only ask before it goes. |
 | `Shift` | Boost: a 0.2 s wind-up, then a dash of 400 m in 1.5 s (294 m/s at its top) that sends the glass-only pressure wave along its path. 3.5 s to charge again (the bar under the speed). |
 | Click | A blast (radius 8 m) 3 m into whatever the crosshair is on. |
+| `F` or the right button, held | The beams from her eyes, to whatever the crosshair is on: they cut what they strike (0.7 m wide, 2.2 m deep, twelve cuts a second), set off cars, and leave a glowing scar. They reach 600 m. |
 | `X` | Cuts the thrust: she drops. A thrust key relights it. |
 | `R`, `H` | Reset the district; hide the readout. |
 
@@ -121,13 +126,13 @@ The worst case is `scene=worst`: a 17-storey tower brought down at 1 s, then the
 - **Rubble.** Every step she asks the world (`shove`) about the stretch she covered. Loose pieces in the air that she touches are knocked aside (a whole piece hit at 30 m/s or more breaks), and a falling block she is inside loses the pieces she touches. What they take slows her, to no less than 36 m/s the way she was going (she must still be able to ram her way out of a building), and knocks her the way they were going: a slab coming down on her takes her with it. It is a rule on the CPU, not the solver: loose pieces are taken to be where the solver last reported them, moved on as they were moving.
 - She is not a physics body: she is moved on the CPU and swept through `world.sweep` every step (`src/flight/controller.ts`, which has no three.js in it and is what the unit tests cover).
 - The camera (`src/flight/chase.ts`) is an arm behind and above her along the line of sight, sprung against her changes of speed, wider with speed, and pulled in along the arm whenever something is in the way. In a dash it stays 6.5 m behind her and opens to 92 degrees; the pressure wave is sent 28 m ahead of her, so the glass breaks in front of the camera on both sides of the street. After a slam it backs off to 8 m, and the line of sight, which was down the dive, is brought up to 36 degrees below level, so the landing, the crater and the shock are seen from behind and above. Dust within 9 m of any camera thins, to nothing at 1.5 m.
-- The model (`src/flight/pilot.ts`, `MODEL`) is one file, `public/character/pilot.glb`, four clip names and a few bone names. The file is not in the repository, because its clips are Mixamo's: the published game gets it at deploy time from a private repository, and to run `fly.html` locally you need your own copy at that path. `Floating` and `Flying` are mixed by speed; `Hard Landing` plays for a slam and `Falling To Landing` for a set-down or a fall. Thruster glows sit on the calf and spine bones.
+- The model (`src/flight/pilot.ts`, `MODEL`) is one file, `public/character/pilot.glb`, four clip names and a few bone names. The file is not in the repository, because its clips are Mixamo's: the published game gets it at deploy time from a private repository, and to run `fly.html` locally you need your own copy at that path. `Floating` and `Flying` are mixed by speed; `Hard Landing` plays for a slam and `Falling To Landing` for a set-down or a fall. Her thrusters are a jet of flame out of each boot, in line with the calf (white at the nozzle, orange at the tip, 0.9 m long hovering, 1.7 m at cruise, 3.6 m in a dash), and two small lights on the spine. Under 9 m up the jets raise dust from the ground.
 
 Parameters: `seed=7`, `dust=0`, `hud=0`, `zoom=0.5` (the camera nearer), `sens=0.0022` (radians of look per pixel), `lock=0` (no pointer lock: the mouse always looks and every click fires), `hand=marked` (with `lock=0`: only mouse events carrying Alt and Meta count).
 
-**Proving it.** `node tools/fly.mjs film` plays a fixed route (`tools/fly-route.mjs`: take off, boost down the west street, a wide turn in the desert, a turn round inside a crossroads, climb, dive slam in the parking lot, blast building 27, fly through what the blasts threw and through the tower, turn round, back through its top as it comes down) into a real Edge window with real key, mouse-move and click events, stepping the game a fixed sixtieth of a second and grabbing every other step: `captures/fly.mp4`, `fly.sheet.jpg` (a frame a second) and a closer sheet of each thing the route shows (`fly.boost.sheet.jpg`, `fly.turn.sheet.jpg`, `fly.slam.sheet.jpg`, `fly.ram.sheet.jpg`, `fly.rubble.sheet.jpg`). `node tools/fly.mjs time` plays the same route free-running with nothing captured, into `captures/fly-timings.json`. `node tools/fly.mjs plan` works out where the route goes against a stand-in for the district with no browser, which is how the route is changed. The tools play with `lock=0`, the mouse three times as quick, and `hand=marked`: a window that does not have the keyboard focus is refused pointer lock, the tools do not take the focus from whoever is at the machine, and without the lock the mouse has only the window's width to move in. Their mouse events carry Alt and Meta and the page counts no others, because a real mouse passing over the window in the middle of a run otherwise turns her view (it happened once). A run in which her view did not end where the mouse sent it fails, and leaves the last good clip and sheets alone. `node tools/fly.mjs lock` checks the locked pointer itself, as a player has it: it takes the keyboard focus and the real mouse pointer for about three seconds, clicks, and turns her view further than the window is wide. The tools wait while any other Edge with a debugging port is running, and use ports 5350 to 5353.
+**Proving it.** `node tools/fly.mjs film` plays a fixed route (`tools/fly-route.mjs`: take off, boost down the west street, a wide turn in the desert, a turn round inside a crossroads, climb, dive slam among the cars of the parking lot, the beams across building 27, blast it, fly through what that threw and through the tower, turn round, back through its top as it comes down) into a real Edge window with real key, mouse-move and click events, stepping the game a fixed sixtieth of a second and grabbing every other step: `captures/fly.mp4`, `fly.sheet.jpg` (a frame a second) and a closer sheet of each thing the route shows (`fly.boost.sheet.jpg`, `fly.turn.sheet.jpg`, `fly.slam.sheet.jpg`, `fly.beam.sheet.jpg`, `fly.ram.sheet.jpg`, `fly.rubble.sheet.jpg`). `node tools/fly.mjs time` plays the same route free-running with nothing captured, into `captures/fly-timings.json`. `node tools/fly.mjs plan` works out where the route goes against a stand-in for the district with no browser, which is how the route is changed. The tools play with `lock=0`, the mouse three times as quick, and `hand=marked`: a window that does not have the keyboard focus is refused pointer lock, the tools do not take the focus from whoever is at the machine, and without the lock the mouse has only the window's width to move in. Their mouse events carry Alt and Meta and the page counts no others, because a real mouse passing over the window in the middle of a run otherwise turns her view (it happened once). A run in which her view did not end where the mouse sent it fails, and leaves the last good clip and sheets alone. `node tools/fly.mjs lock` checks the locked pointer itself, as a player has it: it takes the keyboard focus and the real mouse pointer for about three seconds, clicks, and turns her view further than the window is wide. The tools wait while any other Edge with a debugging port is running, and use ports 5350 to 5353.
 
-Measured on the laptop (RTX 5070 Laptop GPU, Edge in a real window 1256 by 671, 60 Hz), the 24 s route with building 27 coming down at the end: 1,439 frames, median 16.7 ms, 95th percentile 16.8 ms, worst 17.5 ms, none over 20 ms; the page's own work in a frame 3.2 ms at the median and 8.8 ms at worst; 1,508 pieces loose at the peak; 51 pieces of rubble knocked aside. Source: `captures/fly-timings.json`.
+Measured on the laptop (RTX 5070 Laptop GPU, Edge in a real window 1256 by 671, 60 Hz), the 24 s route with building 27 coming down at the end: 1,439 frames, median 16.7 ms, 95th percentile 16.8 ms, worst 17.0 ms, none over 20 ms; the page's own work in a frame 4.0 ms at the median and 13.9 ms at worst; 1,183 pieces loose at the peak; five cars gone up, 13 pieces cut by the beams, 32 pieces of rubble knocked aside. Source: `captures/fly-timings.json`.
 
 ## Layout
 
@@ -141,11 +146,11 @@ Measured on the laptop (RTX 5070 Laptop GPU, Edge in a real window 1256 by 671, 
 | `src/world/shove.ts` | What a body flying through rubble does to a piece it touches: pure |
 | `src/world/chunks.ts` | The shape of a broken piece, shared by the CPU (hulls) and the shader (drawing) |
 | `src/world/bodies.ts` | The pieces in the GPU solver: fixed, loose, frozen, carried, gone |
-| `src/world/district.ts` | The world at run time: the four damage calls and the shove, the rules on the clock, the cap, events |
-| `src/render/` | The renderer, sky, ground and streets; pieces, glass and cars; dust, shards and fragments |
+| `src/world/district.ts` | The world at run time: the five damage calls and the shove, the cars, the rules on the clock, the cap, events |
+| `src/render/` | The renderer, sky, ground and streets; pieces, glass and cars; dust and fire, shards, fragments and sparks |
 | `src/debug/main.ts`, `debug.html` | The harness |
 | `src/flight/controller.ts`, `chase.ts`, `input.ts` | The pilot's motion, the chase camera and the key mapping: pure |
-| `src/flight/pilot.ts`, `main.ts`, `fly.html` | The character model and its clips; the test flight page |
+| `src/flight/pilot.ts`, `beams.ts`, `main.ts`, `fly.html` | The character model, its clips and its jets; the beams from her eyes; the test flight page |
 | `public/character/pilot.glb` | The character: one skinned mesh, four clips |
 | `tests/` | Unit tests (Vitest) for everything marked pure |
 | `tools/` | Edge driven over the DevTools protocol: `film.mjs`, `time.mjs`, `play.mjs`, `stills.mjs`; and for the test flight `fly.mjs` and its route `fly-route.mjs` |
