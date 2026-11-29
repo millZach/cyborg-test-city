@@ -77,7 +77,8 @@ async function start(): Promise<void> {
   const byHeight = [...district.buildings].sort((a, b) => b.storeys - a.storeys);
   const tallest = byHeight[0];
   const E = district.extent;
-  const half = district.streets.xs[1];
+  // the core's east street (x = +29) whether the district has two streets each way or the 5x5 city's four
+  const half = Math.min(...district.streets.xs.filter((x) => x > 0));
   const top = (b: Building) => b.storeys * H;
   /** A camera `back` metres from building `b` on a side with a clear line to its middle, the lit (west and south) sides first. */
   const viewOf = (b: Building, back: number, height: number, lookAt = 0.5): { eye: Vec3; look: Vec3; dir: [number, number] } => {

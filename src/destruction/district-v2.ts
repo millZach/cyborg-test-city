@@ -59,17 +59,49 @@ import {
 // Public District v2 Constants
 // ---------------------------------------------------------------------------
 
-/** Deformable heightfield half-extent (metres): covers [-112, +112] m at 256x256. */
-export const DISTRICT_V2_HEIGHTFIELD_EXTENT = 112;
-
 /** Reserved global body index 0 for the cyborg's zero-lag kinematic GPU proxy. */
 export const KINEMATIC_PROXY_BODY_ID = 0;
 
-/** Exact 3x3 block city grid constants matching src/world/generate.ts. */
+/**
+ * Block grid. The core is the original 3x3 blocks (the same grid as src/world/generate.ts, and for
+ * a given seed the same ten buildings, cars and lamps as before the city grew); a ring of 16 outer
+ * blocks round it makes the city 5x5 blocks. Blocks are PITCH apart, streets STREET wide, so a
+ * block is 44 m square and streets run at x, y = +-29 and +-87.
+ */
 export const DISTRICT_V2_PITCH = 58;
 export const DISTRICT_V2_STREET = 14;
-export const DISTRICT_V2_EXTENT = 86;
+/** Blocks out from the centre block: 1 for the original 3x3 core, 2 for the 5x5 city. */
+export const DISTRICT_V2_CORE_RINGS = 1;
+export const DISTRICT_V2_RINGS = 2;
+/** Half the side of the square a city of `rings` sits in: the outer block edge plus a 6 m apron. */
+export function districtV2ExtentOf(rings: number): number {
+  return rings * DISTRICT_V2_PITCH + DISTRICT_V2_PITCH * 0.5 - DISTRICT_V2_STREET * 0.5 + 6;
+}
+/** The original 3x3 core: 86 m. */
+export const DISTRICT_V2_CORE_EXTENT = districtV2ExtentOf(DISTRICT_V2_CORE_RINGS);
+/** The whole 5x5 city: 144 m. */
+export const DISTRICT_V2_EXTENT = districtV2ExtentOf(DISTRICT_V2_RINGS);
 export const DISTRICT_V2_STOREY_HEIGHT = 3.6;
+
+/**
+ * Deformable heightfield half-extent (metres) and grid side. It covers the city plus the 26 m
+ * margin the 3x3 core had (112 against 86): [-170, +170] m at 384x384 is 0.888 m a cell, as fine
+ * as the old 0.878 m (224 m at 256x256), so craters keep their shape out to the outer blocks.
+ */
+export const DISTRICT_V2_HEIGHTFIELD_EXTENT = DISTRICT_V2_EXTENT + 26;
+export const DISTRICT_V2_HEIGHTFIELD_RES = 384;
+
+/**
+ * GPU solver capacity for the whole city. The 5x5 city stands at 22,571 bodies and 41,660 bonds
+ * (seed 7; 22.2k to 22.8k bodies over seeds 1, 3, 42, 99), leaving 18.4k bodies for Voronoi chunks
+ * and rubble (the 3x3 core left 19.2k under 28,672). Bonds are only uploaded at load and reset, so
+ * the bond cap needs margin over the standing set alone.
+ */
+export const DISTRICT_V2_MAX_BODIES = 40_960;
+export const DISTRICT_V2_MAX_BONDS = 65_536;
+
+/** Where a run starts: the north end of the core's west street, looking south down it (as before the city grew). */
+export const DISTRICT_V2_START = { x: -DISTRICT_V2_PITCH * 0.5, y: DISTRICT_V2_CORE_EXTENT + 34, yaw: -Math.PI / 2 } as const;
 const BAY_SPACING = 6.0;
 const BRICK_TONE_START = 3;
 const FACADE_TONE_COUNT = 6;
@@ -1989,12 +2021,26 @@ const LAMP_SEGMENT_TEMPLATES: readonly { localOffset: Vec3; halfExtents: Vec3; m
   { localOffset: [0.66, 0.0, 6.39], halfExtents: [0.75, 0.11, 0.09], mass: 0.08 },
 ];
 
+interface CarPlacement {
+  x: number;
+  y: number;
+  heading: number;
+  paintId: number;
+}
+
+interface LampPlacement {
+  x: number;
+  y: number;
+  yaw: number;
+}
+
 function buildDistrictStreetCarsAndProps(
   rng: () => number,
   startBodyId: number,
   startBondId: number,
   streets: { xs: number[]; ys: number[]; width: number },
   parkingLotCenter: [number, number],
+  outer: { cars: readonly CarPlacement[]; lamps: readonly LampPlacement[] } = { cars: [], lamps: [] },
 ): StreetPropsBuildResult {
   const bodies: BodySpawn[] = [];
   const bonds: BondSpawn[] = [];
@@ -2003,7 +2049,7 @@ function buildDistrictStreetCarsAndProps(
   const carParts: CarPartMeta[] = [];
   const propParts: PropPartMeta[] = [];
 
-  const carPlacements: Array<{ x: number; y: number; heading: number; paintId: number }> = [];
+  const carPlacements: CarPlacement[] = [];
 
   // 1. Open Parking Lot Block: 14 multi-part cars in 2 tight chain-reaction rows (5.2 m pitch < 7.2 m chain radius!)
   const [lotX, lotY] = parkingLotCenter;
@@ -2056,6 +2102,9 @@ function buildDistrictStreetCarsAndProps(
       paintId: pickInt(rng, 0, CAR_PAINT_COUNT - 1),
     });
   }
+
+  // 2b. The outer ring's cars (its parking lots and kerbs), after the core's so the core keeps its ids.
+  for (const c of outer.cars) carPlacements.push(c);
 
   for (let cIdx = 0; cIdx < carPlacements.length; cIdx++) {
     const spec = carPlacements[cIdx];
@@ -2155,7 +2204,7 @@ function buildDistrictStreetCarsAndProps(
 
   // 3. 20 Plastically Bending 4-Segment Steel Street Lamp Posts along intersections & sidewalks
   const lampOff = kerb + 1.0; // 8.0 m from street centerline (cleanly on sidewalk)
-  const lampPlacements: Array<{ x: number; y: number; yaw: number }> = [
+  const lampPlacements: LampPlacement[] = [
     // 4 corners at each of the 4 intersections = 16 intersection lamps (luminaire arm aims inward over street)
     ...streets.xs.flatMap((cx) =>
       streets.ys.flatMap((cy) => [
@@ -2171,6 +2220,9 @@ function buildDistrictStreetCarsAndProps(
     { x: 29 + lampOff, y: 0, yaw: Math.PI },
     { x: 29 - lampOff, y: -58, yaw: 0 },
   ];
+
+  // 3b. The outer ring's lamps, after the core's.
+  for (const l of outer.lamps) lampPlacements.push(l);
 
   for (let lIdx = 0; lIdx < lampPlacements.length; lIdx++) {
     const lp = lampPlacements[lIdx];
@@ -2850,7 +2902,7 @@ export interface DistrictV2Data {
   seed: number;
   /** Compatible District metadata for World.district, startOf(district), and World.stats(). */
   district: District;
-  /** 10 independent BuildingV2Entry objects. */
+  /** One BuildingV2Entry a building: the core's 10, then the outer ring's. */
   buildings: BuildingV2Entry[];
   /** Flat BodySpawn[] for GpuAvbdSolver (index 0 = KINEMATIC_PROXY_BODY_ID). */
   bodies: BodySpawn[];
@@ -2860,15 +2912,19 @@ export interface DistrictV2Data {
   streetPropsBuild: StreetPropsBuildResult;
   /** Ready-to-use StreetPropsManager managing all cars and lamp posts. */
   streetProps: StreetPropsManager;
-  /** Center [x, y] of the open parking lot block. */
+  /** Center [x, y] of the core's open parking lot block (the original 3x3 district's one lot). */
   parkingLotCenter: [number, number];
-  /** O(1) lookup: global bodyId -> building index (0..9), or -1 for proxy/cars/lamps. */
+  /** Centres [x, y] of every open parking lot block, the core's first. Each is a 44 m square block. */
+  parkingLots: [number, number][];
+  /** Buildings 0..coreBuildingCount-1 are the original 3x3 core's; the rest are the outer ring's. */
+  coreBuildingCount: number;
+  /** O(1) lookup: global bodyId -> building index, or -1 for proxy/cars/lamps. */
   bodyToBuilding: Int32Array;
   /** O(1) lookup: global bodyId -> local bodyId inside building entry, or -1. */
   bodyToLocal: Int32Array;
   /** O(1) lookup: global bodyId -> replacement value in dollars. */
   bodyToValue: Float32Array;
-  /** O(1) lookup: global paneId -> building index (0..9). */
+  /** O(1) lookup: global paneId -> building index. */
   paneToBuilding: Int32Array;
   /** O(1) lookup: global paneId -> local pane index inside building's glass.panes[]. */
   paneToLocal: Int32Array;
@@ -2951,18 +3007,237 @@ interface LotPlan {
   facadeTone: number;
 }
 
+/** The 16 outer-ring blocks of the 5x5 city, in a fixed order (row by row from the south-west). */
+function outerRingBlocks(): [number, number][] {
+  const out: [number, number][] = [];
+  for (let j = -DISTRICT_V2_RINGS; j <= DISTRICT_V2_RINGS; j++) {
+    for (let i = -DISTRICT_V2_RINGS; i <= DISTRICT_V2_RINGS; i++) {
+      if (Math.max(Math.abs(i), Math.abs(j)) > DISTRICT_V2_CORE_RINGS) out.push([i, j]);
+    }
+  }
+  return out;
+}
+
 /**
- * Generates the complete 10-building mixed Steel-Frame + RC District v2 on the exact
- * 3x3 block city grid (`streets: { xs: [-29, 29], ys: [-29, 29], width: 14 }`, `extent: 86`),
- * with 1 open parking lot block packed with multi-part cars, street-parked cars,
- * plastically bending steel lamp posts, reserved kinematic proxy body 0, and `SweepGridV2`.
+ * Plans the outer ring on its own random stream, so the core's draws (and so its buildings, cars
+ * and lamps) are the ones the 3x3 city had for the same seed. Of the 16 blocks, 2 are open parking
+ * lots (never side by side), 5 hold two mid-rises and 9 one: 19 buildings, 6 to 14 storeys, the
+ * same steel-frame and RC archetypes and support rules as the core, every piece breakable.
+ */
+function planOuterLots(rng: () => number, core: readonly LotPlan[]): { lots: LotPlan[]; parking: [number, number][] } {
+  const PITCH = DISTRICT_V2_PITCH;
+  const blocks = shuffle(rng, outerRingBlocks());
+  const first = blocks[0];
+  const second = blocks.find((b) => Math.max(Math.abs(b[0] - first[0]), Math.abs(b[1] - first[1])) >= 2)!;
+  const parkingBlocks = [first, second];
+  const rest = blocks.filter((b) => b !== first && b !== second);
+  const doubles = new Set(rest.slice(0, 5));
+
+  const lots: LotPlan[] = [];
+  for (const block of rest) {
+    const [i, j] = block;
+    const cx = i * PITCH;
+    const cy = j * PITCH;
+    if (doubles.has(block)) {
+      const alongX = rng() < 0.5;
+      for (const side of [-1, 1]) {
+        lots.push({
+          i,
+          j,
+          x: cx + (alongX ? side * 10.5 : 0),
+          y: cy + (alongX ? 0 : side * 10.5),
+          split: alongX ? 0 : 1,
+          near: [],
+          storeys: 8,
+          bays: [2, 2],
+          archetype: 'rc-concrete',
+          facadeTone: 0,
+        });
+      }
+    } else {
+      lots.push({ i, j, x: cx, y: cy, split: -1, near: [], storeys: 10, bays: [2, 3], archetype: 'steel-frame', facadeTone: 0 });
+    }
+  }
+
+  // Neighbours across the whole city: `near` indexes [...core, ...lots]. Core lots stay as they are.
+  const all = [...core, ...lots];
+  const off = core.length;
+  for (let m = 0; m < lots.length; m++) {
+    const a = lots[m];
+    a.near = [];
+    for (let n = 0; n < all.length; n++) {
+      if (n === off + m) continue;
+      if (Math.abs(a.i - all[n].i) + Math.abs(a.j - all[n].j) <= 1) a.near.push(n);
+    }
+  }
+  const clash = (key: (l: LotPlan) => number, apart: number): number => {
+    let c = 0;
+    for (const l of lots) for (const k of l.near) if (Math.abs(key(l) - key(all[k])) < apart) c++;
+    return c;
+  };
+  const settle = (key: (l: LotPlan) => number, apart: number, swap: (a: LotPlan, b: LotPlan) => void, ok: () => boolean, tries: number) => {
+    for (let t = 0; t < tries && clash(key, apart) > 0; t++) {
+      const a = lots[pickInt(rng, 0, lots.length - 1)];
+      const b = lots[pickInt(rng, 0, lots.length - 1)];
+      const before = clash(key, apart);
+      swap(a, b);
+      if (clash(key, apart) > before || !ok()) swap(a, b);
+    }
+  };
+
+  // Heights: mid-rise, 6 to 14 storeys; a lot that shares its block stays at 11 or under.
+  const singles = lots.filter((l) => l.split < 0);
+  const halves = lots.filter((l) => l.split >= 0);
+  const singleHeights = shuffle(rng, [7, 8, 9, 10, 11, 12, 13, 14, 12]);
+  const halfHeights = shuffle(rng, [6, 7, 8, 9, 10, 11, 6, 8, 9, 10]);
+  singles.forEach((l, k) => (l.storeys = singleHeights[k % singleHeights.length]));
+  halves.forEach((l, k) => (l.storeys = halfHeights[k % halfHeights.length]));
+  const halvesLow = () => !halves.some((l) => l.storeys > 11);
+  settle((l) => l.storeys, 2, (a, b) => ([a.storeys, b.storeys] = [b.storeys, a.storeys]), halvesLow, 600);
+
+  // Archetypes: half each, alternating with neighbours (the core's included).
+  const pool = shuffle(
+    rng,
+    lots.map((_, k): BuildingArchetype => (k % 2 === 0 ? 'steel-frame' : 'rc-concrete')),
+  );
+  lots.forEach((l, k) => (l.archetype = pool[k]));
+  settle(
+    (l) => (l.archetype === 'steel-frame' ? 0 : 1),
+    1,
+    (a, b) => ([a.archetype, b.archetype] = [b.archetype, a.archetype]),
+    () => true,
+    400,
+  );
+
+  // Facade tones, nudged off any neighbour's.
+  for (const l of lots) {
+    l.facadeTone =
+      l.archetype === 'steel-frame'
+        ? pickInt(rng, 0, BRICK_TONE_START - 1)
+        : rng() < 0.65
+          ? pickInt(rng, BRICK_TONE_START, FACADE_TONE_COUNT - 1)
+          : pickInt(rng, 0, BRICK_TONE_START - 1);
+  }
+  for (let pass = 0; pass < 8; pass++) {
+    for (const l of lots) {
+      if (!l.near.some((k) => all[k].facadeTone === l.facadeTone)) continue;
+      l.facadeTone =
+        l.facadeTone >= BRICK_TONE_START
+          ? BRICK_TONE_START + ((l.facadeTone - BRICK_TONE_START + 1) % (FACADE_TONE_COUNT - BRICK_TONE_START))
+          : (l.facadeTone + 1) % BRICK_TONE_START;
+    }
+  }
+
+  // Footprints: mid-rise plates 12 to 18 m a side. No 3x3 plates in the ring: that keeps body headroom.
+  for (const l of lots) {
+    if (l.split === 0) l.bays = l.storeys >= 9 ? [2, 3] : rng() < 0.5 ? [2, 2] : [2, 3];
+    else if (l.split === 1) l.bays = l.storeys >= 9 ? [3, 2] : rng() < 0.5 ? [2, 2] : [3, 2];
+    else {
+      const opts: [number, number][] = l.storeys >= 10 ? [[3, 2], [2, 3]] : [[2, 3], [3, 2], [2, 2]];
+      l.bays = opts[pickInt(rng, 0, opts.length - 1)];
+    }
+  }
+
+  return { lots, parking: parkingBlocks.map(([i, j]): [number, number] => [i * PITCH, j * PITCH]) };
+}
+
+/**
+ * The outer ring's street furniture: the outer parking lots' cars (the core lot's two rows, a few
+ * bays empty), cars parked along both kerbs of every street stretch the core did not already
+ * furnish, and lamps at the four corners of every crossing outside the core. Cars stay clear of
+ * the crossings and leave the start (the core's west street, north of y = 100) open.
+ */
+function planOuterStreetProps(
+  rng: () => number,
+  streets: { xs: number[]; ys: number[]; width: number },
+  coreStreets: { xs: number[]; ys: number[] },
+  parking: readonly [number, number][],
+): { cars: CarPlacement[]; lamps: LampPlacement[] } {
+  const cars: CarPlacement[] = [];
+  const lamps: LampPlacement[] = [];
+  const paint = () => pickInt(rng, 0, CAR_PAINT_COUNT - 1);
+
+  for (const [lx, ly] of parking) {
+    for (let r = 0; r < 2; r++) {
+      for (let k = -3; k <= 3; k++) {
+        if (rng() < 0.18) continue; // a few empty bays
+        cars.push({
+          x: lx + k * 4.8 + (rng() - 0.5) * 0.25,
+          y: ly + (r === 0 ? -8 : 8) + (rng() - 0.5) * 0.25,
+          heading: (r === 0 ? Math.PI * 0.5 : -Math.PI * 0.5) + (rng() - 0.5) * 0.06,
+          paintId: paint(),
+        });
+      }
+    }
+  }
+
+  const kerb = streets.width * 0.5;
+  const lane = kerb - 1.5;
+  const half = DISTRICT_V2_PITCH * 0.5 - kerb; // 22 m: half a block, kerb line of one crossing to the block's middle
+  const span = DISTRICT_V2_RINGS * DISTRICT_V2_PITCH;
+  const coreSpan = DISTRICT_V2_CORE_RINGS * DISTRICT_V2_PITCH;
+  // axis 0: north-south streets (cars along y); axis 1: east-west streets (cars along x)
+  for (const axis of [0, 1] as const) {
+    const lines = axis === 0 ? streets.xs : streets.ys;
+    const coreLines = axis === 0 ? coreStreets.xs : coreStreets.ys;
+    for (const line of lines) {
+      const coreLine = coreLines.includes(line);
+      for (let c = -span; c <= span; c += DISTRICT_V2_PITCH) {
+        if (coreLine && Math.abs(c) <= coreSpan) continue; // the core's own stretches keep their fixed cars
+        for (const side of [-1, 1]) {
+          const count = pickInt(rng, 0, 3);
+          const taken: number[] = [];
+          for (let n = 0; n < count * 4 && taken.length < count; n++) {
+            // 5.3 m of car plus 3 m from each crossing's kerb line
+            const along = c + (rng() * 2 - 1) * (half - 3 - 2.3);
+            if (taken.some((t) => Math.abs(t - along) < 6.2)) continue;
+            const x = axis === 0 ? line + side * lane : along;
+            const y = axis === 0 ? along : line + side * lane;
+            if (axis === 0 && line === DISTRICT_V2_START.x && y > 100) continue; // keep the start clear
+            taken.push(along);
+            // right-hand traffic: east kerb drives north, west kerb south; north kerb west, south kerb east
+            const heading = axis === 0 ? (side > 0 ? Math.PI * 0.5 : -Math.PI * 0.5) : side > 0 ? Math.PI : 0;
+            cars.push({ x, y, heading: heading + (rng() - 0.5) * 0.04, paintId: paint() });
+          }
+        }
+      }
+    }
+  }
+
+  const lampOff = kerb + 1.0;
+  for (const cx of streets.xs) {
+    for (const cy of streets.ys) {
+      if (coreStreets.xs.includes(cx) && coreStreets.ys.includes(cy)) continue;
+      lamps.push(
+        { x: cx - lampOff, y: cy - lampOff, yaw: 0 },
+        { x: cx + lampOff, y: cy - lampOff, yaw: Math.PI },
+        { x: cx - lampOff, y: cy + lampOff, yaw: 0 },
+        { x: cx + lampOff, y: cy + lampOff, yaw: Math.PI },
+      );
+    }
+  }
+  return { cars, lamps };
+}
+
+/**
+ * Generates the mixed Steel-Frame + RC District v2 on a 5x5 block grid (`streets: { xs: [-87, -29,
+ * 29, 87], ys: the same, width: 14 }`, `extent: 144`). The 3x3 core is the original district
+ * (10 buildings, 1 open parking lot, its street cars and 20 lamps), drawn from the seed's own
+ * stream exactly as before; the outer ring (19 more buildings, 2 more parking lots, kerb cars along
+ * every outer stretch of street, lamps at every outer crossing) comes from a second stream after
+ * it. Buildings 0..9 are the core's, in the old order, then the ring's. Body 0 is the kinematic
+ * proxy; `SweepGridV2` is filled for all of it.
  */
 export function generateDistrictV2(seed = 7): DistrictV2Data {
   const rng = createRng(seed);
+  const outerRng = createRng(hash2(seed, 5501));
   const PITCH = DISTRICT_V2_PITCH;
   const STREET = DISTRICT_V2_STREET;
   const halfPitch = PITCH * 0.5;
-  const streets = { xs: [-halfPitch, halfPitch], ys: [-halfPitch, halfPitch], width: STREET };
+  const coreStreets = { xs: [-halfPitch, halfPitch], ys: [-halfPitch, halfPitch], width: STREET };
+  const lines: number[] = [];
+  for (let k = -DISTRICT_V2_RINGS; k < DISTRICT_V2_RINGS; k++) lines.push((k + 0.5) * PITCH);
+  const streets = { xs: [...lines], ys: [...lines], width: STREET };
   const extent = DISTRICT_V2_EXTENT;
 
   // 1. 3x3 block city grid -> 1 open parking lot block, 2 double-building blocks, 6 single-building blocks = 10 buildings!
@@ -3118,11 +3393,19 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
     }
   }
 
-  // 6. Building stencil numbers (deterministic 2-digit numbers matching src/world/generate.ts)
+  // 6. Building stencil numbers (deterministic 2-digit numbers matching src/world/generate.ts).
+  // The core takes the first ten as before; the ring takes the next ones, then 40 and up.
   const numbers = shuffle(
     rng,
     Array.from({ length: 38 }, (_, k) => k + 2).filter((n) => n !== 11),
   ).map((n) => String(n).padStart(2, '0'));
+
+  // 7. The outer ring, from its own stream: its lots follow the core's, so buildings 0..9 keep their ids.
+  const coreLotCount = lots.length;
+  const outerPlan = planOuterLots(outerRng, lots);
+  for (const l of outerPlan.lots) lots.push(l);
+  for (let k = numbers.length; k < lots.length; k++) numbers.push(String(40 + k - 37));
+  const parkingLots: [number, number][] = [parkingLotCenter, ...outerPlan.parking];
 
   // -------------------------------------------------------------------------
   // Assemble global BodySpawn[] and BondSpawn[] (Body 0 = Kinematic Proxy!)
@@ -3343,8 +3626,9 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
     rng,
     streetStartBodyId,
     streetStartBondId,
-    streets,
+    coreStreets,
     parkingLotCenter,
+    planOuterStreetProps(outerRng, streets, coreStreets, outerPlan.parking),
   );
   const streetProps = new StreetPropsManager(streetPropsBuild, hash2(seed, 8804));
 
@@ -3452,6 +3736,7 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
     streets,
     extent,
     value: totalDistrictValue,
+    start: { ...DISTRICT_V2_START },
   };
 
   // Pre-populated fast CPU swept-capsule collision grid
@@ -3472,6 +3757,8 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
     streetPropsBuild,
     streetProps,
     parkingLotCenter,
+    parkingLots,
+    coreBuildingCount: coreLotCount,
     bodyToBuilding,
     bodyToLocal,
     bodyToValue,

@@ -121,6 +121,10 @@ export class Pilot {
   private readonly jetTime = uniform(0);
   private readonly jetBurn = uniform(0);
   private readonly headBone: THREE.Object3D;
+  private readonly faceAxis = new THREE.Vector3(0, 0, 1);
+  private readonly aim = new THREE.Vector3();
+  private readonly animatedHead = new THREE.Quaternion();
+  private aimWeight = 0;
   private readonly eyesLocal: [THREE.Vector3, THREE.Vector3];
   /** The soft round glow the thrusters use, for whoever else wants one (the beams from her eyes). */
   readonly glowMap: THREE.Texture;
@@ -179,6 +183,7 @@ export class Pilot {
     this.toeHeight = Math.min(...this.toes.map(height));
     // her eyes, in the head joint's own frame, from where they are as she stands in the file
     this.headBone = bone(MODEL.bones.head);
+    this.faceAxis.applyQuaternion(this.headBone.getWorldQuaternion(new THREE.Quaternion()).invert());
     const chin = this.headBone.getWorldPosition(new THREE.Vector3());
     const top = bone(MODEL.bones.headTop).getWorldPosition(new THREE.Vector3());
     const eye = (side: number) => this.headBone.worldToLocal(new THREE.Vector3(chin.x + side * JET.eyes[2], chin.y + (top.y - chin.y) * JET.eyes[0], chin.z + JET.eyes[1]));
@@ -317,7 +322,7 @@ export class Pilot {
    * Pose her for the controller's state `s`: `dt` seconds on, `lookYaw` where the camera faces,
    * `thrust` how hard the thrusters burn (0 dark, 1 cruise, more for the dash).
    */
-  update(dt: number, s: FlightState, lookYaw: number, thrust: number): void {
+  update(dt: number, s: FlightState, lookYaw: number, thrust: number, beamPitch?: number): void {
     this.t += dt;
     const choice = animationFor(s);
 
@@ -362,6 +367,7 @@ export class Pilot {
       this.weights.set(name, w);
       this.actions.get(name)!.weight = w;
     }
+    if (this.aimWeight > 0) this.headBone.quaternion.copy(this.animatedHead);
     this.mixer.update(dt);
 
     // --- the body's attitude. Hovering: upright, facing where the camera looks, leaning the way
@@ -370,7 +376,7 @@ export class Pilot {
     const speed = vel.length();
     const prone = s.mode === 'flying' && !s.brace ? choice.fly : 0;
     // (in the air she faces where the camera looks; on foot, the way she is going)
-    const toward = s.mode === 'landed' ? s.facing : lookYaw;
+    const toward = s.mode === 'landed' && beamPitch === undefined ? s.facing : lookYaw;
     const turn = Math.atan2(Math.sin(toward - this.yaw), Math.cos(toward - this.yaw));
     const most = (s.mode === 'landed' ? 30 : 10) * dt;
     this.yaw += this.started ? Math.max(-most, Math.min(most, turn)) : turn;
@@ -395,6 +401,21 @@ export class Pilot {
     if (this.started) this.rig.quaternion.slerp(want, ease(16, dt));
     else this.rig.quaternion.copy(want);
     this.rig.position.set(...s.pos);
+
+    // Direct her gaze into the cut while preserving the neck motion in the flight and foot clips.
+    if (beamPitch !== undefined) this.aim.set(Math.cos(lookYaw) * Math.cos(beamPitch),
+      Math.sin(lookYaw) * Math.cos(beamPitch), Math.sin(beamPitch));
+    this.aimWeight += ((beamPitch === undefined ? 0 : 1) - this.aimWeight) * ease(22, dt);
+    if (this.aimWeight < 0.002) this.aimWeight = 0;
+    if (this.aimWeight > 0) {
+      this.animatedHead.copy(this.headBone.quaternion);
+      const head = this.headBone.getWorldQuaternion(new THREE.Quaternion());
+      const forward = this.faceAxis.clone().applyQuaternion(head);
+      const turn = new THREE.Quaternion().setFromUnitVectors(forward, this.aim);
+      const rotation = new THREE.Quaternion().rotateTowards(turn, 1.12 * this.aimWeight);
+      const local = this.headBone.parent!.getWorldQuaternion(new THREE.Quaternion()).invert();
+      this.headBone.quaternion.copy(local.multiply(rotation).multiply(head));
+    }
 
     // --- where the model sits in the rig. In the air her hips are at the capsule's middle; on
     // the ground her lowest foot is on what the capsule rests on.

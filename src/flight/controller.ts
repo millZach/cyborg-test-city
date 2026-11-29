@@ -248,7 +248,8 @@ export type FlightEvent =
 export const NO_INPUT: FlightInput = { forward: 0, strafe: 0, climb: 0, boost: false, walk: false, cut: false, yaw: 0, pitch: 0 };
 
 /** Where a run starts: standing at the north end of the west street, looking down it. */
-export function startOf(district: { streets: { xs: number[] }; extent: number }): { x: number; y: number; yaw: number; pitch: number } {
+export function startOf(district: { streets: { xs: number[] }; extent: number; start?: { x: number; y: number; yaw: number } }): { x: number; y: number; yaw: number; pitch: number } {
+  if (district.start) return { x: district.start.x, y: district.start.y, yaw: district.start.yaw, pitch: 0 };
   return { x: district.streets.xs[0], y: district.extent + 34, yaw: -Math.PI / 2, pitch: 0 };
 }
 
@@ -498,6 +499,31 @@ export function beamEnd(world: Pick<WorldPort, 'sweep'>, eye: Vec3, forward: Vec
   const hit = sight(world, eye, forward, pilot, LASER.reach);
   if (!hit) return { end: add(eye, scale(forward, LASER.reach)), cut: null };
   return { end: hit.point, cut: { at: hit.point, depth: hit.kind === 'ground' ? 0.1 : LASER.depth } };
+}
+
+export interface EyeRay {
+  end: Vec3;
+  direction: Vec3;
+  hit: SweepHit | null;
+}
+
+/** Close-set cuts on walls. Looking down from flight opens the two rays across the street. */
+export function traceEyeRays(world: Pick<WorldPort, 'sweep'>, camera: Vec3, yaw: number, pitch: number,
+  pilot: Vec3, eyes: [Vec3, Vec3], flying: boolean): [EyeRay, EyeRay] {
+  const forward = lookDirection(yaw, pitch), right = rightOf(yaw);
+  const centre = sight(world, camera, forward, pilot, LASER.reach);
+  const target = centre?.point ?? add(camera, scale(forward, LASER.reach));
+  const distance = length(sub(target, eyes[0]));
+  const street = flying && centre?.kind === 'ground' ? Math.max(0, -forward[2]) : 0;
+  const spread = Math.min(0.28, distance * 0.007) + Math.min(4.6, distance * 0.19) * street;
+  const side = dot(sub(eyes[0], eyes[1]), right) < 0 ? -1 : 1;
+  const ray = (origin: Vec3, offset: number): EyeRay => {
+    const direction = normalize(sub(add(target, scale(right, offset)), origin));
+    const far = add(origin, scale(direction, LASER.reach));
+    const hit = world.sweep(origin, far, 0.035);
+    return { direction, hit, end: hit?.point ?? far };
+  };
+  return [ray(eyes[0], spread * side), ray(eyes[1], -spread * side)];
 }
 
 // ---------------------------------------------------------------------------------------------

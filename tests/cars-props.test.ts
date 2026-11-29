@@ -387,17 +387,40 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
   it('draws distinct parts at their solver indices and preserves the crushed cabin belt line', () => {
     const build = buildStreetCarsAndProps({ startBodyId: 100 });
     const geometries = buildVehicleMeshes(build.carParts);
-    expect(geometries.map((geometry) => geometry.instanceCount)).toEqual([10, 10, 40, 40]);
+    // chassis, cabin, hood, trunk, left doors, right doors, wheels
+    expect(geometries.map((geometry) => geometry.instanceCount)).toEqual([10, 10, 10, 10, 10, 10, 40]);
     const ids = geometries.flatMap((geometry) => Array.from(geometry.getAttribute('aVehicleBodyId').array));
     expect(ids.sort((a, b) => a - b)).toEqual(build.carParts.map((part) => part.bodyId));
 
     const cabin = geometries[1];
     expect(Array.from(cabin.getAttribute('aVehicleSurface').array)).toContain(VehicleSurface.Window);
     expect(cabin.getAttribute('aVehicleRestHalfZ').getX(0)).toBeCloseTo(0.29);
-    const wheels = geometries[3];
+    const wheels = geometries[6];
     expect(Array.from(wheels.getAttribute('aVehicleSurface').array)).toContain(VehicleSurface.Hub);
     expect(wheels.getAttribute('position').count).toBeGreaterThan(100);
     for (const geometry of geometries) geometry.dispose();
+  });
+
+  it('mirrors the right doors from the left and keeps every drawn normal finite', () => {
+    const build = buildStreetCarsAndProps();
+    const geometries = buildVehicleMeshes(build.carParts);
+    const sum = (geometry: (typeof geometries)[number], axis: 0 | 1 | 2) => {
+      const p = geometry.getAttribute('position');
+      let total = 0;
+      for (let i = 0; i < p.count; i++) total += [p.getX(i), p.getY(i), p.getZ(i)][axis];
+      return total;
+    };
+    const [left, right] = [geometries[4], geometries[5]];
+    expect(right.getAttribute('position').count).toBe(left.getAttribute('position').count);
+    expect(sum(right, 0)).toBeCloseTo(sum(left, 0), 3);
+    expect(sum(right, 1)).toBeCloseTo(-sum(left, 1), 3);
+    for (const geometry of geometries) {
+      const n = geometry.getAttribute('normal');
+      for (let i = 0; i < n.count; i++) {
+        expect(Math.hypot(n.getX(i), n.getY(i), n.getZ(i))).toBeCloseTo(1, 3);
+      }
+      geometry.dispose();
+    }
   });
 
   it('uses rendered tyre support for both ground contact and sleep clearance', () => {
@@ -429,7 +452,7 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
     expect(contactBottom).toBeCloseTo(0.13, 2);
 
     const geometries = buildVehicleMeshes(build.carParts);
-    const vertices = geometries[3].getAttribute('position');
+    const vertices = geometries[6].getAttribute('position');
     let renderedBottom = Infinity;
     for (let i = 0; i < vertices.count; i++) {
       renderedBottom = Math.min(renderedBottom, groundZ([vertices.getX(i), vertices.getY(i), vertices.getZ(i)]));

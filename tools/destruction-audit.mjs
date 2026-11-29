@@ -34,7 +34,9 @@ try {
   report.freeFall = await page.evaluate(`(async () => {
     const solver = __fly.world.solver;
     const { BODY_STRIDE_FLOATS } = await import('/src/physics/types.ts');
-    const positions = [[-100,-96,16],[-98,-96,16],[-95,-96,16],[-95,-96,16.5],[-90,-96,16]];
+    // Beyond the outer blocks, above flat ground, so a new building cannot catch these probes.
+    const edge = -__fly.world.district.extent - 8;
+    const positions = [[edge,edge,16],[edge+2,edge,16],[edge+5,edge,16],[edge+5,edge,16.5],[edge+10,edge,16]];
     const start = solver.addBodies(positions.map(pos => ({pos, halfExtents:[0.25,0.25,0.25], mass:1})));
     const joint = solver.bondCount;
     const steel = {material:1, maxForce:100000, maxMoment:100000};

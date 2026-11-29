@@ -778,6 +778,8 @@ export class SandboxRenderer {
       carCol = select(isFrontLamp, hexVec3('#c7c5ae'), carCol);
       carCol = select(isRearLamp, hexVec3('#874139'), carCol);
       carCol = select(isTrim, hexVec3('#3d4144'), carCol);
+      carCol = select(abs(surface.sub(VehicleSurface.Interior)).lessThan(0.25), hexVec3('#2d2a27'), carCol);
+      carCol = select(abs(surface.sub(VehicleSurface.Plate)).lessThan(0.25), hexVec3('#dcd9cf'), carCol);
 
       const soot: N = smoothstep(0.19, 0.75, cloud);
       const scorchedPaint: N = mix(carCol, hexVec3('#353230'), soot.mul(0.19).add(0.79));
@@ -942,8 +944,8 @@ export class SandboxRenderer {
 
     const speed: N = length(pVel);
     const velDir: N = select(speed.greaterThan(0.5), pVel.div(max(speed, float(0.5))), vec3(1, 0, 0));
-    const sparkStreak: N = velDir.mul(positionGeometry.x.mul(min(speed.mul(0.018), float(0.45))));
-    const worldPos: N = pPos.add(select(isSpark, rotPos.add(sparkStreak), rotPos));
+    const sparkStreak: N = velDir.mul(positionGeometry.x.mul(min(speed.mul(0.009), float(0.18))));
+    const worldPos: N = pPos.add(select(isSpark, rotPos.mul(0.13).add(sparkStreak), rotPos));
 
     const vCol: N = varying(pCol);
     const vKindHeat: N = varying(vec2(kindF, heatF));
@@ -959,7 +961,7 @@ export class SandboxRenderer {
     const fIsSpark: N = abs(kCode.sub(float(DebrisKind.Spark))).lessThan(0.3);
     const fIsHot: N = fIsSlag.or(fIsSpark);
 
-    const hotCol: N = mix(vec3(1.8, 0.25, 0.01), vec3(8.0, 5.2, 1.9), clamp(vHeat, 0.0, 1.0));
+    const hotCol: N = mix(vec3(1.8, 0.18, 0.008), vec3(7.2, 1.9, 0.19), clamp(vHeat, 0.0, 1.0));
     const hotEmissive: N = hotCol
       .mul(select(fIsSpark, float(1.45), float(1.0)))
       .mul(smoothstep(0.02, 0.15, vHeat));

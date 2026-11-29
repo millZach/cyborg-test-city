@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DISTRICT_V2_HEIGHTFIELD_RES,
+  DISTRICT_V2_MAX_BODIES,
+  DISTRICT_V2_MAX_BONDS,
+  generateDistrictV2,
+} from '../src/destruction/district-v2.ts';
+import {
   BODY_STRIDE_BYTES,
   BODY_STRIDE_FLOATS,
   BOND_STRIDE_BYTES,
@@ -169,9 +175,9 @@ describe('Zero-Lag Kinematic Player Proxy Packing (packKinematicProxy)', () => {
   });
 });
 
-describe('Full-City Scale Buffer Sizing (maxBodies = 28672, maxBonds = 49152)', () => {
-  const CITY_MAX_BODIES = 28672;
-  const CITY_MAX_BONDS = 49152;
+describe('Full-City Scale Buffer Sizing (the 5x5 city: maxBodies = 40960, maxBonds = 65536)', () => {
+  const CITY_MAX_BODIES = DISTRICT_V2_MAX_BODIES;
+  const CITY_MAX_BONDS = DISTRICT_V2_MAX_BONDS;
   const SIXTY_FOUR_MIB = 64 * 1024 * 1024;
 
   it('keeps every GPU buffer well below WebGPU 128 MiB maxStorageBufferBindingSize and total VRAM < 64 MiB', () => {
@@ -179,7 +185,7 @@ describe('Full-City Scale Buffer Sizing (maxBodies = 28672, maxBonds = 49152)', 
       maxBodies: CITY_MAX_BODIES,
       maxBonds: CITY_MAX_BONDS,
       substeps: 4,
-      heightfieldBytes: 256 * 256 * 4,
+      heightfieldBytes: DISTRICT_V2_HEIGHTFIELD_RES * DISTRICT_V2_HEIGHTFIELD_RES * 4,
     });
 
     expect(layout.maxContacts).toBe(MAX_CONTACTS_CAP);
@@ -197,6 +203,18 @@ describe('Full-City Scale Buffer Sizing (maxBodies = 28672, maxBonds = 49152)', 
     expect(layout.maxSingleBufferBytes).toBe(MAX_CONTACTS_CAP * CONTACT_STRIDE_BYTES);
     expect(layout.maxSingleBufferBytes).toBeLessThan(MAX_STORAGE_BUFFER_BINDING_SIZE);
     expect(layout.totalBytes).toBeLessThan(SIXTY_FOUR_MIB);
+  });
+
+  it('holds the whole standing 5x5 city with room for its destruction', () => {
+    expect(CITY_MAX_BODIES).toBe(40960);
+    expect(CITY_MAX_BONDS).toBe(65536);
+    const city = generateDistrictV2(7);
+    // bonds are only uploaded at load and reset: the standing set must fit with margin
+    expect(city.bonds.length).toBeLessThan(CITY_MAX_BONDS * 0.7);
+    // bodies grow with every Voronoi chunk: at least 16k free for them when the city stands
+    expect(CITY_MAX_BODIES - city.bodies.length).toBeGreaterThan(16000);
+    // the broadphase table keeps the load per bucket the 3x3 core had (9,436 bodies in 65,536 buckets)
+    expect(city.bodies.length / HASH_TABLE_SIZE).toBeLessThan((9436 / 65536) * 1.25);
   });
 
   it('constructs GpuAvbdSolver at full-city scale, tracks VRAM accurately, writes 128B kinematic proxy, and reuses readBodies staging buffer', async () => {

@@ -17,9 +17,10 @@ import * as THREE from 'three/webgpu';
 import { createWorld, type Vec3, type World } from '../world/api.ts';
 import { Beams } from './beams.ts';
 import { type ChaseView, newChase, shake, slamLook, slamView, stepChase } from './chase.ts';
-import { beamEnd, blastPoint, BOOST, FLIGHT, type FlightEvent, FOOT, JUMP, LASER, length, lookDirection, type Mode, startOf, startOnGround, stepFlight } from './controller.ts';
+import { blastPoint, BOOST, FLIGHT, type EyeRay, type FlightEvent, FOOT, JUMP, LASER, length, lookDirection, type Mode, startOf, startOnGround, stepFlight, traceEyeRays } from './controller.ts';
 import { codeOf, GAME_KEYS, inputFrom, KEYS, SENSITIVITY, turnLook } from './input.ts';
 import { Pilot } from './pilot.ts';
+import { CitySound } from '../audio/city-sound.ts';
 
 const q = new URLSearchParams(location.search);
 const num = (k: string, d: number) => (q.has(k) && q.get(k) !== '' && Number.isFinite(Number(q.get(k))) ? Number(q.get(k)) : d);
@@ -52,6 +53,7 @@ async function start(): Promise<void> {
   const world: World = await createWorld({ canvas, seed: opt.seed, dust: opt.dust, engine: opt.engine });
   const pilot = await Pilot.load(world.scene, import.meta.env.BASE_URL);
   const beams = new Beams(world.scene, pilot.glowMap);
+  const sound = q.get('sound') === '0' ? null : new CitySound(import.meta.env.BASE_URL);
   const errors: string[] = [];
   ((world.renderer.backend as Loose).device as GPUDevice | undefined)?.addEventListener('uncapturederror', (e) => {
     if (errors.length < 20) errors.push(String((e as GPUUncapturedErrorEvent).error?.message ?? e).slice(0, 400));
@@ -99,15 +101,19 @@ async function start(): Promise<void> {
     if (tally.log.length > 80) tally.log.shift();
   };
   world.on('buildingDown', (e) => {
+    sound?.impact('concrete-failure', e.at);
     tally.buildingsDown.push(e.number);
     note(`building ${e.number} down`);
   });
   world.on('carExploded', (e) => {
+    sound?.impact('fuel-blast', e.at);
     tally.cars++;
     note(`a car goes up${e.chain ? ' (set off by the one beside it)' : ''}`);
     // (felt from close by, seen from far off)
     shake(chase, Math.max(0, 0.75 * (1 - Math.hypot(e.at[0] - state.pos[0], e.at[1] - state.pos[1], e.at[2] - state.pos[2]) / 70)));
   });
+  world.on('glassBroken', e => sound?.impact('window-shatter', e.at));
+  world.on('storeyFailed', e => sound?.impact('concrete-failure', e.at, 0.7));
   let lastRam = -9;
   let lastRubble = -9;
   let hitstopFor = 0;
@@ -124,6 +130,7 @@ async function start(): Promise<void> {
       else if (e.type === 'ram') {
         // (one pass through a building is several tubes: count it once)
         if (state.time - lastRam > 0.4) {
+          if (e.pieces > 0) sound?.impact('concrete-failure', state.pos, 0.42);
           tally.rams++;
           note(`ram at ${e.speed.toFixed(0)} m/s into ${e.building >= 0 ? 'building ' + district.buildings[e.building].number : 'a street thing'}`);
         }
@@ -135,6 +142,7 @@ async function start(): Promise<void> {
           hitstopFor = Math.max(hitstopFor, Math.min(0.06, e.hitstop));
         }
       } else if (e.type === 'slam') {
+        sound?.impact('concrete-failure', e.at);
         tally.slams++;
         note(`slam at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)} m`);
         shake(chase, 1);
@@ -174,11 +182,15 @@ async function start(): Promise<void> {
   let beamButton = false;
   let beamForced = false;
   let cutIn = 0;
-  let beamTo: Vec3 | null = null;
+  let eyeRays: [EyeRay, EyeRay] | null = null;
+  let lastPose: Vec3 = [...state.pos];
   let washIn = 0;
   /** Why the browser would not lock the pointer, each time it would not (for the tools). */
   const lockRefused: string[] = [];
   const reset = () => {
+    sound?.reset();
+    eyeRays = null;
+    cutIn = 0;
     world.reset();
     Object.assign(tally, { jumps: 0, rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] });
     note('district reset');
@@ -189,6 +201,7 @@ async function start(): Promise<void> {
     // (and Alt, held to walk, would otherwise open the browser's menu, alone or with a letter)
     if (GAME_KEYS.has(code) || e.altKey) e.preventDefault();
     if (e.repeat) return;
+    if (GAME_KEYS.has(code) && e.isTrusted) sound?.unlock();
     held.add(code);
     if (KEYS.reset.includes(code)) reset();
     else if (KEYS.hide.includes(code)) document.body.classList.toggle('bare');
@@ -198,7 +211,9 @@ async function start(): Promise<void> {
     if (GAME_KEYS.has(code)) e.preventDefault();
     held.delete(code);
   });
-  addEventListener('blur', () => held.clear());
+  addEventListener('blur', () => { held.clear(); beamButton = false; sound?.pause(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) sound?.pause(); });
+  addEventListener('pagehide', () => sound?.pause());
   const mine = (e: MouseEvent) => !opt.marked || (e.altKey && e.metaKey);
   let lastMarked: { x: number; y: number } | null = null;
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -206,6 +221,7 @@ async function start(): Promise<void> {
     if (e.button === 2) beamButton = false;
   });
   canvas.addEventListener('mousedown', (e) => {
+    if (e.isTrusted && mine(e)) sound?.unlock();
     if (e.button === 2 && mine(e) && looking()) beamButton = true;
     if (e.button !== 0 || !mine(e)) return;
     if (opt.lock && !locked()) {
@@ -255,10 +271,14 @@ async function start(): Promise<void> {
     const from = pilot.chest();
     if (target) {
       const r = world.blast(target.at, BLAST.radius, BLAST.power);
+      sound?.impact('fuel-blast', target.hit.point, 0.9);
       showFlash(from, target.hit.point);
       note(`blast at ${target.at.map((v) => v.toFixed(0)).join(',')}: ${r.pieces} pieces, ${r.glass} panes`);
       shake(chase, 0.18 + 0.4 * Math.max(0, 1 - target.hit.distance / 60));
-    } else showFlash(from, [view.eye[0] + f[0] * 600, view.eye[1] + f[1] * 600, view.eye[2] + f[2] * 600]);
+    } else {
+      showFlash(from, [view.eye[0] + f[0] * 600, view.eye[1] + f[1] * 600, view.eye[2] + f[2] * 600]);
+      sound?.impact('fuel-blast', from, 0.34);
+    }
     tally.blasts++;
     fireIn = BLAST.every;
   };
@@ -272,14 +292,22 @@ async function start(): Promise<void> {
     wantFire = false;
     // the beams, while they are held: they end on what the crosshair is on, and cut it a dozen times a second
     cutIn -= dt;
-    beamTo = null;
+    eyeRays = null;
     if (beamForced || beamButton || KEYS.laser.some((k) => held.has(k))) {
-      const f = lookDirection(look.yaw, look.pitch);
-      const b = beamEnd(world, view.eye, f, state.pos);
-      beamTo = b.end;
-      if (b.cut && cutIn <= 0) {
-        const r = world.beam(b.cut.at, f, b.cut.depth, LASER.radius);
-        tally.cut += r.pieces;
+      const eyes = pilot.eyes();
+      // Animation is sampled once per drawn frame. Advance its origin for intervening physics steps.
+      for (const eye of eyes) for (let a = 0; a < 3; a++) eye[a] += state.pos[a] - lastPose[a];
+      eyeRays = traceEyeRays(world, view.eye, look.yaw, look.pitch, state.pos, eyes, state.mode === 'flying');
+      if (cutIn <= 0) {
+        let first: Vec3 | null = null;
+        for (const ray of eyeRays) {
+          if (!ray.hit) continue;
+          const at = ray.end;
+          if (first && Math.hypot(at[0] - first[0], at[1] - first[1], at[2] - first[2]) < LASER.radius) continue;
+          const r = world.beam(at, ray.direction, ray.hit.kind === 'ground' ? 0.1 : LASER.depth, LASER.radius);
+          tally.cut += r.pieces;
+          first = at;
+        }
         cutIn = LASER.every;
       }
     }
@@ -304,9 +332,12 @@ async function start(): Promise<void> {
     // (on foot the jets are dark, but for the sprint, which they push along; in a jump they are dark until Space lights them)
     const afoot = Math.hypot(state.vel[0], state.vel[1]);
     const thrust = state.mode === 'falling' ? 0 : state.mode === 'landed' ? 0.6 * Math.max(0, Math.min(1, (afoot - 2 * FOOT.runSpeed) / (FOOT.sprintSpeed - 2 * FOOT.runSpeed))) : b.phase === 'dash' ? 2 : b.phase === 'windup' ? 1.4 : 0.3 + 0.7 * Math.min(1, speed / FLIGHT.cruiseSpeed);
-    pilot.update(dt, state, look.yaw, thrust);
+    sound?.listen(view.eye, view.yaw);
+    sound?.update(eyeRays !== null, thrust);
+    pilot.update(dt, state, look.yaw, thrust, eyeRays ? look.pitch : undefined);
+    lastPose[0] = state.pos[0]; lastPose[1] = state.pos[1]; lastPose[2] = state.pos[2];
     pilot.setVisible(view.distance > 1.1 * Math.min(1, opt.zoom));
-    beams.update(dt, pilot.eyes(), beamTo);
+    beams.update(dt, pilot.eyes(), eyeRays, view.eye);
     flashFor -= dt;
     (flash.material as THREE.MeshBasicMaterial).opacity = Math.max(0, flashFor / BLAST.flash);
     const f = lookDirection(view.yaw, view.pitch);
@@ -449,6 +480,7 @@ async function start(): Promise<void> {
     /** Where she is and what she is doing, for the tools. */
     state: () => ({
       time: r2(state.time), pos: state.pos.map(r2), vel: state.vel.map(r2), speed: r2(length(state.vel)), mode: state.mode, landing: state.landing, brace: state.brace, facing: r2(state.facing), jumpCharge: r2(state.jump.charge),
+      beams: eyeRays?.map(ray => ({ end: ray.end.map(r2), hit: ray.hit?.kind ?? null })) ?? [],
       boost: { phase: state.boost.phase, charge: r2(state.boost.charge) }, look: { yaw: +look.yaw.toFixed(4), pitch: +look.pitch.toFixed(4) },
       camera: { eye: view.eye.map(r2), distance: r2(view.distance), fov: r2(view.fov) }, locked: locked(), lockRefused: lockRefused.slice(-4), held: [...held],
       stats: world.stats(), tally: { ...tally, log: tally.log.slice(-30) }, errors, fps: frames.length > 1 ? r2(1000 / (frames.reduce((a, b) => a + b, 0) / frames.length)) : 0,

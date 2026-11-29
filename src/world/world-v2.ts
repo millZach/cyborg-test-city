@@ -1,5 +1,5 @@
 // Physics v2 World Engine (Milestone 5):
-// Full 10-building mixed Steel-Frame + RC district on the custom WebGPU AVBD rigid-body solver,
+// Destructible steel-frame and reinforced-concrete district on the WebGPU AVBD rigid-body solver,
 // live breakable & ductile bonds, per-building 6-DOF stress collapse, 3-level Voronoi chipping
 // with directional exit-cone spalling & exposed rebar, 3-stage procedural glass, material-specific
 // thermal eye beams, 65k GPU secondary debris, 16k GPU 3D fluid dust/fireball/soot simulation,
@@ -12,6 +12,9 @@ import type { StreetInteractionResult } from '../destruction/cars-props.ts';
 import { compactBuriedRubble, compactionDirtyToWakeVolume } from '../destruction/compaction.ts';
 import {
   DISTRICT_V2_HEIGHTFIELD_EXTENT,
+  DISTRICT_V2_HEIGHTFIELD_RES,
+  DISTRICT_V2_MAX_BODIES,
+  DISTRICT_V2_MAX_BONDS,
   KINEMATIC_PROXY_BODY_ID,
   generateDistrictV2,
   type BuildingV2Entry,
@@ -25,7 +28,7 @@ import type { HeroDamageResult } from '../destruction/hero-building.ts';
 import { ThermalBeamController } from '../destruction/thermal-beam.ts';
 import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
-import { GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
+import { FLUID_GRID_WORKGROUP, GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
 import { buildCraterGravel, DeformableHeightfield } from '../physics/heightfield.ts';
 import { buildHullLibrary } from '../physics/shapes.ts';
 import {
@@ -74,8 +77,20 @@ import type {
 import { segmentDistance } from './math.ts';
 import type { District, MaterialName, Vec3 } from './types.ts';
 
-const MAX_BODIES = 28_672;
-const MAX_BONDS = 49_152;
+const MAX_BODIES = DISTRICT_V2_MAX_BODIES;
+const MAX_BONDS = DISTRICT_V2_MAX_BONDS;
+/** Dust and fire fluid: about 3 m cells over the city plus 16 m each side, up to 84 m. */
+const FLUID_CELL = 3.0;
+const FLUID_MARGIN = 16;
+/** Standing buildings, nearest the last damage first, whose floor ledges secondary debris bounces on (64 boxes shared). */
+const LEDGE_BUILDINGS = 10;
+
+/** The fluid grid for a district `extent` metres to each side: whole workgroups of ~FLUID_CELL cells. */
+export function fluidDomainOf(extent: number): { nx: number; ny: number; minX: number; maxX: number; minY: number; maxY: number } {
+  const half = extent + FLUID_MARGIN;
+  const n = Math.ceil((2 * half) / FLUID_CELL / FLUID_GRID_WORKGROUP) * FLUID_GRID_WORKGROUP;
+  return { nx: n, ny: n, minX: -half, maxX: half, minY: -half, maxY: half };
+}
 const FIXED_DT = 1 / 60;
 const BEAM_STEP_DT = 0.08; // Matches LASER.every in src/flight/controller.ts
 const SOUND_SPEED = 340;
@@ -671,12 +686,16 @@ export class WorldV2 implements World {
   private glassVersion = 1;
   private rebarVersion = 1;
   private occludersDirty = true;
+  /** Where buildings were last damaged (x, y): the debris ledges go to the standing buildings nearest it. */
+  private ledgeFocus?: [number, number];
   private glassDirty = true;
   private rebarDirty = false;
   private floatingDirty = false;
+  /** Floating standing pieces by building, and the buildings damaged since: stats() re-audits only those (29 audits are ~5 ms). */
+  private floatingByBuilding?: Int32Array;
+  private floatingDirtyBuildings?: Set<number>;
   private streetPropsActive = false;
-  private beamActiveStep = false;
-  private beamActiveBuildingId = -1;
+  private readonly heatedThisStep = new Set<number>();
 
   private statsReadCounter = 0;
   private statsReadInFlight = false;
@@ -691,8 +710,8 @@ export class WorldV2 implements World {
     const seed = options.seed ?? 7;
     const districtV2 = generateDistrictV2(seed);
     const heightfield = new DeformableHeightfield({
-      width: 256,
-      height: 256,
+      width: DISTRICT_V2_HEIGHTFIELD_RES,
+      height: DISTRICT_V2_HEIGHTFIELD_RES,
       extent: DISTRICT_V2_HEIGHTFIELD_EXTENT,
     });
     const hulls = buildHullLibrary(12, 42);
@@ -704,6 +723,7 @@ export class WorldV2 implements World {
       heightfield,
       streets: districtV2.district.streets,
       extent: districtV2.district.extent,
+      parkingLots: districtV2.parkingLots,
       maxBodies: MAX_BODIES,
       maxDebris: DEFAULT_MAX_DEBRIS,
       maxFluidPuffs: DEFAULT_MAX_FLUID_PUFFS,
@@ -742,13 +762,8 @@ export class WorldV2 implements World {
       device: v2Renderer.device,
       puffBuffer: v2Renderer.puffBuffer,
       config: {
-        nx: 64,
-        ny: 64,
+        ...fluidDomainOf(districtV2.district.extent),
         nz: 48,
-        minX: -96,
-        maxX: 96,
-        minY: -96,
-        maxY: 96,
         minZ: -4,
         maxZ: 84,
         maxPuffs: DEFAULT_MAX_FLUID_PUFFS,
@@ -774,6 +789,7 @@ export class WorldV2 implements World {
     solver.addBonds(districtV2.bonds);
     v2Renderer.setBodyCount(solver.bodyCount);
     v2Renderer.syncVehicles(districtV2.streetPropsBuild.carParts);
+    v2Renderer.syncBuildingNumbers(districtV2);
     world.refreshObstaclesAndOccluders();
     world.syncRendererState();
 
@@ -1057,6 +1073,9 @@ export class WorldV2 implements World {
       preferLocalIds?: Set<number>;
     },
   ): { piecesCount: number; glassCount: number } {
+    // Picked up by the next refreshObstaclesAndOccluders, which the damage itself asks for.
+    this.ledgeFocus = [impactCenter[0], impactCenter[1]];
+    (this.floatingDirtyBuildings ??= new Set()).add(entry.id);
     const globalBrokenBonds: number[] = [];
     for (let i = 0; i < res.brokenBondIds.length; i++) {
       globalBrokenBonds.push(entry.bondOffset + res.brokenBondIds[i]);
@@ -1069,7 +1088,7 @@ export class WorldV2 implements World {
 
     // Select brittle concrete/facade/core-wall/partition pieces for Voronoi sub-fracture
     const fracTargets: number[] = [];
-    if (opts.maxFracture > 0 && this.solver.bodyCount < MAX_BODIES - 256) {
+    if (opts.maxFracture > 0 && this.solver.bodyCount < this.solver.maxBodies - 256) {
       const candidates: Array<{ localId: number; dist2: number; preferred: boolean }> = [];
       for (let i = 0; i < res.dynamicPatches.length; i++) {
         const localId = res.dynamicPatches[i].index;
@@ -1205,6 +1224,7 @@ export class WorldV2 implements World {
       this.buildingIdleChecks[entry.id] = 0;
       this.occludersDirty = true;
       this.floatingDirty = true;
+      (this.floatingDirtyBuildings ??= new Set()).add(entry.id);
       this.checkBuildingDown(entry);
     }
 
@@ -1275,14 +1295,31 @@ export class WorldV2 implements World {
 
     this.cachedOccluders = fluidBoxes;
     this.fluidSim.setObstacleBoxes(fluidBoxes);
-    this.debrisSim.setObstacles(buildStandingSlabLedges(this.districtV2.buildings.map((entry) => entry.sim)));
+    // 64 ledge boxes are shared round-robin between the buildings given. Across all 29 that is two
+    // floors each; the LEDGE_BUILDINGS standing nearest the last damage get six or seven.
+    const [fx, fy] = this.ledgeFocus ?? [0, 0];
+    const near = this.districtV2.buildings
+      .filter((entry) => !entry.down)
+      .map((entry) => ({ entry, d: Math.hypot((entry.lo[0] + entry.hi[0]) / 2 - fx, (entry.lo[1] + entry.hi[1]) / 2 - fy) }))
+      .sort((a, b) => a.d - b.d || a.entry.id - b.entry.id)
+      .slice(0, LEDGE_BUILDINGS)
+      .map((n) => n.entry.sim);
+    this.debrisSim.setObstacles(buildStandingSlabLedges(near));
   }
 
-  private recomputeFloatingStanding(): void {
-    let total = 0;
-    for (let b = 0; b < this.districtV2.buildings.length; b++) {
-      total += this.districtV2.buildings[b].sim.auditStandingSupport().floatingStandingPieces;
+  private recomputeFloatingStanding(full = false): void {
+    const buildings = this.districtV2.buildings;
+    const dirty = this.floatingDirtyBuildings;
+    let counts = this.floatingByBuilding;
+    if (full || !counts || counts.length !== buildings.length || !dirty || dirty.size === 0) {
+      counts = this.floatingByBuilding = new Int32Array(buildings.length);
+      for (let b = 0; b < buildings.length; b++) counts[b] = buildings[b].sim.auditStandingSupport().floatingStandingPieces;
+    } else {
+      for (const b of dirty) counts[b] = buildings[b].sim.auditStandingSupport().floatingStandingPieces;
     }
+    dirty?.clear();
+    let total = 0;
+    for (let b = 0; b < counts.length; b++) total += counts[b];
     this.cachedFloatingStanding = total;
     this.floatingDirty = false;
   }
@@ -1309,7 +1346,7 @@ export class WorldV2 implements World {
     for (let b = 0; b < this.thermalBeams.length; b++) {
       const scars = this.thermalBeams[b].scars;
       for (let i = 0; i < scars.length; i++) {
-        out.push(scars[i]);
+        if (this.fractureAttachments.supportsScar(this.districtV2.buildings[b].sim, scars[i])) out.push(scars[i]);
       }
     }
     return out;
@@ -1585,7 +1622,7 @@ export class WorldV2 implements World {
         const onChord = localOnChord[i];
         const globalId = entry.bodyOffset + localId;
 
-        if (canFracturePiece(p) && entry.sim.fractured[localId] === 0 && this.solver.bodyCount + extraVoronoi.length < MAX_BODIES - 128) {
+        if (canFracturePiece(p) && entry.sim.fractured[localId] === 0 && this.solver.bodyCount + extraVoronoi.length < this.solver.maxBodies - 128) {
           const fracRes = fracturePiece(p, {
             impactCenter: onChord,
             impactDir: dir,
@@ -1655,6 +1692,7 @@ export class WorldV2 implements World {
         this.buildingDynamicActive[entry.id] = 1;
         this.occludersDirty = true;
         this.floatingDirty = true;
+        (this.floatingDirtyBuildings ??= new Set()).add(entry.id);
         this.checkBuildingDown(entry);
       }
 
@@ -2049,8 +2087,7 @@ export class WorldV2 implements World {
 
       hitSomething = true;
       touchedBuildings.add(b);
-      this.beamActiveStep = true;
-      this.beamActiveBuildingId = b;
+      this.heatedThisStep.add(b);
 
       // Offset steel heat updates to global solver body indices
       if (res.heatUpdates.length > 0) {
@@ -2623,15 +2660,14 @@ export class WorldV2 implements World {
       if (s.heat <= 0.005) this.groundScars.splice(i, 1);
     }
     for (let b = 0; b < this.thermalBeams.length; b++) {
-      if (this.beamActiveStep && b === this.beamActiveBuildingId) continue;
+      if (this.heatedThisStep.has(b)) continue;
       const coolUpdates = this.thermalBeams[b].cool(dt);
       if (coolUpdates.length > 0) {
         const offset = this.districtV2.buildings[b].bodyOffset;
         this.solver.setBodyHeat(coolUpdates.map((u) => ({ index: offset + u.index, heat: u.heat })));
       }
     }
-    this.beamActiveStep = false;
-    this.beamActiveBuildingId = -1;
+    this.heatedThisStep.clear();
 
     // 3. Advance occluded expanding blast shockwaves & dynamic explosion lights
     for (let i = this.activeCarWaves.length - 1; i >= 0; i--) {
@@ -2787,8 +2823,7 @@ export class WorldV2 implements World {
     this.resetGeneration++;
     this.cachedSolverStats = this.initialSolverStats;
     this.autoCompactionCounter = this.impactReadCounter = this.statsReadCounter = 0;
-    this.beamActiveStep = false;
-    this.beamActiveBuildingId = -1;
+    this.heatedThisStep.clear();
     this.rngSeq = 1;
     this.fractureAttachments.clear();
     this.exposedRebarCache = [];
@@ -2841,7 +2876,7 @@ export class WorldV2 implements World {
     this.occludersDirty = true;
     this.glassDirty = true;
     this.rebarDirty = true;
-    this.recomputeFloatingStanding();
+    this.recomputeFloatingStanding(true);
     this.syncRendererState();
   }
 

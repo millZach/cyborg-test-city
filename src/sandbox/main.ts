@@ -6,6 +6,7 @@
 // and deep-pile rubble compaction), HUD readout, and automated verification hook (window.__sandbox).
 
 import * as THREE from 'three/webgpu';
+import { CitySound } from '../audio/city-sound.ts';
 import { computeWallOcclusion, OccludedBlastManager } from '../destruction/blast-wave.ts';
 import {
   buildStreetCarsAndProps,
@@ -855,6 +856,15 @@ async function boot(): Promise<void> {
   const heightfield = new DeformableHeightfield(DEFAULT_HEIGHTFIELD);
   const sandboxRenderer = new SandboxRenderer(canvas, MAX_BODIES, DEFAULT_MAX_DEBRIS, DEFAULT_MAX_FLUID_PUFFS);
   const camCtrl = new OrbitCameraController(canvas);
+  const sound = params.get('sound') === '0' ? null : new CitySound(import.meta.env.BASE_URL);
+  const audioForward = new THREE.Vector3();
+  const audioEye: Vec3 = [0, 0, 0];
+  const unlockSound = (event: Event) => { if (event.isTrusted) sound?.unlock(); };
+  window.addEventListener('pointerdown', unlockSound, true);
+  window.addEventListener('keydown', unlockSound, true);
+  window.addEventListener('blur', () => sound?.pause());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) sound?.pause(); });
+  window.addEventListener('pagehide', () => sound?.pause());
 
   const handleResize = () => {
     const w = Math.max(1, window.innerWidth);
@@ -1074,6 +1084,8 @@ async function boot(): Promise<void> {
   const emitDebris = (spawns: MicroDebrisSpawn[]) => {
     if (!debrisSim || spawns.length === 0) return;
     debrisSim.emit(spawns);
+    const glass = spawns.find(p => p.kind === DebrisKind.GlassShard);
+    if (glass) sound?.impact('window-shatter', glass.pos);
     sandboxRenderer.setDebrisCount(debrisSim.instanceCount);
   };
 
@@ -1413,6 +1425,7 @@ async function boot(): Promise<void> {
     debrisSim.reset();
     sandboxRenderer.setDebrisCount(0);
     fluidSim.reset();
+    sound?.reset();
     sandboxRenderer.setFluidPuffCount(0);
     sandboxRenderer.syncExplosionLights([]);
     sandboxRenderer.clearGlass();
@@ -1487,6 +1500,7 @@ async function boot(): Promise<void> {
 
     debrisSim.reset();
     fluidSim.reset();
+    sound?.reset();
     refreshOccluders();
     sandboxRenderer.setDebrisCount(0);
     sandboxRenderer.setFluidPuffCount(0);
@@ -1533,6 +1547,7 @@ async function boot(): Promise<void> {
       };
     }
 
+    sound?.impact('fuel-blast', [x, y, z]);
     // Apply radial blast impulse to any already-dynamic debris first.
     solver.applyBlast({
       center: [x, y, z],
@@ -1907,6 +1922,7 @@ async function boot(): Promise<void> {
         }
 
         emitDebris(crushDebris);
+        sound?.impact('concrete-failure', [peakLoad.x, peakLoad.y, (peakLoad.storey + 1) * simRef.data.storeyHeight]);
         refreshOccluders();
         sandboxRenderer.syncGlass(glassRef.panes, glassRef.version);
         syncVisibleRebar();
@@ -2412,6 +2428,9 @@ async function boot(): Promise<void> {
 
   const stepAndRender = (dt: number) => {
     camCtrl.update(dt);
+    camCtrl.camera.getWorldDirection(audioForward);
+    camCtrl.camera.position.toArray(audioEye);
+    sound?.listen(audioEye, Math.atan2(audioForward.y, audioForward.x));
     stepThermalBeamFrame(FIXED_DT);
 
     // Milestone 4: Advance expanding occluded shockwaves (apply occluded glass shock only for car waves
@@ -2458,6 +2477,7 @@ async function boot(): Promise<void> {
         emitFluid(spStep.fluidEmitters, spStep.fluidPuffs);
       }
       for (const cb of spStep.carBlasts) {
+        sound?.impact('fuel-blast', cb.center);
         activeCarWaves.push({
           center: [cb.center[0], cb.center[1], cb.center[2]],
           ttl: 0.45,
@@ -2516,10 +2536,12 @@ async function boot(): Promise<void> {
     if (rebarStore) {
       syncVisibleRebar();
     }
-    if (thermalBeam) {
-      sandboxRenderer.syncThermalScars(thermalBeam.scars);
+    if (thermalBeam && heroSim) {
+      const owner = heroSim;
+      sandboxRenderer.syncThermalScars(thermalBeam.scars.filter(scar => fractureAttachments.supportsScar(owner, scar)));
     }
 
+    sound?.update(!!heroSim && (beamKeyHeld || !!activeSweep), 0);
     sandboxRenderer.render(camCtrl.camera);
   };
 

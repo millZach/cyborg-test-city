@@ -351,14 +351,15 @@ export class ThermalBeamController {
     this.heat = next;
   }
 
-  private addOrRefreshScar(pos: Vec3, normal: Vec3, radius = 0.68): void {
+  private addOrRefreshScar(pos: Vec3, normal: Vec3, radius: number, piece?: number): void {
     // Refresh an existing nearby scar instead of stacking duplicates
     for (let i = 0; i < this.scars.length; i++) {
       const s = this.scars[i];
       const dx = s.pos[0] - pos[0];
       const dy = s.pos[1] - pos[1];
       const dz = s.pos[2] - pos[2];
-      if (dx * dx + dy * dy + dz * dz < 0.42 * 0.42) {
+      if (s.piece === piece && dx * dx + dy * dy + dz * dz < (radius * 0.55) ** 2 &&
+        s.normal[0] * normal[0] + s.normal[1] * normal[1] + s.normal[2] * normal[2] > 0.96) {
         s.pos[0] = s.pos[0] * 0.5 + pos[0] * 0.5;
         s.pos[1] = s.pos[1] * 0.5 + pos[1] * 0.5;
         s.pos[2] = s.pos[2] * 0.5 + pos[2] * 0.5;
@@ -374,6 +375,7 @@ export class ThermalBeamController {
     }
 
     const scar: ThermalScar = {
+      piece,
       pos: [pos[0], pos[1], pos[2]],
       normal: [normal[0], normal[1], normal[2]],
       radius,
@@ -396,6 +398,30 @@ export class ThermalBeamController {
       this.scars[oldestIdx] = scar;
     }
     this.version++;
+  }
+
+  private traceWallCut(pos: Vec3, normal: Vec3, piece: number): void {
+    // Bridge consecutive samples on one face. A jump across an opening starts a fresh cut.
+    let previous: ThermalScar | undefined;
+    let nearest = 1.9;
+    for (const scar of this.scars) {
+      if (scar.piece !== piece || scar.age > 0.17) continue;
+      const dx = pos[0] - scar.pos[0], dy = pos[1] - scar.pos[1], dz = pos[2] - scar.pos[2];
+      if (Math.abs(dx * normal[0] + dy * normal[1] + dz * normal[2]) > 0.06 ||
+        scar.normal[0] * normal[0] + scar.normal[1] * normal[1] + scar.normal[2] * normal[2] < 0.98) continue;
+      const distance = Math.hypot(dx, dy, dz);
+      if (distance < nearest) { nearest = distance; previous = scar; }
+    }
+    if (previous) {
+      const from = [...previous.pos];
+      const steps = Math.ceil(nearest / 0.17);
+      for (let i = 1; i < steps; i++) {
+        const t = i / steps;
+        this.addOrRefreshScar([from[0] + (pos[0] - from[0]) * t, from[1] + (pos[1] - from[1]) * t,
+          from[2] + (pos[2] - from[2]) * t], normal, 0.19, piece);
+      }
+    }
+    this.addOrRefreshScar(pos, normal, 0.19, piece);
   }
 
   private emitSparksAndSlag(
@@ -630,8 +656,8 @@ export class ThermalBeamController {
       } else {
         // CONCRETE / FACADE / CORE / PARTITION: ThermalScar + Voronoi gouging + exposed rebar!
         hitKind = 'concrete';
-        this.addOrRefreshScar(bestSolidPoint, bestSolidNormal, 0.7);
-        this.emitSparksAndSlag(bestSolidPoint, bestSolidNormal, 4, 0, debris);
+        this.traceWallCut(bestSolidPoint, bestSolidNormal, bestPieceId);
+        this.emitSparksAndSlag(bestSolidPoint, bestSolidNormal, 9, 0, debris);
 
         this.cutCooldown -= safeDt;
         if (this.cutCooldown <= 0) {

@@ -1,5 +1,5 @@
 // Milestone 5 real-GPU verification and grand-finale proof-runner on fly.html (Physics v2):
-//   1. City Load & On-Foot Standing (10-building Steel/RC city, pilot.glb, 0 errors, idle < 1ms, 60 fps)
+//   1. City Load & On-Foot Standing (5x5 Steel/RC district, pilot.glb, 0 errors, idle < 1ms, 60 fps)
 //   2. Takeoff + Supersonic Boost Shattering 3-Stage Glass (real keys, >= 30 panes, >= 200 debris, 60 fps)
 //   3. High-Speed Building Ram with Voronoi Chipping & Exit-Cone Spalling (> 50 m/s, >= 20 Voronoi chunks, rebar, fluid wake)
 //   4. Material-Specific Thermal Eye Beams on Building & Parked Cars (glowing scars, concrete gouging, >= 1 car exploded)
@@ -284,7 +284,7 @@ async function runStep1(page, adapter) {
   assertCheck(checks, 'NVIDIA hardware adapter (fallback === false)', adapter.fallback === false && /nvidia/i.test(adapter.vendor), `${adapter.vendor} (${adapter.architecture}), fallback=${adapter.fallback}`);
   assertCheck(checks, 'pilot.glb loaded', pilotInfo.skinnedCount > 0, `skinnedMeshes=${pilotInfo.skinnedCount}, bones=${pilotInfo.boneCount}`);
   assertCheck(checks, "v2.engine === 'v2'", v2?.engine === 'v2', `engine=${v2?.engine}`);
-  assertCheck(checks, 'v2.buildingsTotal === 10', v2?.buildingsTotal === 10, `buildingsTotal=${v2?.buildingsTotal}`);
+  assertCheck(checks, 'v2.buildingsTotal === 29', v2?.buildingsTotal === 29, `buildingsTotal=${v2?.buildingsTotal}`);
   assertCheck(checks, 'v2.bodyCount >= 8000', (v2?.bodyCount ?? 0) >= 8000, `bodyCount=${v2?.bodyCount}`);
   assertCheck(checks, 'v2.glassTotal >= 1500', (v2?.glassTotal ?? 0) >= 1500, `glassTotal=${v2?.glassTotal}`);
   assertCheck(checks, 'v2.carsTotal >= 20', (v2?.carsTotal ?? 0) >= 20, `carsTotal=${v2?.carsTotal}`);

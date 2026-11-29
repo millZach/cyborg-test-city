@@ -5,6 +5,7 @@ import {
   type DynamicBodyPatch,
   type FracturePieceResult,
   type RebarSegment,
+  type ThermalScar,
   type Vec3,
 } from '../physics/types.ts';
 import type { HeroBuildingSim } from './hero-building.ts';
@@ -82,6 +83,13 @@ function rebarAtJoint(rod: RebarSegment, tip: Vec3, other: Vec3, concrete: BodyS
 /** Static beam fragments inherit the actual nearby joints of their replaced host. */
 export class FractureAttachments {
   private readonly byBuilding = new Map<HeroBuildingSim, Map<number, AttachedChunk[]>>();
+
+  supportsScar(sim: HeroBuildingSim, scar: ThermalScar): boolean {
+    if (scar.piece === undefined || sim.standing[scar.piece] === 1) return true;
+    return this.byBuilding.get(sim)?.get(scar.piece)?.some(({ body }) =>
+      scar.pos.every((value, axis) => Math.abs(value - body.pos[axis]) <= body.halfExtents[axis] + scar.radius),
+    ) ?? false;
+  }
   version = 0;
 
   track(sim: HeroBuildingSim, fracture: FracturePieceResult, firstIndex: number, added: number): void {

@@ -72,7 +72,8 @@ import { TYRE_CONTACT_WGSL } from '../tyre-profile.ts';
 const narrowphaseWgsl = TYRE_CONTACT_WGSL + narrowphaseSource;
 const sleepWgsl = TYRE_CONTACT_WGSL + sleepSource;
 
-export const HASH_TABLE_SIZE = 65536;
+/** Broadphase buckets (a power of two). Every body, standing ones included, goes in each step: 131,072 keeps the 5x5 city's ~22k bodies at the load the 3x3 core's ~9.4k had in 65,536. */
+export const HASH_TABLE_SIZE = 131072;
 export const MAX_CELL_BODIES = 24;
 export const MAX_BODY_CONTACTS = 20;
 export const MAX_CONTACTS_CAP = 262144;

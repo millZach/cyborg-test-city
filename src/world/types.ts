@@ -143,6 +143,11 @@ export interface District {
   streets: { xs: number[]; ys: number[]; width: number };
   /** Half the side of the square the district sits in. */
   extent: number;
+  /**
+   * Where a run starts, if the district says: standing at (x, y) looking along `yaw`. Without it a
+   * run starts at the north end of the west street, `extent + 34` up it (see `startOf`).
+   */
+  start?: { x: number; y: number; yaw: number };
   /** Replacement value of everything, dollars. */
   value: number;
 }

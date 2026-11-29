@@ -66,6 +66,7 @@ function buildDamageWorld() {
       syncExplosionLights: vi.fn(),
     },
     groundScars: [],
+    heatedThisStep: new Set<number>(),
     debrisSim: { setObstacles: setDebrisObstacles },
     fluidSim: { setObstacleBoxes: vi.fn() },
     blastManager: { triggerWave: () => ({}), getActiveLights: () => [] },

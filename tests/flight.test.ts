@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { armFor, CHASE, fovFor, liftFor, newChase, slamLook, slamView, stepChase } from '../src/flight/chase.ts';
 import {
   animationFor, beamEnd, blastPoint, BOOST, boostSpeed, cornerSpeed, FLIGHT, type FlightEvent, type FlightInput, type FlightState, knocked, LASER, length, lookDirection, NO_INPUT, RAM, rams,
-  RUBBLE, SLAM, slams, slamShock, speedAfterRam, speedLimit, startOnGround, stepFlight, targetVelocity,
+  RUBBLE, SLAM, slams, slamShock, speedAfterRam, speedLimit, startOnGround, stepFlight, targetVelocity, traceEyeRays,
 } from '../src/flight/controller.ts';
 import { GAME_KEYS, inputFrom, KEYS, turnLook } from '../src/flight/input.ts';
 import type { Vec3 } from '../src/world/api.ts';
@@ -566,6 +566,23 @@ describe('the blast', () => {
 });
 
 describe('the beams from her eyes', () => {
+  it('opens two contact points over the street and keeps a narrow pair on a wall', () => {
+    const eyes: [Vec3, Vec3] = [[5, 0.04, 12], [5, -0.04, 12]];
+    const street = traceEyeRays(open(), [0, 0, 14], 0, -0.75, [5, 0, 12], eyes, true);
+    expect(street.every(ray => ray.hit?.kind === 'ground')).toBe(true);
+    expect(street[0].end[1] - street[1].end[1]).toBeGreaterThan(2);
+    const wallRays = traceEyeRays(new StandIn([wall()]), [0, 0, 14], 0, 0, [5, 0, 12], eyes, true);
+    expect(wallRays.every(ray => ray.hit?.building === 0)).toBe(true);
+    expect(wallRays[0].end[1] - wallRays[1].end[1]).toBeLessThan(0.7);
+  });
+
+  it('checks obstructions from each eye and leaves open sky without a contact', () => {
+    const world = new StandIn([{ lo: [6, 0.04, 11], hi: [7, 2, 13], building: 1 }]);
+    const rays = traceEyeRays(world, [0, 0, 15], 0, 0, [5, 0, 12], [[5, 0.08, 12], [5, -0.08, 12]], true);
+    expect(rays[0].hit?.building).toBe(1);
+    expect(rays[1].hit).toBeNull();
+  });
+
   it('end on the first thing on the line of sight past her and cut into it; the ground is only scarred', () => {
     const world = new StandIn([wall()]);
     // the camera behind her, both looking along +x at the wall

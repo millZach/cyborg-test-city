@@ -557,6 +557,8 @@ export interface GlassPaneState {
 }
 
 export interface ThermalScar {
+  /** Local wall piece for a traced cut, absent for an isolated impact. */
+  piece?: number;
   pos: Vec3;
   normal: Vec3;
   radius: number;

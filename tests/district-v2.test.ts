@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DISTRICT_V2_CORE_EXTENT,
   DISTRICT_V2_EXTENT,
   DISTRICT_V2_HEIGHTFIELD_EXTENT,
+  DISTRICT_V2_HEIGHTFIELD_RES,
+  DISTRICT_V2_MAX_BODIES,
+  DISTRICT_V2_MAX_BONDS,
   KINEMATIC_PROXY_BODY_ID,
   SweepGridV2,
   generateDistrictV2,
@@ -20,9 +24,14 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
   const dist = generateDistrictV2(7);
 
   it('exports expected constants and deterministic city generation for seed 7', () => {
-    expect(DISTRICT_V2_HEIGHTFIELD_EXTENT).toBe(112);
+    expect(DISTRICT_V2_EXTENT).toBe(144);
+    expect(DISTRICT_V2_CORE_EXTENT).toBe(86);
+    expect(DISTRICT_V2_HEIGHTFIELD_EXTENT).toBe(170);
+    expect(DISTRICT_V2_HEIGHTFIELD_RES).toBe(384);
+    // heightfield cells no coarser than the 3x3 core's 224 m / 255 (0.878 m) by more than 2%
+    expect((2 * DISTRICT_V2_HEIGHTFIELD_EXTENT) / (DISTRICT_V2_HEIGHTFIELD_RES - 1)).toBeLessThan((224 / 255) * 1.02);
+    expect(DISTRICT_V2_HEIGHTFIELD_EXTENT).toBeGreaterThan(DISTRICT_V2_EXTENT + 20);
     expect(KINEMATIC_PROXY_BODY_ID).toBe(0);
-    expect(DISTRICT_V2_EXTENT).toBe(86);
 
     const dist2 = generateDistrictV2(7);
     expect(dist2.buildings.length).toBe(dist.buildings.length);
@@ -33,17 +42,64 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
     expect(dist2.totalLampPosts).toBe(dist.totalLampPosts);
     expect(dist2.district.value).toBe(dist.district.value);
     expect(dist2.parkingLotCenter).toEqual(dist.parkingLotCenter);
+    expect(dist2.parkingLots).toEqual(dist.parkingLots);
 
     for (let i = 0; i < dist.buildings.length; i++) {
       expect(dist2.buildings[i].spec).toEqual(dist.buildings[i].spec);
       expect(dist2.buildings[i].bodyOffset).toBe(dist.buildings[i].bodyOffset);
       expect(dist2.buildings[i].bondOffset).toBe(dist.buildings[i].bondOffset);
     }
+    for (let c = 0; c < dist.streetPropsBuild.cars.length; c++) {
+      expect(dist2.streetPropsBuild.cars[c].center).toEqual(dist.streetPropsBuild.cars[c].center);
+    }
   });
 
-  it('generates 10 mixed steel-frame and rc-concrete buildings (6-20 storeys) within GPU budgets', () => {
-    expect(dist.buildings.length).toBe(10);
-    expect(dist.district.buildings.length).toBe(10);
+  it('keeps the 3x3 core exactly as the original district had it for seed 7', () => {
+    // Measured from the 3x3 generator at e0e797f: number, centre, storeys, bays, bodies.
+    const core: [string, number, number, number, [number, number], number][] = [
+      ['16', -58, -58, 15, [3, 3], 1379],
+      ['29', -10.5, -58, 8, [2, 3], 509],
+      ['21', 10.5, -58, 11, [2, 3], 695],
+      ['17', 58, -58, 17, [3, 3], 1561],
+      ['39', -58, 0, 10, [2, 2], 482],
+      ['33', 0, 0, 20, [3, 3], 1834],
+      ['24', -58, 58, 13, [2, 3], 949],
+      ['37', 0, 47.5, 6, [2, 2], 294],
+      ['13', 0, 68.5, 9, [2, 2], 435],
+      ['38', 58, 58, 12, [2, 3], 877],
+    ];
+    expect(dist.coreBuildingCount).toBe(10);
+    core.forEach(([number, x, y, storeys, bays, bodies], k) => {
+      const b = dist.buildings[k];
+      expect(b.spec.number).toBe(number);
+      expect(b.spec.center).toEqual([x, y]);
+      expect(b.spec.storeys).toBe(storeys);
+      expect(b.spec.bays).toEqual(bays);
+      expect(b.bodyCount).toBe(bodies);
+    });
+    expect(dist.parkingLotCenter).toEqual([58, 0]);
+    expect(dist.parkingLots[0]).toEqual(dist.parkingLotCenter);
+    // the core's 34 cars and 20 lamps come first, where they were
+    const cars = dist.streetPropsBuild.cars;
+    expect(cars.slice(0, 34).filter((c) => Math.max(Math.abs(c.center[0]), Math.abs(c.center[1])) > 80).length).toBe(0);
+    expect(cars[14].center[0]).toBeCloseTo(-29 - 5.5, 6);
+    expect(cars[14].center[1]).toBe(52);
+    expect(dist.streetPropsBuild.props[0].basePos).toEqual([-37, -37, 0]);
+    expect(dist.streetPropsBuild.props[19].basePos).toEqual([21, -58, 0]);
+    // the start is where it was: the north end of the core's west street, looking south
+    const start = startOf(dist.district);
+    expect(start.x).toBe(-29);
+    expect(start.y).toBe(120);
+    expect(start.yaw).toBeCloseTo(-Math.PI / 2, 9);
+  });
+
+  it('grows to a 5x5 city of breakable mid-rises (6-20 storeys) within GPU budgets', () => {
+    expect(dist.district.streets).toEqual({ xs: [-87, -29, 29, 87], ys: [-87, -29, 29, 87], width: 14 });
+    expect(dist.district.extent).toBe(144);
+    expect(dist.district.value).toBeGreaterThan(0);
+    expect(dist.buildings.length).toBe(29);
+    expect(dist.district.buildings.length).toBe(29);
+    expect(dist.parkingLots.length).toBe(3);
 
     const storeys = dist.buildings.map((b) => b.spec.storeys);
     expect(Math.max(...storeys)).toBe(20);
@@ -52,16 +108,26 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
       expect(s).toBeGreaterThanOrEqual(6);
       expect(s).toBeLessThanOrEqual(20);
     }
+    for (const b of dist.buildings.slice(dist.coreBuildingCount)) {
+      expect(b.spec.storeys).toBeLessThanOrEqual(14);
+      expect(Math.max(Math.abs(b.spec.center[0]), Math.abs(b.spec.center[1]))).toBeGreaterThan(100);
+      // every outer building is as breakable as the core's: standing pieces that fail by the same rules
+      expect(b.bondCount).toBeGreaterThan(b.bodyCount);
+      expect(b.data.pieces.every((p) => p.dynamicMass > 0)).toBe(true);
+      expect(b.paneCount).toBeGreaterThan(0);
+    }
+    const numbers = dist.buildings.map((b) => b.spec.number);
+    expect(new Set(numbers).size).toBe(numbers.length);
 
     const steelCount = dist.buildings.filter((b) => b.spec.archetype === 'steel-frame').length;
     const rcCount = dist.buildings.filter((b) => b.spec.archetype === 'rc-concrete').length;
-    expect(steelCount).toBeGreaterThanOrEqual(3);
-    expect(rcCount).toBeGreaterThanOrEqual(3);
-    expect(steelCount + rcCount).toBe(10);
+    expect(steelCount).toBeGreaterThanOrEqual(10);
+    expect(rcCount).toBeGreaterThanOrEqual(10);
+    expect(steelCount + rcCount).toBe(29);
 
     // Distinct facade tones packed cleanly into BodyFlag paint bits
     const tonesUsed = new Set(dist.buildings.map((b) => b.spec.facadeTone));
-    expect(tonesUsed.size).toBeGreaterThanOrEqual(4);
+    expect(tonesUsed.size).toBeGreaterThanOrEqual(5);
     for (const b of dist.buildings) {
       expect(b.spec.facadeTone).toBeGreaterThanOrEqual(0);
       expect(b.spec.facadeTone).toBeLessThanOrEqual(5);
@@ -70,27 +136,72 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
       expect(unpackBodyPaint(facadePiece!.flags)).toBe(b.spec.facadeTone);
     }
 
-    // GPU buffer scale budgets
-    expect(dist.bodies.length).toBeGreaterThanOrEqual(8000);
-    expect(dist.bodies.length).toBeLessThan(15000);
-    expect(dist.bonds.length).toBeGreaterThan(15000);
-    expect(dist.bonds.length).toBeLessThan(36000);
-    expect(dist.totalGlassPanes).toBeGreaterThanOrEqual(2000);
-    expect(dist.totalGlassPanes).toBeLessThan(4500);
+    // GPU buffer scale budgets: what stands, and the headroom left for destruction
+    expect(dist.bodies.length).toBeGreaterThanOrEqual(20000);
+    expect(dist.bodies.length).toBeLessThan(25000);
+    expect(DISTRICT_V2_MAX_BODIES - dist.bodies.length).toBeGreaterThan(16000);
+    expect(dist.bonds.length).toBeGreaterThan(38000);
+    expect(dist.bonds.length).toBeLessThan(46000);
+    expect(DISTRICT_V2_MAX_BONDS - dist.bonds.length).toBeGreaterThan(18000);
+    expect(dist.totalGlassPanes).toBeGreaterThanOrEqual(5500);
+    expect(dist.totalGlassPanes).toBeLessThan(7000);
 
     // Cars & bending lamp posts counts
-    expect(dist.totalCars).toBeGreaterThanOrEqual(25);
-    expect(dist.totalLampPosts).toBeGreaterThanOrEqual(16);
+    expect(dist.totalCars).toBeGreaterThanOrEqual(100);
+    expect(dist.totalLampPosts).toBe(68);
     expect(dist.streetProps.cars.length).toBe(dist.totalCars);
     expect(dist.streetProps.props.length).toBe(dist.totalLampPosts);
+  });
 
-    // Compatible District street grid & flight startOf()
-    expect(dist.district.streets).toEqual({ xs: [-29, 29], ys: [-29, 29], width: 14 });
-    expect(dist.district.extent).toBe(86);
-    expect(dist.district.value).toBeGreaterThan(0);
-    const start = startOf(dist.district);
-    expect(start.x).toBe(-29);
-    expect(start.y).toBe(120);
+  it('puts every building on its block, every car on asphalt clear of buildings and crossings, every lamp on a walk', () => {
+    const { xs, ys, width } = dist.district.streets;
+    const kerb = width / 2;
+    const nearest = (v: number, lines: number[]) => Math.min(...lines.map((l) => Math.abs(v - l)));
+    const boxes = dist.buildings.map((b) => ({ lo: b.lo, hi: b.hi }));
+    for (const b of dist.buildings) {
+      // the footprint stays off every street and its walk
+      for (const l of xs) expect(b.hi[0] < l - kerb - 2 || b.lo[0] > l + kerb + 2).toBe(true);
+      for (const l of ys) expect(b.hi[1] < l - kerb - 2 || b.lo[1] > l + kerb + 2).toBe(true);
+      expect(Math.max(Math.abs(b.lo[0]), Math.abs(b.hi[0]), Math.abs(b.lo[1]), Math.abs(b.hi[1]))).toBeLessThan(dist.district.extent);
+    }
+    const inLot = (x: number, y: number) => dist.parkingLots.some(([lx, ly]) => Math.abs(x - lx) < 22 && Math.abs(y - ly) < 22);
+    for (const car of dist.streetPropsBuild.cars) {
+      const [x, y] = car.center;
+      const dx = nearest(x, xs);
+      const dy = nearest(y, ys);
+      const onStreet = dx < kerb - 0.8 || dy < kerb - 0.8;
+      expect(onStreet || inLot(x, y), 'car at ' + x.toFixed(1) + ',' + y.toFixed(1)).toBe(true);
+      if (onStreet) expect(dx < kerb && dy < kerb, 'car in a crossing at ' + x.toFixed(1) + ',' + y.toFixed(1)).toBe(false);
+      for (const bx of boxes) {
+        expect(x > bx.lo[0] - 1 && x < bx.hi[0] + 1 && y > bx.lo[1] - 1 && y < bx.hi[1] + 1).toBe(false);
+      }
+      expect(Math.abs(x) < dist.district.extent && Math.abs(y) < dist.district.extent).toBe(true);
+    }
+    // no two cars overlap (4.4 m long, 1.85 m wide)
+    const cars = dist.streetPropsBuild.cars;
+    for (let a = 0; a < cars.length; a++) {
+      for (let b = a + 1; b < cars.length; b++) {
+        const d = Math.hypot(cars[a].center[0] - cars[b].center[0], cars[a].center[1] - cars[b].center[1]);
+        expect(d, 'cars ' + a + ' and ' + b).toBeGreaterThan(2.2);
+      }
+    }
+    for (const lamp of dist.streetPropsBuild.props) {
+      const [x, y] = lamp.basePos;
+      expect(Math.min(nearest(x, xs), nearest(y, ys))).toBeGreaterThan(kerb);
+      expect(Math.min(nearest(x, xs), nearest(y, ys))).toBeLessThan(kerb + 4.5);
+    }
+    // the start is open street: no car within 6 m, no building within 3 m
+    const s = startOf(dist.district);
+    for (const car of cars) expect(Math.hypot(car.center[0] - s.x, car.center[1] - s.y)).toBeGreaterThan(6);
+    for (const b of boxes) expect(s.x > b.lo[0] - 3 && s.x < b.hi[0] + 3 && s.y > b.lo[1] - 3 && s.y < b.hi[1] + 3).toBe(false);
+  });
+
+  it('gives each seed its own outer ring around its core', () => {
+    const other = generateDistrictV2(42);
+    expect(other.buildings.length).toBe(29);
+    const ring = (d: typeof dist) => d.buildings.slice(d.coreBuildingCount).map((b) => b.spec.center.join(',') + ':' + b.spec.storeys).join('|');
+    expect(ring(other)).not.toBe(ring(dist));
+    expect(generateDistrictV2(42).buildings.map((b) => b.spec)).toEqual(other.buildings.map((b) => b.spec));
   });
 
   it('reserves body index 0 for kinematic proxy and has zero out-of-range body/bond indices', () => {
@@ -142,7 +253,7 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
     }
   });
 
-  it('passes 6-DOF structural stability on every single one of the 10 buildings', () => {
+  it('passes 6-DOF structural stability on every one of the 29 buildings', () => {
     for (const b of dist.buildings) {
       expect(
         b.sim.standingStable,

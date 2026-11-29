@@ -1,6 +1,6 @@
 // Full-City Zero-Copy WebGPU Renderer for WorldV2 (Milestone 5).
 // Owns the Three.js WebGPU scene, renderer, and zero-copy StorageInstancedBufferAttributes
-// for up to 28,672 rigid bodies (OBBs + 12 faceted Voronoi convex hulls), 65,536 secondary
+// for the district's rigid bodies (OBBs + 12 faceted Voronoi convex hulls), 65,536 secondary
 // micro-debris shards, and 16,384 3D fluid dust/fireball/soot puffs, plus the city-scale
 // deformable 256x256 heightfield with desert streets & markings, 3-stage spiderweb/radial
 // cutout glass (5,120 panes), exposed bent rebar cages (16,384 segments), 96 cooling
@@ -71,6 +71,7 @@ import {
   GLASS_ALL_SECTORS,
   GLASS_SECTOR_COUNT,
   SHAPE_OBB,
+  type BodySpawn,
   type ConvexHullTemplate,
   type ExplosionLightState,
   type GlassPaneState,
@@ -80,6 +81,17 @@ import {
   type Vec3,
 } from '../physics/types.ts';
 import { buildDeformedGround } from './deformed-ground.ts';
+import {
+  createDigitAtlas,
+  STENCIL_GAP,
+  STENCIL_GLYPH_ASPECT,
+  STENCIL_TEXT_HEIGHT,
+  stencilBodyInk,
+  stencilFaces,
+  onStencilPlane,
+  type NumberedBuilding,
+  type StencilFace,
+} from './stencil-digits.ts';
 import { buildVehicleMeshes, createVehicleEnvironment, VehicleSurface } from './vehicle-meshes.ts';
 import { createGlassDebrisMesh } from './glass-debris.ts';
 
@@ -107,6 +119,8 @@ export interface WorldV2RendererOptions {
   heightfield: DeformableHeightfield;
   streets: WorldV2Streets;
   extent: number;
+  /** Centres [x, y] of the open parking-lot blocks (44 m square): painted as asphalt with bays. */
+  parkingLots?: readonly (readonly [number, number])[];
   maxBodies?: number;
   maxDebris?: number;
   maxFluidPuffs?: number;
@@ -130,6 +144,83 @@ const UNIT_Y = new THREE.Vector3(0, 1, 0);
 function hexVec3(hex: string): N {
   const c = new THREE.Color(hex);
   return vec3(c.r, c.g, c.b);
+}
+
+/**
+ * The sun's shadow box for a district `extent` metres to each side: it holds every corner of the
+ * city's volume (the apron, and up past the 20-storey limit) from any roll of the shadow camera,
+ * and uses a 4096 map where 2048 would make texels coarser than the 3x3 core's 0.15 m.
+ */
+export function fitSunShadow(sunDir: THREE.Vector3, extent: number): {
+  position: THREE.Vector3;
+  target: THREE.Vector3;
+  mapSize: number;
+  frustum: { left: number; right: number; top: number; bottom: number; near: number; far: number };
+} {
+  const d = sunDir.clone().normalize();
+  const target = new THREE.Vector3(0, 0, 20);
+  const reach = extent + 6;
+  let radius = 0;
+  let minAlong = Infinity;
+  let maxAlong = -Infinity;
+  const p = new THREE.Vector3();
+  for (const x of [-reach, reach]) {
+    for (const y of [-reach, reach]) {
+      for (const z of [0, 76]) {
+        p.set(x, y, z).sub(target);
+        const along = p.dot(d);
+        minAlong = Math.min(minAlong, along);
+        maxAlong = Math.max(maxAlong, along);
+        radius = Math.max(radius, Math.sqrt(Math.max(0, p.lengthSq() - along * along)));
+      }
+    }
+  }
+  const half = Math.ceil(radius + 8);
+  const dist = maxAlong + 40;
+  const mapSize = (2 * half) / 2048 > 0.16 ? 4096 : 2048;
+  return {
+    position: target.clone().addScaledVector(d, dist),
+    target,
+    mapSize,
+    frustum: { left: -half, right: half, top: half, bottom: -half, near: Math.max(1, dist - maxAlong - 10), far: dist - minAlong + 10 },
+  };
+}
+
+/** What the renderer needs to paint each building's test-article number; world-v2.ts passes its DistrictV2Data. */
+export interface BuildingNumberSource {
+  district: { buildings: readonly NumberedBuilding[] };
+  buildings: readonly { bodyOffset: number; bodyCount: number }[];
+  bodies: readonly BodySpawn[];
+}
+
+/** The six facade tones (linear RGB, as pieces.ts): three concretes, then three bricks. */
+function facadeToneNode(index: N): N {
+  const tones = [
+    vec3(0.64, 0.61, 0.55), vec3(0.60, 0.53, 0.43), vec3(0.68, 0.60, 0.46),
+    vec3(0.42, 0.17, 0.11), vec3(0.60, 0.45, 0.28), vec3(0.27, 0.14, 0.10),
+  ];
+  let col: N = tones[0];
+  for (let k = 1; k < tones.length; k++) col = select(abs(index.sub(k)).lessThan(0.4), tones[k], col);
+  return col;
+}
+
+/**
+ * Ink coverage of a two-digit number painted in a rectangle `rectH` tall: (u, v) are metres from
+ * the rectangle's centre, u along the reader's right and v up. `digits` is 0..99.
+ */
+function stencilInkNode(atlas: THREE.Texture, u: N, v: N, rectH: N, digits: N): N {
+  const textH: N = rectH.mul(STENCIL_TEXT_HEIGHT);
+  const digitW: N = textH.div(STENCIL_GLYPH_ASPECT);
+  const gap: N = digitW.mul(STENCIL_GAP);
+  const second: N = u.greaterThan(0.0);
+  const left: N = select(second, gap.mul(0.5), gap.mul(0.5).add(digitW).negate());
+  const gu: N = u.sub(left).div(digitW);
+  const gv: N = v.add(textH.mul(0.5)).div(textH);
+  const tens: N = floor(digits.div(10.0).add(1e-3));
+  const digit: N = select(second, digits.sub(tens.mul(10.0)), tens);
+  const inside: N = gu.greaterThan(0.0).and(gu.lessThan(1.0)).and(gv.greaterThan(0.0)).and(gv.lessThan(1.0));
+  const uv: N = vec2(digit.add(clamp(gu, 0.01, 0.99)).div(10.0), clamp(gv, 0.01, 0.99));
+  return texture(atlas, uv).r.mul(select(inside, float(1), float(0)));
 }
 
 /** Rotate vector v by unit quaternion q = (x, y, z, w). */
@@ -453,8 +544,9 @@ export class WorldV2Renderer {
   private readonly explosionLights: THREE.PointLight[] = [];
 
   private shapeGeometries: THREE.InstancedBufferGeometry[] = [];
-  private vehicleMeshes: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardNodeMaterial>[] = [];
+  private vehicleMeshes: THREE.Mesh<THREE.InstancedBufferGeometry>[] = [];
   private vehicleMaterial: THREE.MeshStandardNodeMaterial | null = null;
+  private vehicleGlazing: THREE.MeshStandardNodeMaterial | null = null;
   private debrisGeometry: THREE.InstancedBufferGeometry | null = null;
   private glassDebrisMesh: ReturnType<typeof createGlassDebrisMesh> | null = null;
   private puffGeometry: THREE.InstancedBufferGeometry | null = null;
@@ -474,6 +566,15 @@ export class WorldV2Renderer {
   private glassFracAttr!: THREE.InstancedBufferAttribute;
   private lastGlassCount = -1;
   private lastGlassVersion = -1;
+  private paneRoleSource: readonly GlassPaneState[] | null = null;
+  private paneRoleCount = -1;
+  private paneRoleCache = new Uint8Array(0);
+  // Test-article numbers: per-body ink placement for the box pass, per-pane ink for the glass.
+  private readonly digitAtlas = createDigitAtlas();
+  private inkAttrA!: THREE.InstancedBufferAttribute;
+  private inkAttrB!: THREE.InstancedBufferAttribute;
+  private glassInkAttr!: THREE.InstancedBufferAttribute;
+  private stencilFaceList: StencilFace[] = [];
 
   // City-scale exposed rebar cage (2 bent half-segments per exposed rod)
   private rebarMesh: THREE.InstancedMesh | null = null;
@@ -511,7 +612,7 @@ export class WorldV2Renderer {
     this.renderer.toneMappingExposure = 0.80;
 
     this.scene.fog = new THREE.FogExp2(HORIZON_COLOR, 0.0005);
-    this.setupLighting();
+    this.setupLighting(opts.extent);
     this.setupSky();
     this.setupMesas();
   }
@@ -597,25 +698,19 @@ export class WorldV2Renderer {
     this.setupGlassMesh();
     this.setupRebarMesh();
     this.setupThermalScars();
-    this.setupGround(opts.heightfield, opts.streets, opts.extent);
+    this.setupGround(opts.heightfield, opts.streets, opts.extent, opts.parkingLots ?? []);
     this.syncHeightfield(opts.heightfield);
     this.setDust(opts.dust ?? true);
   }
 
-  private setupLighting(): void {
+  private setupLighting(districtExtent: number): void {
     const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.80, 0.56), 3.4);
-    sun.position.copy(this.sun).multiplyScalar(300).add(new THREE.Vector3(0, 0, 20));
-    sun.target.position.set(0, 0, 20);
+    const fit = fitSunShadow(this.sun, districtExtent);
+    sun.position.copy(fit.position);
+    sun.target.position.copy(fit.target);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(2048, 2048);
-    Object.assign(sun.shadow.camera, {
-      left: -155,
-      right: 155,
-      top: 155,
-      bottom: -155,
-      near: 20,
-      far: 600,
-    });
+    sun.shadow.mapSize.set(fit.mapSize, fit.mapSize);
+    Object.assign(sun.shadow.camera, fit.frustum);
     sun.shadow.bias = -0.00006;
     sun.shadow.normalBias = 0.012;
 
@@ -694,7 +789,7 @@ export class WorldV2Renderer {
     }
   }
 
-  private createBodyMaterial(targetShapeId: number, vehicle = false): THREE.MeshStandardNodeMaterial {
+  private createBodyMaterial(targetShapeId: number, vehicle = false, glazing = false): THREE.MeshStandardNodeMaterial {
     const bodyId: N = vehicle ? uint(attribute('aVehicleBodyId', 'float')) : instanceIndex;
     const at = bodyId.mul(BODY_VEC4_COUNT);
     const posAndInvMass = this.bodyNode.element(at);
@@ -765,10 +860,47 @@ export class WorldV2Renderer {
     const vState: N = varying(vec4(staticF, matCode, shadeHash, paintF));
     const vThermal: N = varying(vec3(heatF, isFracChunkF, isBurntF));
     const vLocal: N = varying(localScaled);
+    const vHalf: N = varying(halfExtents);
 
-    const material = new THREE.MeshStandardNodeMaterial();
+    const material = vehicle ? new THREE.MeshPhysicalNodeMaterial() : new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(match, worldPos, vec3(0, 0, -5000));
-    material.normalNode = transformNormalToView(normalize(worldNormal));
+
+    // Architectural boxes shade as rounded boxes: a few centimetres of arris on every edge catch
+    // the low sun as cast and cut edges do. The normal is built in the piece's own frame from its
+    // live half extents, so it rolls with the piece; the solver's box is unchanged.
+    let architecture: { normal: N; worldUp: N } | null = null;
+    if (!vehicle && targetShapeId === SHAPE_OBB) {
+      const vQuat: N = varying(quat);
+      const vLocalNormal: N = varying(localNormal);
+      const arris: N = clamp(min(min(vHalf.x, vHalf.y), vHalf.z).mul(0.35), 0.004, 0.03);
+      const core: N = max(vHalf.sub(arris), vec3(0, 0, 0));
+      const offset: N = vLocal.sub(max(min(vLocal, core), core.negate()));
+      const rounded: N = select(length(offset).greaterThan(1e-5), normalize(offset), normalize(vLocalNormal));
+      const roundedWorld: N = normalize(rotateByQuat(vQuat, rounded));
+      material.normalNode = transformNormalToView(roundedWorld);
+      architecture = { normal: rounded, worldUp: roundedWorld.z };
+    } else {
+      material.normalNode = transformNormalToView(normalize(worldNormal));
+    }
+
+    if (glazing) {
+      const n: N = normalize(worldNormal);
+      const eye: N = normalize(cameraPosition.sub(positionWorld));
+      const reflected: N = reflect(eye.negate(), n);
+      const grazing: N = pow(float(1).sub(abs(dot(n, eye))), 3.0);
+      const sky: N = evaluateSkyColor(reflected, this.uSunDir, false);
+      const reflection: N = mix(vec3(0.11, 0.11, 0.10), sky, smoothstep(-0.06, 0.28, reflected.z));
+      material.colorNode = vec3(0.024, 0.046, 0.052);
+      material.emissiveNode = reflection.mul(vec3(0.40, 0.53, 0.60)).mul(grazing.mul(0.65).add(0.30));
+      material.roughnessNode = float(0.085);
+      material.metalnessNode = float(0);
+      material.transparent = true;
+      material.depthWrite = false;
+      material.opacityNode = select(vThermal.z.greaterThan(0.5), float(0), grazing.mul(0.49).add(0.33));
+      material.alphaTestNode = float(0.01);
+      this.disposables.push(material);
+      return material;
+    }
 
     const isStatic = vState.x.greaterThan(0.5);
     const mCode = vState.y;
@@ -812,7 +944,7 @@ export class WorldV2Renderer {
     const partitionCol: N = hexVec3('#e2ddd3').mul(grit.mul(0.08).add(0.96));
     const asphaltCol: N = hexVec3('#26272a').mul(grit.mul(0.42).add(0.76));
 
-    // 6 distinct architectural concrete & brick facade tones across the 10 buildings (linear RGB matching pieces.ts):
+    // Six architectural concrete and brick facade tones (linear RGB matching pieces.ts):
     // 0: warm limestone concrete, 1: tan architectural concrete, 2: desert sandstone concrete,
     // 3: terracotta red brick, 4: ochre-buff brick, 5: dark russet brick
     let facadeToneCol: N = vec3(0.64, 0.61, 0.55);
@@ -822,66 +954,243 @@ export class WorldV2Renderer {
     facadeToneCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), vec3(0.60, 0.45, 0.28), facadeToneCol);
     facadeToneCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), vec3(0.27, 0.14, 0.10), facadeToneCol);
 
-    // Subtle coursed brick mortar texture on brick facades (paintId 3..5) vs clean concrete grain (0..2).
+    // Coursed brick on brick facades (paintId 3..5): 75 mm courses of 225 mm stretchers in running
+    // bond, the mortar faded out with distance so it never shimmers. Clean concrete otherwise.
     const isBrickFacade: N = isFacade.and(vPaint.greaterThan(2.5));
-    const brickRow: N = floor(vLocal.z.mul(9.5));
-    const brickU: N = fract(vLocal.x.add(vLocal.y).mul(3.2).add(brickRow.mul(0.5)));
-    const brickV: N = fract(vLocal.z.mul(9.5));
+    const viewDist: N = length(cameraPosition.sub(positionWorld));
+    const brickRow: N = floor(vLocal.z.mul(13.3));
+    const brickRun: N = vLocal.x.add(vLocal.y).mul(4.44).add(brickRow.mul(0.5));
+    const brickU: N = fract(brickRun);
+    const brickV: N = fract(vLocal.z.mul(13.3));
     const mortarEdge: N = max(
-      smoothstep(0.08, 0.02, min(brickU, float(1.0).sub(brickU))),
-      smoothstep(0.15, 0.04, min(brickV, float(1.0).sub(brickV))),
-    );
+      smoothstep(0.05, 0.02, min(brickU, float(1.0).sub(brickU))),
+      smoothstep(0.15, 0.05, min(brickV, float(1.0).sub(brickV))),
+    ).mul(float(1).sub(smoothstep(22.0, 55.0, viewDist)));
+    const hash1 = (x: N): N => fract(sin(x.mul(127.1).add(vHash.mul(311.7))).mul(43758.5453));
+    const brickTone: N = hash1(floor(brickRun).add(brickRow.mul(57.0))).sub(0.5).mul(0.12).add(1.0);
     const brickShade: N = facadeToneCol
       .mul(fineGrain)
+      .mul(brickTone)
       .mul(float(0.92).add(vHash.mul(0.16)));
-    const brickWithMortar: N = mix(brickShade, vec3(0.32, 0.29, 0.25), mortarEdge.mul(0.52));
+    const brickWithMortar: N = mix(brickShade, vec3(0.36, 0.33, 0.29), mortarEdge.mul(0.55));
     const concreteFacadeCol: N = facadeToneCol
       .mul(fineGrain)
       .mul(float(0.94).add(vHash.mul(0.12)));
-    const facadeCol: N = select(isBrickFacade, brickWithMortar, concreteFacadeCol);
+    let facadeCol: N = select(isBrickFacade, brickWithMortar, concreteFacadeCol);
+    let facadeRough: N = select(isBrickFacade, float(0.88), float(0.82));
+    let facadeMetal: N = float(0.03);
+    let plantCol: N = steelCol;
+    let plantRough: N = float(0.36);
+    let plantMetal: N = float(0.48);
+    let isPlant: N = float(0).greaterThan(1);
+    let dustCover: N = float(0);
 
-    // Street props & multi-part cars (paintId 15 = rubber wheels, 14 = cabin glass, 0..5 = metallic car paint)
+    if (architecture) {
+      // Detail in each piece's own frame, so it stays on the piece as it stands, cracks, falls or
+      // burns. Pieces are told apart by their half extents (district-v2.ts, hero-building.ts):
+      // spandrel bands (long, under 1.1 m tall), storey-tall corner piers, 0.12 m thick parapets and
+      // rooftop plant (steel boxes about 1.7 m tall).
+      const nL: N = architecture.normal;
+      const hx: N = vHalf.x;
+      const hy: N = vHalf.y;
+      const hz: N = vHalf.z;
+      const alongX: N = hx.greaterThan(hy);
+      const along: N = select(alongX, vLocal.x, vLocal.y);
+      const across: N = select(alongX, vLocal.y, vLocal.x);
+      const halfAlong: N = max(hx, hy);
+      const thin: N = min(hx, hy);
+      const zl: N = vLocal.z;
+      const wall: N = abs(nL.z).lessThan(0.5);
+      const faceCoord: N = select(abs(nL.x).greaterThan(0.5), vLocal.y, vLocal.x);
+      const intact: N = vFracChunk.lessThan(0.5);
+      const isBand: N = isFacade.and(intact).and(halfAlong.greaterThan(1.5)).and(hz.lessThan(0.55));
+      const isParapet: N = isBand.and(thin.greaterThan(0.105));
+      const isSpandrel: N = isBand.and(isParapet.not());
+      const isCurtainBand: N = isSpandrel.and(thin.lessThan(0.075));
+      const isSill: N = isSpandrel.and(hz.greaterThan(0.4));
+      const isPier: N = isFacade.and(intact).and(halfAlong.lessThan(0.3)).and(hz.greaterThan(1.0));
+      isPlant = isSteel.and(intact).and(hz.greaterThan(0.55)).and(hz.lessThan(1.0)).and(thin.greaterThan(0.5));
+      const fromTop: N = hz.sub(zl);
+      const fromBottom: N = zl.add(hz);
+      const on = (condition: N): N => select(condition, float(1), float(0));
+
+      // Precast joints: three panels per bay on concrete spandrels, 3 m on parapets.
+      const pitch: N = select(isParapet, float(3.0), halfAlong.mul(2.0 / 3.0));
+      const toJoint: N = abs(fract(along.add(halfAlong).div(pitch).add(0.5)).sub(0.5)).mul(pitch);
+      const joint: N = float(1).sub(smoothstep(0.006, 0.014, toJoint))
+        .mul(on(isBand.and(isBrickFacade.not()).and(isCurtainBand.not())));
+      // Pier flutes and rusticated block joints.
+      const flute: N = float(1).sub(smoothstep(0.008, 0.016, abs(faceCoord)))
+        .add(float(1).sub(smoothstep(0.005, 0.011, abs(fract(zl.div(1.19).add(0.5)).sub(0.5)).mul(1.19))))
+        .mul(on(isPier.and(wall)));
+      // Desert grime washed down from every sill and coping, and splash at the foot.
+      const streakAt: N = along.mul(2.3);
+      const streakNoise: N = mix(hash1(floor(streakAt)), hash1(floor(streakAt).add(1.0)), smoothstep(0.0, 1.0, fract(streakAt)));
+      const streak: N = smoothstep(0.55, 0.9, streakNoise).mul(fromBottom.div(hz.mul(2)).mul(0.5).add(0.5));
+      const footGrime: N = float(1).sub(smoothstep(0.0, 0.3, fromBottom));
+      const weather: N = float(1).sub(streak.mul(0.08)).sub(footGrime.mul(0.07));
+
+      // Stone sills and lintels on brick, a drip groove under concrete sills, the soffit shadow at
+      // each window head, and a pressed metal coping on parapets.
+      const stoneCol: N = vec3(0.67, 0.63, 0.56).mul(fineGrain);
+      const brickSillCap: N = isSill.and(isBrickFacade).and(fromTop.lessThan(0.07));
+      const brickLintel: N = isSpandrel.and(isSill.not()).and(isBrickFacade).and(fromBottom.lessThan(0.15));
+      const dripTop: N = select(isBrickFacade, float(0.07), float(0.035));
+      const drip: N = on(isSill.and(wall).and(fromTop.greaterThan(dripTop)).and(fromTop.lessThan(dripTop.add(0.02))));
+      const soffit: N = on(isSpandrel.and(isSill.not()).and(wall)).mul(float(1).sub(smoothstep(0.0, 0.05, fromBottom)));
+      const coping: N = isParapet.and(fromTop.lessThan(0.06));
+      const copingDrip: N = on(isParapet.and(wall).and(fromTop.greaterThan(0.06)).and(fromTop.lessThan(0.08)));
+
+      let detailed: N = select(brickSillCap.or(brickLintel), stoneCol, facadeCol);
+      detailed = detailed.mul(float(1).sub(joint.mul(0.5))).mul(float(1).sub(flute.mul(0.4)));
+      detailed = detailed.mul(float(1).sub(drip.mul(0.45))).mul(float(1).sub(soffit.mul(0.35)))
+        .mul(float(1).sub(copingDrip.mul(0.4)));
+      detailed = select(coping, vec3(0.52, 0.53, 0.52).mul(grit.mul(0.08).add(0.94)), detailed);
+
+      // Curtain-wall spandrels: painted aluminium panels between anodized mullion and transom caps.
+      const toMullion: N = abs(fract(along.div(halfAlong).add(0.5)).sub(0.5)).mul(halfAlong);
+      const cap: N = isCurtainBand.and(toMullion.lessThan(0.035).or(fromTop.lessThan(0.03)).or(fromBottom.lessThan(0.03)));
+      const curtainPanel: N = mix(facadeToneCol.mul(0.62), vec3(0.20, 0.22, 0.24), 0.35).mul(grit.mul(0.05).add(0.97));
+      detailed = select(isCurtainBand, select(cap, vec3(0.30, 0.31, 0.32), curtainPanel), detailed);
+      facadeCol = detailed.mul(select(isCurtainBand.or(coping), float(1), weather));
+      facadeRough = select(isCurtainBand, select(cap, float(0.30), float(0.40)),
+        select(coping, float(0.42), select(brickSillCap.or(brickLintel), float(0.74), facadeRough)));
+      facadeMetal = select(isCurtainBand, select(cap, float(0.85), float(0.45)), select(coping, float(0.6), facadeMetal));
+
+      // Rooftop plant: galvanized casings with louvred intakes, seams, and two fan grilles on top.
+      const galv: N = vec3(0.56, 0.58, 0.58).mul(grit.mul(0.10).add(0.92));
+      const louvre: N = select(wall.and(zl.lessThan(hz.mul(0.25))),
+        mix(float(0.35), float(1.0), smoothstep(0.3, 0.5, fract(zl.mul(14.0)))), float(1));
+      const seam: N = select(wall.and(abs(fract(faceCoord.div(0.55).add(0.5)).sub(0.5)).mul(0.55).lessThan(0.006)),
+        float(0.6), float(1));
+      const fanD: N = length(vec2(abs(along).sub(halfAlong.mul(0.5)), across));
+      const onTop: N = nL.z.greaterThan(0.5);
+      const fan: N = onTop.and(fanD.lessThan(0.34));
+      const shroud: N = onTop.and(fanD.greaterThanEqual(0.34)).and(fanD.lessThan(0.38));
+      const grille: N = mix(vec3(0.05, 0.05, 0.05), vec3(0.42, 0.43, 0.43),
+        max(step(0.78, fract(fanD.mul(28.0))), on(fanD.lessThan(0.07))));
+      plantCol = select(fan, grille, select(shroud, galv.mul(1.12), galv.mul(louvre).mul(seam)));
+      plantRough = select(fan, float(0.7), float(0.45));
+      plantMetal = select(fan, float(0.25), float(0.55));
+
+      // Fine desert dust settles on everything that faces up.
+      // The building's test-article number, painted across the facade bands that carry it: each
+      // body knows where its rest place sits on the painted rectangle (syncBuildingNumbers), so the
+      // ink stays on the piece as it moves.
+      const inkA: N = varying(attribute('aInkA', 'vec4'));
+      const inkB: N = varying(attribute('aInkB', 'vec4'));
+      const inkRight: N = inkA.zw;
+      const facesOut: N = dot(nL.xy, vec2(inkRight.y, inkRight.x.negate())).greaterThan(0.5);
+      const inkU: N = inkA.x.add(dot(vLocal.xy, inkRight));
+      const inkV: N = inkA.y.add(vLocal.z);
+      const ink: N = stencilInkNode(this.digitAtlas, inkU, inkV, inkB.y, inkB.x.sub(1.0))
+        .mul(on(inkB.x.greaterThan(0.5).and(facesOut).and(isFacade)))
+        .mul(grit.mul(0.18).add(0.78));
+      const darkTone: N = dot(facadeToneCol, vec3(0.3333)).lessThan(0.3);
+      facadeCol = mix(facadeCol, select(darkTone, vec3(0.72, 0.70, 0.64), vec3(0.05, 0.05, 0.055)), ink);
+      facadeRough = mix(facadeRough, float(0.9), ink);
+      facadeMetal = mix(facadeMetal, float(0.0), ink);
+
+      dustCover = smoothstep(0.7, 0.95, architecture.worldUp).mul(cloud.mul(0.25).add(0.08))
+        .mul(on(isFacade.or(isConcrete).or(isCore).or(isPlant)));
+    }
+
+    // Street props & multi-part cars (paintId 15 = tyres, 0..5 = car paint). Car parts carry a
+    // per-vertex surface id from vehicle-meshes.ts.
     const propCol: N = hexVec3('#4e5760').mul(grit.mul(0.14).add(0.92));
     const isCarWheel: N = isCar.and(vPaint.greaterThan(14.5));
     const surface: N = vehicle ? varying(attribute('aVehicleSurface', 'float')) : float(VehicleSurface.Paint);
-    const isCarGlass: N = isCar.and(abs(surface.sub(VehicleSurface.Window)).lessThan(0.25));
-    let carPaintCol: N = hexVec3('#b82424'); // 0: crimson red
-    carPaintCol = select(abs(vPaint.sub(1.0)).lessThan(0.4), hexVec3('#2f557d'), carPaintCol); // 1: slate blue
-    carPaintCol = select(abs(vPaint.sub(2.0)).lessThan(0.4), hexVec3('#b8bec7'), carPaintCol); // 2: metallic silver
-    carPaintCol = select(abs(vPaint.sub(3.0)).lessThan(0.4), hexVec3('#d99e26'), carPaintCol); // 3: taxi ochre
-    carPaintCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), hexVec3('#e2dfd7'), carPaintCol); // 4: pearl white
-    carPaintCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), hexVec3('#2d3e36'), carPaintCol); // 5: forest charcoal
-    const carTireCol: N = hexVec3('#36383b').mul(grit.mul(0.18).add(0.90));
-    const carGlassCol: N = hexVec3('#213541');
+    const isSurface = (id: number): N => abs(surface.sub(id)).lessThan(0.25);
+    const isCarGlass: N = isCar.and(isSurface(VehicleSurface.Window));
+    // Paint ids 0..5, as on a real street (and the reference frames' dark, glossy sedans): mostly
+    // black, greys, silver and white, with a dark red and a navy.
+    let carPaintCol: N = hexVec3('#5e1316'); // 0: dark red
+    carPaintCol = select(abs(vPaint.sub(1.0)).lessThan(0.4), hexVec3('#1b2840'), carPaintCol); // 1: navy
+    carPaintCol = select(abs(vPaint.sub(2.0)).lessThan(0.4), hexVec3('#a9afb6'), carPaintCol); // 2: metallic silver
+    carPaintCol = select(abs(vPaint.sub(3.0)).lessThan(0.4), hexVec3('#0e0f11'), carPaintCol); // 3: black
+    carPaintCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), hexVec3('#d8d6d0'), carPaintCol); // 4: white
+    carPaintCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), hexVec3('#3a3e43'), carPaintCol); // 5: metallic gunmetal
+    const carTireCol: N = hexVec3('#232425').mul(grit.mul(0.18).add(0.90));
     let carCol: N = carPaintCol.mul(grit.mul(0.06).add(0.97));
-    carCol = select(isCarGlass, carGlassCol, carCol);
+    carCol = select(isCarGlass, hexVec3('#0c1215'), carCol);
     carCol = select(isCarWheel, carTireCol, carCol);
 
     let burntCol: N = hexVec3('#181716').mul(cloud.mul(0.38).add(0.72));
-    const isHub: N = abs(surface.sub(VehicleSurface.Hub)).lessThan(0.25);
-    const isMechanical: N = abs(surface.sub(VehicleSurface.Mechanical)).lessThan(0.25);
+    let carRough: N = select(isCarWheel, float(0.86), select(isCarGlass, float(0.12), float(0.34)));
+    let carMetal: N = select(isCarWheel.or(isCarGlass), float(0.02), float(0.14));
+    let burntRough: N = float(0.88);
+    let burntMetal: N = float(0.18);
+    let carEmissive: N = vec3(0, 0, 0);
     if (vehicle) {
-      const isUnderbody: N = abs(surface.sub(VehicleSurface.Underbody)).lessThan(0.25);
-      const isFrontLamp: N = abs(surface.sub(VehicleSurface.Headlight)).lessThan(0.25);
-      const isRearLamp: N = abs(surface.sub(VehicleSurface.Taillight)).lessThan(0.25);
-      const isTrim: N = abs(surface.sub(VehicleSurface.Trim)).lessThan(0.25);
-      carCol = select(isHub, hexVec3('#8e9598'), carCol);
-      carCol = select(isMechanical, hexVec3('#74716a'), carCol);
-      carCol = select(isUnderbody, hexVec3('#484b4d'), carCol);
-      carCol = select(isFrontLamp, hexVec3('#c7c5ae'), carCol);
-      carCol = select(isRearLamp, hexVec3('#874139'), carCol);
-      carCol = select(isTrim, hexVec3('#3d4144'), carCol);
+      const isHub: N = isSurface(VehicleSurface.Hub);
+      const isMechanical: N = isSurface(VehicleSurface.Mechanical);
+      const isUnderbody: N = isSurface(VehicleSurface.Underbody);
+      const isFrontLamp: N = isSurface(VehicleSurface.Headlight);
+      const isRearLamp: N = isSurface(VehicleSurface.Taillight);
+      const isTrim: N = isSurface(VehicleSurface.Trim);
+      const isInterior: N = isSurface(VehicleSurface.Interior);
+      const isPlate: N = isSurface(VehicleSurface.Plate);
+      const isTyre: N = isCarWheel.and(isSurface(VehicleSurface.Rubber));
+      const isPaint: N = isSurface(VehicleSurface.Paint).and(isCarWheel.not());
+      const isSilver: N = abs(vPaint.sub(2.0)).lessThan(0.4).or(abs(vPaint.sub(5.0)).lessThan(0.4));
+      carCol = select(isHub, hexVec3('#b4b8bb'), carCol);
+      carCol = select(isMechanical, hexVec3('#4a4845'), carCol);
+      carCol = select(isUnderbody, hexVec3('#2b2c2d'), carCol);
+      carCol = select(isFrontLamp, hexVec3('#e6e6df'), carCol);
+      carCol = select(isRearLamp, hexVec3('#7a0f0c'), carCol);
+      carCol = select(isTrim, hexVec3('#1b1c1e'), carCol);
+      carCol = select(isInterior, hexVec3('#2d2a27').mul(grit.mul(0.12).add(0.94)), carCol);
+      carCol = select(isPlate, hexVec3('#dcd9cf'), carCol);
 
-      // Soot leaves traces of the paint and a cooler charcoal on metal edges.
-      const soot: N = smoothstep(0.19, 0.75, cloud);
-      const scorchedPaint: N = mix(carCol, hexVec3('#353230'), soot.mul(0.19).add(0.79));
-      const scorchedMaterials: N = carCol.mul(grit.mul(0.32).add(0.56));
-      const isHardware: N = isHub.or(isMechanical).or(isUnderbody).or(isCarWheel).or(isTrim);
-      burntCol = select(isHardware, scorchedMaterials, scorchedPaint);
+      // Clear-coated paint over a metallic or solid base; alloy rims; chrome lamp bowls behind
+      // clear lenses; satin black plastics; rubber; glass that is almost all reflection.
+      carRough = select(isSilver, float(0.34), float(0.40));
+      carRough = select(isHub, float(0.28), carRough);
+      carRough = select(isTyre, float(0.88), carRough);
+      carRough = select(isCarGlass, float(0.03), carRough);
+      carRough = select(isFrontLamp, float(0.08), carRough);
+      carRough = select(isRearLamp, float(0.16), carRough);
+      carRough = select(isTrim, float(0.62), carRough);
+      carRough = select(isMechanical, float(0.55), carRough);
+      carRough = select(isUnderbody.or(isInterior), float(0.88), carRough);
+      carRough = select(isPlate, float(0.45), carRough);
+      carMetal = select(isSilver, float(0.6), float(0.05));
+      carMetal = select(isHub.or(isFrontLamp), float(0.9), carMetal);
+      carMetal = select(isMechanical, float(0.5), carMetal);
+      carMetal = select(isCarGlass.or(isRearLamp).or(isTrim).or(isUnderbody).or(isInterior).or(isPlate).or(isTyre),
+        float(0.0), carMetal);
+      carEmissive = select(isRearLamp, vec3(0.035, 0.002, 0.001), vec3(0, 0, 0));
+
+      // A burnt-out car keeps its shape and its materials apart: charred paint broken by patches of
+      // cooked rust, white ash and darkened original colour; oxidized grey rims; melted black trim;
+      // empty lamp housings; a charcoal interior seen through the empty window frames.
+      const patch: N = mx_fractal_noise_float(vLocal.mul(3.1).add(vHash.mul(5.0)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
+      const surviving: N = mx_noise_float(vLocal.mul(1.7).add(vec3(vHash.mul(11.0), 3.0, 7.0))).mul(0.5).add(0.5);
+      const charcoal: N = vec3(0.035, 0.033, 0.031).mul(cloud.mul(0.5).add(0.75));
+      const ash: N = vec3(0.30, 0.29, 0.27);
+      const rust: N = vec3(0.128, 0.092, 0.066).mul(grit.mul(0.38).add(0.80));
+      let charred: N = mix(charcoal, rust, smoothstep(0.52, 0.74, patch).mul(0.68));
+      const flaked: N = smoothstep(0.62, 0.76, patch).mul(smoothstep(0.5, 0.85, grit));
+      charred = mix(charred, ash, flaked.mul(0.52));
+      charred = mix(charred, carPaintCol.mul(0.35), smoothstep(0.65, 0.85, surviving).mul(0.44));
+      charred = select(isHub, hexVec3('#6d6a66').mul(grit.mul(0.2).add(0.85)), charred);
+      charred = select(isTyre, mix(vec3(0.018, 0.018, 0.018), ash.mul(0.5), step(0.82, grit)), charred);
+      charred = select(isTrim.or(isUnderbody), vec3(0.022, 0.021, 0.02).mul(grit.mul(0.4).add(0.8)), charred);
+      charred = select(isFrontLamp.or(isRearLamp), mix(vec3(0.03, 0.03, 0.03), vec3(0.32, 0.31, 0.30), step(0.7, grit)), charred);
+      charred = select(isInterior, mix(charcoal, ash, step(0.74, grit).mul(0.6)), charred);
+      charred = select(isMechanical, mix(charcoal, rust, 0.5), charred);
+      charred = select(isPlate, hexVec3('#5a5650'), charred);
+      burntCol = charred;
+      burntRough = select(isHub, float(0.62), select(isPlate, float(0.6), float(0.88)));
+      burntMetal = select(isHub, float(0.45), select(isPaint, smoothstep(0.45, 0.70, patch).mul(0.3), float(0.05)));
+
+      const physical = material as THREE.MeshPhysicalNodeMaterial;
+      physical.clearcoatNode = select(isPaint.and(vBurnt.not()), float(1), float(0));
+      physical.clearcoatRoughnessNode = float(0.05);
 
       const environment = createVehicleEnvironment();
       material.envMap = environment;
-      material.envMapIntensity = 0.72;
+      material.envMapIntensity = 0.8;
       this.disposables.push(environment);
       material.opacityNode = select(isCarGlass.and(vBurnt), float(0), float(1));
       material.alphaTestNode = float(0.5);
@@ -892,10 +1201,11 @@ export class WorldV2Renderer {
     naturalCol = select(isCore, coreCol, naturalCol);
     naturalCol = select(isFacade, facadeCol, naturalCol);
     naturalCol = select(isPartition, partitionCol, naturalCol);
-    naturalCol = select(isSteel, steelCol, naturalCol);
+    naturalCol = select(isSteel, select(isPlant, plantCol, steelCol), naturalCol);
     naturalCol = select(isAsphalt, asphaltCol, naturalCol);
     naturalCol = select(isProp, propCol, naturalCol);
     naturalCol = select(isCar, carCol, naturalCol);
+    naturalCol = mix(naturalCol, vec3(0.60, 0.53, 0.43).mul(grit.mul(0.1).add(0.95)), dustCover);
 
     // Freshly fractured Voronoi sub-chunks expose rougher, slightly brighter dusty interior aggregate.
     const rawAggregate: N = naturalCol.mul(grit.mul(0.28).add(0.82)).add(vec3(0.045, 0.040, 0.034));
@@ -905,27 +1215,21 @@ export class WorldV2Renderer {
     let rough: N = float(0.92);
     rough = select(isConcrete, float(0.88), rough);
     rough = select(isCore, float(0.90), rough);
-    rough = select(isFacade, select(isBrickFacade, float(0.88), float(0.82)), rough);
+    rough = select(isFacade, facadeRough, rough);
     rough = select(isPartition, float(0.94), rough);
     rough = select(isAsphalt, float(0.82), rough);
-    rough = select(isSteel, float(0.36), rough);
+    rough = select(isSteel, select(isPlant, plantRough, float(0.36)), rough);
     rough = select(isProp, float(0.42), rough);
-    const carRough: N = select(isHub, float(0.38),
-      select(isCarWheel, float(0.86), select(isCarGlass, float(0.12), float(0.34))));
     rough = select(isCar, carRough, rough);
     rough = mix(rough, float(0.95), vFracChunk.mul(0.5));
-    const burntRough: N = vehicle ? select(isHub.or(isMechanical), float(0.60), float(0.85)) : float(0.88);
     rough = select(vBurnt, burntRough, rough);
 
     let metal: N = float(0.02);
-    metal = select(isFacade, float(0.03), metal);
+    metal = select(isFacade, facadeMetal, metal);
     metal = select(isPartition, float(0.0), metal);
-    metal = select(isSteel, float(0.48), metal);
+    metal = select(isSteel, select(isPlant, plantMetal, float(0.48)), metal);
     metal = select(isProp, float(0.62), metal);
-    const carMetal: N = select(isHub.or(isMechanical), float(0.42),
-      select(isCarWheel.or(isCarGlass), float(0.02), float(0.14)));
     metal = select(isCar, carMetal, metal);
-    const burntMetal: N = vehicle ? select(isHub.or(isMechanical), float(0.28), float(0.09)) : float(0.18);
     metal = select(vBurnt, burntMetal, metal);
 
     // Blackbody thermal glow: cherry-red -> molten-orange -> yellow -> white-hot on heated steel/pieces,
@@ -943,7 +1247,7 @@ export class WorldV2Renderer {
       .mul(heatOn)
       .mul(vHeat.mul(0.85).add(0.15));
     const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod)
-      .mul(select(isCar, float(0.18), float(1))));
+      .mul(select(isCar, float(0.18), float(1))).add(carEmissive));
 
     material.colorNode = naturalCol;
     material.emissiveNode = blackbodyEmissive;
@@ -958,6 +1262,11 @@ export class WorldV2Renderer {
 
     // Shape 0: OBB
     const obbGeom = buildObbGeometry();
+    this.inkAttrA = new THREE.InstancedBufferAttribute(new Float32Array(this.maxBodies * 4), 4);
+    this.inkAttrB = new THREE.InstancedBufferAttribute(new Float32Array(this.maxBodies * 4), 4);
+    obbGeom.setAttribute('aInkA', this.inkAttrA);
+    obbGeom.setAttribute('aInkB', this.inkAttrB);
+    this.disposables.push(this.digitAtlas);
     const obbMesh = new THREE.Mesh(obbGeom, this.createBodyMaterial(SHAPE_OBB));
     obbMesh.frustumCulled = false;
     obbMesh.castShadow = true;
@@ -987,8 +1296,9 @@ export class WorldV2Renderer {
     this.vehicleMeshes = [];
     if (parts.length === 0) return;
     this.vehicleMaterial ??= this.createBodyMaterial(SHAPE_OBB, true);
+    this.vehicleGlazing ??= this.createBodyMaterial(SHAPE_OBB, true, true);
     for (const geometry of buildVehicleMeshes(parts)) {
-      const mesh = new THREE.Mesh(geometry, this.vehicleMaterial);
+      const mesh = new THREE.Mesh(geometry, geometry.groups.length ? [this.vehicleMaterial, this.vehicleGlazing] : this.vehicleMaterial);
       mesh.frustumCulled = false;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -1032,8 +1342,8 @@ export class WorldV2Renderer {
 
     const speed: N = length(pVel);
     const velDir: N = select(speed.greaterThan(0.5), pVel.div(max(speed, float(0.5))), vec3(1, 0, 0));
-    const sparkStreak: N = velDir.mul(positionGeometry.x.mul(min(speed.mul(0.018), float(0.45))));
-    const worldPos: N = pPos.add(select(isSpark, rotPos.add(sparkStreak), rotPos));
+    const sparkStreak: N = velDir.mul(positionGeometry.x.mul(min(speed.mul(0.009), float(0.18))));
+    const worldPos: N = pPos.add(select(isSpark, rotPos.mul(0.13).add(sparkStreak), rotPos));
 
     const vCol: N = varying(pCol);
     const vKindHeat: N = varying(vec2(kindF, heatF));
@@ -1049,7 +1359,7 @@ export class WorldV2Renderer {
     const fIsSpark: N = abs(kCode.sub(float(DebrisKind.Spark))).lessThan(0.3);
     const fIsHot: N = fIsSlag.or(fIsSpark);
 
-    const hotCol: N = mix(vec3(1.8, 0.25, 0.01), vec3(8.0, 5.2, 1.9), clamp(vHeat, 0.0, 1.0));
+    const hotCol: N = mix(vec3(1.8, 0.18, 0.008), vec3(7.2, 1.9, 0.19), clamp(vHeat, 0.0, 1.0));
     const hotEmissive: N = hotCol
       .mul(select(fIsSpark, float(1.45), float(1.0)))
       .mul(smoothstep(0.02, 0.15, vHeat));
@@ -1248,26 +1558,45 @@ export class WorldV2Renderer {
     geom.setAttribute('aGlassRight', this.glassRightAttr);
     geom.setAttribute('aGlassUp', this.glassUpAttr);
     geom.setAttribute('aGlassFrac', this.glassFracAttr);
+    this.glassInkAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.maxGlassPanes * 4), 4);
+    geom.setAttribute('aGlassInk', this.glassInkAttr); // u0, v0, digits + 1 + 128 * tone, rectangle height
     geom.instanceCount = 0;
 
     const aPos: N = attribute('aGlassPos', 'vec4'); // xyz = center, w = halfWidth
     const aRight: N = attribute('aGlassRight', 'vec4'); // xyz = right, w = halfHeight
     const aUp: N = attribute('aGlassUp', 'vec4'); // xyz = up, w = stress
-    const aFrac: N = attribute('aGlassFrac', 'vec4'); // x = impactU, y = impactV, z = sectorMask, w = seed
+    const aFrac: N = attribute('aGlassFrac', 'vec4'); // x = impactU, y = impactV, z = sectorMask, w = role + seed
 
     const uCoord: N = positionGeometry.x;
     const vCoord: N = positionGeometry.y;
     const hasAnySector: N = aFrac.z.greaterThan(0.5);
 
-    const worldPos: N = aPos.xyz
-      .add(aRight.xyz.mul(uCoord.mul(aPos.w)))
-      .add(aUp.xyz.mul(vCoord.mul(aRight.w)));
+    // Role (see paneRole): 0 upper floor, 1 street-level lobby glazing, 2 a building entrance. An
+    // entrance pane drops to the pavement and steps 0.16 m out, in front of its sill, as a glazed
+    // door set; it stays part of the pane and breaks and goes with it.
+    const role: N = floor(aFrac.w);
+    const isEntranceV: N = abs(role.sub(2.0)).lessThan(0.5);
+    const isInfillV: N = role.greaterThan(2.5);
+    // A number-carrying infill pane closes the joint to its neighbours, so the digits run on.
+    const halfW: N = aPos.w.add(select(isInfillV, select(aPos.w.lessThan(1.1), float(0.16), float(0.02)), float(0)));
+    const halfH: N = aRight.w;
+    const dropToStreet: N = select(isEntranceV, max(aPos.z.sub(halfH).sub(0.02), float(0)), float(0));
+    const yMetric: N = mix(halfH.add(dropToStreet).negate(), halfH, vCoord.mul(0.5).add(0.5));
+    const xMetric: N = uCoord.mul(halfW);
     const paneNormal: N = normalize(cross(aRight.xyz, aUp.xyz));
+    const worldPos: N = aPos.xyz
+      .add(aRight.xyz.mul(xMetric))
+      .add(aUp.xyz.mul(yMetric))
+      .add(paneNormal.mul(select(isEntranceV, float(0.16), float(0))));
 
     const vUV: N = varying(vec2(uCoord, vCoord));
     const vNormal: N = varying(paneNormal);
+    const vRight: N = varying(aRight.xyz);
+    const vUp: N = varying(aUp.xyz);
     const vStress: N = varying(aUp.w);
     const vFrac: N = varying(aFrac);
+    const vMetric: N = varying(vec4(xMetric, yMetric, halfW, halfH));
+    const vRole: N = varying(vec2(role, dropToStreet));
 
     const mat = new THREE.MeshStandardNodeMaterial({
       transparent: true,
@@ -1280,7 +1609,7 @@ export class WorldV2Renderer {
     const impactU: N = vFrac.x;
     const impactV: N = vFrac.y;
     const maskVal: N = vFrac.z;
-    const seed: N = vFrac.w;
+    const seed: N = fract(vFrac.w);
     const maskU: N = uint(floor(maskVal.add(0.5)));
     const isPartial: N = maskU.lessThan(uint(GLASS_ALL_SECTORS));
 
@@ -1302,10 +1631,6 @@ export class WorldV2Renderer {
 
     const holeRad: N = float(0.18).add(sin(ang.mul(5.0).add(seed.mul(7.0))).mul(0.055));
     const inCenterHole: N = isPartial.and(dist.lessThan(holeRad));
-
-    const edgeDist: N = max(abs(vUV.x), abs(vUV.y));
-    const inMullion: N = edgeDist.greaterThan(0.935);
-    const pixelVisible: N = inMullion.or(sectorAlive.and(inCenterHole.not()));
 
     // Thin, irregular fractures read as damaged edges against reflected glass.
     const branchCount: N = floor(seed.mul(6.0)).add(6.0);
@@ -1331,12 +1656,134 @@ export class WorldV2Renderer {
     );
     const crackMask: N = max(max(radialCrack, ringCrack.mul(0.68)).mul(crackStrength), fractureEdge);
 
+    // Glazing types from the pane's size (district-v2.ts, glass.ts): punched apartment windows are
+    // under 2.2 m wide, curtain-wall offices run floor to ceiling, ribbon offices sit on a sill.
+    const xm: N = vMetric.x;
+    const ym: N = vMetric.y;
+    const hw: N = vMetric.z;
+    const hh: N = vMetric.w;
+    const infill: N = vRole.x.greaterThan(2.5);
+    const street: N = vRole.x.greaterThan(0.5).and(infill.not());
+    const entrance: N = abs(vRole.x.sub(2.0)).lessThan(0.5);
+    const apartment: N = hw.lessThan(1.1).and(street.not());
+    const curtain: N = hh.greaterThan(1.2).and(street.not());
+    const on = (condition: N): N => select(condition, float(1), float(0));
 
-    const frameMask: N = smoothstep(0.92, 0.96, edgeDist);
+    // Frames in metres: mullions and transoms survive the glass between them.
+    const edge: N = min(hw.sub(abs(xm)), min(hh.sub(ym), ym.add(hh).add(vRole.y)));
+    const frameWidth: N = select(curtain, float(0.035), select(apartment, float(0.06), float(0.05)));
+    let frame: N = edge.lessThan(frameWidth);
+    frame = frame.or(curtain.and(abs(ym.add(hh).sub(0.85)).lessThan(0.025)));
+    frame = frame.or(apartment.and(abs(xm).lessThan(0.03).or(abs(ym.sub(hh.sub(0.55))).lessThan(0.02))));
+    frame = frame.or(street.and(entrance.not()).and(abs(ym.sub(hh.sub(0.45))).lessThan(0.03)));
+    // Entrance: a pair of glazed doors with push bars under a transom, between side lights.
+    const doorY: N = ym.add(hh).add(vRole.y);
+    const ax: N = abs(xm);
+    const doorFrame: N = entrance.and(
+      ax.greaterThan(0.89).and(ax.lessThan(0.95)).and(doorY.lessThan(2.31))
+        .or(ax.lessThan(0.03).and(doorY.lessThan(2.25)))
+        .or(doorY.greaterThan(2.19).and(doorY.lessThan(2.31)).and(ax.lessThan(0.95)))
+        .or(doorY.lessThan(0.12).and(ax.lessThan(0.95)))
+        .or(doorY.greaterThan(0.98).and(doorY.lessThan(1.04)).and(ax.greaterThan(0.12)).and(ax.lessThan(0.82))),
+    );
+    frame = frame.or(doorFrame).and(infill.not());
+    const frameMask: N = on(frame);
+    const frameCol: N = select(street, vec3(0.16, 0.12, 0.08),
+      select(curtain, vec3(0.28, 0.29, 0.30), select(apartment, vec3(0.78, 0.78, 0.75), vec3(0.07, 0.075, 0.08))));
+    const frameRough: N = select(apartment, float(0.5), float(0.35));
+    const frameMetal: N = select(apartment, float(0.0), select(curtain.or(street), float(0.8), float(0.55)));
+
     const viewDir: N = normalize(positionWorld.sub(cameraPosition));
     const nrm: N = normalize(vNormal);
     const ndotv: N = clamp(abs(dot(viewDir.negate(), nrm)), 0.0, 1.0);
     const fresnel: N = pow(float(1.0).sub(ndotv), 4.0).mul(0.62).add(0.38);
+    const outside: N = dot(viewDir, nrm).lessThan(0.0);
+
+    // Room behind the glass (interior mapping): the view ray continues into a box of the room's
+    // size behind the pane and picks up its back wall, side walls, floor, ceiling and one layer of
+    // furniture. Lobbies are deep and lit; offices have ceiling troffers; flats have a lamp.
+    const right: N = normalize(vRight);
+    const up: N = normalize(vUp);
+    const dl: N = vec3(dot(viewDir, right), dot(viewDir, up), max(dot(viewDir, nrm.negate()), float(0.02)));
+    const safe = (d: N): N => select(d.greaterThanEqual(0.0), max(d, float(1e-4)), min(d, float(-1e-4)));
+    const roomHalf: N = select(street, hw.mul(2.0), hw.add(0.25));
+    const yFloor: N = hh.add(select(street, vRole.y.add(select(entrance, float(0), float(0.9))),
+      select(curtain, float(0.05), float(0.85)))).negate();
+    const yCeil: N = hh.add(select(street, float(0.7), float(0.3)));
+    const depth: N = select(street, float(7.0), select(apartment, float(3.8), float(5.0)));
+    const tX: N = select(dl.x.greaterThanEqual(0.0), roomHalf.sub(xm), roomHalf.negate().sub(xm)).div(safe(dl.x));
+    const tY: N = select(dl.y.greaterThanEqual(0.0), yCeil.sub(ym), yFloor.sub(ym)).div(safe(dl.y));
+    const tZ: N = depth.div(dl.z);
+    const tHit: N = min(min(tX, tY), tZ);
+    const hit: N = vec3(xm, ym, 0).add(dl.mul(tHit));
+    const backHit: N = tZ.lessThanEqual(min(tX, tY));
+    const sideHit: N = backHit.not().and(tX.lessThanEqual(tY));
+    const floorHit: N = backHit.not().and(sideHit.not()).and(dl.y.lessThan(0.0));
+    const ceilingHit: N = backHit.not().and(sideHit.not()).and(floorHit.not());
+
+    const lit: N = fract(seed.mul(7.31)).lessThan(select(street, float(1.01), select(apartment, float(0.35), float(0.6))));
+    const wallTone: N = fract(seed.mul(13.7));
+    const wallCol: N = select(apartment,
+      mix(vec3(0.66, 0.60, 0.52), vec3(0.55, 0.60, 0.55), wallTone),
+      mix(vec3(0.62, 0.60, 0.56), vec3(0.50, 0.54, 0.56), wallTone));
+    const floorCol: N = select(street, vec3(0.42, 0.40, 0.37), select(apartment, vec3(0.30, 0.20, 0.12), vec3(0.17, 0.18, 0.20)));
+    const ceilingCol: N = vec3(0.72, 0.72, 0.70);
+    const fyHit: N = hit.y.sub(yFloor);
+    const cabinets: N = backHit.and(apartment.not()).and(street.not()).and(fyHit.lessThan(0.9))
+      .and(fract(seed.mul(3.3)).lessThan(0.5));
+    const artX: N = fract(seed.mul(4.7)).sub(0.5).mul(hw);
+    const artwork: N = backHit.and(apartment).and(abs(hit.x.sub(artX)).lessThan(0.35))
+      .and(fyHit.greaterThan(1.3)).and(fyHit.lessThan(1.8));
+    let roomCol: N = select(backHit, wallCol, select(sideHit, wallCol.mul(0.85), select(floorHit, floorCol, ceilingCol)));
+    roomCol = select(cabinets, vec3(0.30, 0.29, 0.27), roomCol);
+    roomCol = select(artwork, mix(vec3(0.55, 0.25, 0.15), vec3(0.15, 0.30, 0.45), fract(seed.mul(9.9))), roomCol);
+
+    const daylightAt = (z: N): N => vec3(0.91, 0.94, 1.0).mul(mix(float(0.37), float(0.045), smoothstep(0.0, depth, z)));
+    const electric: N = select(lit, select(apartment, vec3(0.20, 0.15, 0.10), vec3(0.18, 0.18, 0.16)), vec3(0, 0, 0));
+    const troffer: N = ceilingHit.and(apartment.not()).and(lit)
+      .and(abs(fract(hit.x.div(1.8).add(0.5)).sub(0.5)).mul(1.8).lessThan(0.3))
+      .and(abs(fract(hit.z.div(2.4).add(0.25)).sub(0.5)).mul(2.4).lessThan(0.6));
+    const pendant: N = ceilingHit.and(apartment).and(lit).and(length(vec2(hit.x, hit.z.sub(depth.mul(0.5)))).lessThan(0.22));
+    let roomLight: N = roomCol.mul(daylightAt(hit.z).add(electric));
+    roomLight = select(troffer, vec3(2.2, 2.15, 2.0), roomLight);
+    roomLight = select(pendant, vec3(2.4, 1.9, 1.3), roomLight);
+
+    // One plane of furniture partway in: desks and screens, a sofa and floor lamp, or a lobby desk.
+    const zCard: N = depth.mul(fract(seed.mul(3.7)).mul(0.2).add(0.35));
+    const tCard: N = zCard.div(dl.z);
+    const card: N = vec3(xm, ym, 0).add(dl.mul(tCard));
+    const fy: N = card.y.sub(yFloor);
+    const fx: N = card.x.sub(fract(seed.mul(5.3)).sub(0.5).mul(hw).mul(0.6));
+    const inBand = (v: N, lo: number, hi: number): N => v.greaterThan(lo).and(v.lessThan(hi));
+    const desk: N = inBand(fy, 0.70, 0.76).and(abs(fx).lessThan(0.75))
+      .or(inBand(fy, 0.25, 0.70).and(abs(fx).lessThan(0.72)))
+      .or(inBand(fy, 0.80, 1.15).and(abs(fx.sub(0.15)).lessThan(0.24)))
+      .or(inBand(fy, 0.45, 1.05).and(abs(fx.add(0.42)).lessThan(0.2)));
+    const sofa: N = inBand(fy, 0.0, 0.42).and(abs(fx).lessThan(0.95))
+      .or(inBand(fy, 0.42, 0.85).and(abs(fx).lessThan(0.95)).and(abs(fx).greaterThan(0.75).or(fy.lessThan(0.8))))
+      .or(abs(fx.sub(1.25)).lessThan(0.025).and(fy.lessThan(1.5)))
+      .or(abs(fx.sub(1.25)).lessThan(0.18).and(inBand(fy, 1.5, 1.75)));
+    const counter: N = fy.lessThan(1.05).and(abs(fx).lessThan(1.1))
+      .or(abs(fx.sub(1.7)).lessThan(0.3).and(fy.lessThan(0.6)));
+    const furniture: N = tCard.lessThan(tHit).and(
+      street.and(counter)
+        .or(street.not().and(apartment).and(sofa))
+        .or(street.not().and(apartment.not()).and(desk)),
+    );
+    const furnitureCol: N = select(apartment, mix(vec3(0.26, 0.18, 0.12), vec3(0.20, 0.24, 0.30), fract(seed.mul(6.1))),
+      vec3(0.09, 0.09, 0.10));
+    const interiorLight: N = select(furniture, furnitureCol.mul(daylightAt(zCard).add(electric)), roomLight);
+
+    // Blinds lowered to a different height in each office; curtains drawn part-way in each flat.
+    const blindsDown: N = street.not().and(apartment.not()).and(fract(seed.mul(17.1)).lessThan(select(curtain, float(0.4), float(0.6))));
+    const blindLine: N = hh.sub(hh.mul(2.0).mul(fract(seed.mul(11.3))).mul(0.8));
+    const blinds: N = blindsDown.and(ym.greaterThan(blindLine));
+    const slat: N = select(fract(ym.mul(28.0)).lessThan(0.18), float(0.7), float(1.0));
+    const drawn: N = apartment.and(ax.greaterThan(hw.mul(fract(seed.mul(9.1)).mul(0.4).add(0.45))));
+    const fabric: N = mix(vec3(0.70, 0.66, 0.58), vec3(0.45, 0.30, 0.25), fract(seed.mul(2.9)))
+      .mul(sin(xm.mul(38.0)).mul(0.12).add(0.88));
+    let behindGlass: N = select(blinds, vec3(0.75, 0.74, 0.70).mul(slat).mul(0.7), interiorLight);
+    behindGlass = select(drawn, fabric.mul(0.6), behindGlass);
 
     const wobble: N = vec3(
       mx_noise_float(vec3(seed.mul(7.3), vUV.x.mul(1.5), 0.3)),
@@ -1347,30 +1794,57 @@ export class WorldV2Renderer {
     const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
     const sunSpec: N = pow(max(dot(reflDir, this.uSunDir), 0.0), 64.0);
 
+    // Coated curtain-wall glass is the most reflective and the most tinted; flats and lobbies use
+    // clear glass. Schlick Fresnel from each type's reflectance at normal incidence.
+    const f0: N = select(street, float(0.05), select(curtain, float(0.20), select(apartment, float(0.06), float(0.10))));
+    const schlick: N = f0.add(float(1).sub(f0).mul(pow(float(1).sub(ndotv), 5.0)));
+    const transmit: N = select(street, float(0.9), select(curtain, float(0.45), select(apartment, float(0.85), float(0.72))));
+    const reflTint: N = select(curtain, vec3(0.70, 0.84, 0.90), vec3(0.92, 0.95, 0.96));
     const glassTint: N = vec3(0.56, 0.78, 0.88);
-    const frameCol: N = vec3(0.055, 0.062, 0.070);
-    const glassBodyCol: N = vec3(0.04, 0.09, 0.12);
+    const glassBodyCol: N = vec3(0.02, 0.03, 0.035);
     const crackGlint: N = vec3(0.11, 0.15, 0.19).mul(crackMask).mul(fresnel.mul(0.75).add(0.25));
 
-    const glassEmissive: N = skyRefl
-      .mul(glassTint)
-      .mul(fresnel)
-      .mul(0.78)
-      .add(vec3(1.8, 1.65, 1.4).mul(sunSpec))
+    const reflectionOut: N = skyRefl.mul(reflTint).mul(schlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(schlick.mul(0.6).add(0.4)));
+    const roomSeen: N = behindGlass.mul(vec3(0.62, 0.74, 0.77)).mul(transmit)
+      .mul(float(1).sub(schlick)).mul(float(1).sub(crackMask.mul(0.5)));
+    const reflectionIn: N = skyRefl.mul(glassTint).mul(fresnel).mul(0.78).add(vec3(1.8, 1.65, 1.4).mul(sunSpec));
+    const glassEmissive: N = select(outside, reflectionOut.add(roomSeen), reflectionIn)
       .add(crackGlint)
       .mul(float(1.0).sub(frameMask));
 
+    const insideOpacity: N = float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.20));
     const baseOpacity: N = clamp(
-      mix(float(0.36).add(fresnel.mul(0.40)).add(crackMask.mul(0.20)), float(0.96), frameMask),
+      mix(select(outside, float(0.97), insideOpacity), float(1.0), frameMask),
       0.0,
-      0.98,
+      1.0,
     );
 
-    mat.colorNode = mix(mix(glassBodyCol, vec3(0.40, 0.51, 0.57), crackMask.mul(0.65)), frameCol, frameMask);
-    mat.emissiveNode = glassEmissive;
-    mat.roughnessNode = mix(mix(float(0.06), float(0.38), crackMask), float(0.45), frameMask);
-    mat.metalnessNode = mix(float(0.10), float(0.55), frameMask);
-    mat.opacityNode = select(pixelVisible, baseOpacity, float(0.0));
+    const inMullion: N = frame;
+    const pixelVisible: N = inMullion.or(sectorAlive.and(inCenterHole.not()));
+
+    // Number infill: opaque spandrel glass, back-fritted to the facade tone, carrying the painted
+    // number across the storey the district reserves for it. It is still glass and breaks as glass.
+    const vInk: N = varying(attribute('aGlassInk', 'vec4'));
+    const inkCode: N = vInk.z.sub(floor(vInk.z.div(128.0)).mul(128.0));
+    const infillTone: N = facadeToneNode(floor(vInk.z.div(128.0)));
+    const infillInk: N = stencilInkNode(this.digitAtlas, vInk.x.add(xm), vInk.y.add(ym), vInk.w, inkCode.sub(1.0));
+    const infillJoint: N = on(edge.lessThan(0.012));
+    let infillCol: N = infillTone.mul(0.9).mul(float(1).sub(infillJoint.mul(0.5)));
+    infillCol = mix(infillCol,
+      select(dot(infillTone, vec3(0.3333)).lessThan(0.3), vec3(0.72, 0.70, 0.64), vec3(0.05, 0.05, 0.055)),
+      infillInk.mul(0.9));
+    infillCol = mix(infillCol, vec3(0.40, 0.51, 0.57), crackMask.mul(0.5));
+    const infillSchlick: N = float(0.04).add(float(0.96).mul(pow(float(1).sub(ndotv), 5.0)));
+    const infillEmissive: N = skyRefl.mul(infillSchlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(infillSchlick))
+      .add(crackGlint);
+
+    mat.colorNode = select(infill, infillCol,
+      mix(mix(glassBodyCol, vec3(0.40, 0.51, 0.57), crackMask.mul(0.65)), frameCol, frameMask));
+    mat.emissiveNode = select(infill, infillEmissive, glassEmissive);
+    mat.roughnessNode = select(infill, mix(float(0.3), float(0.5), crackMask),
+      mix(mix(float(0.05), float(0.38), crackMask), frameRough, frameMask));
+    mat.metalnessNode = select(infill, float(0.0), mix(float(0.05), frameMetal, frameMask));
+    mat.opacityNode = select(pixelVisible, select(infill, float(1.0), baseOpacity), float(0.0));
     mat.alphaTestNode = float(0.05);
 
     const mesh = new THREE.Mesh(geom, mat);
@@ -1469,15 +1943,18 @@ export class WorldV2Renderer {
   /**
    * Build the city-scale deformable ground mesh (256x256 over [-hfExtent, +hfExtent])
    * plus seamless desert skirt, procedurally shaded with desert sand/scrub, concrete
-   * sidewalks & block pads, 2x2 asphalt street grid with crisp dashed lanes, parking
+   * sidewalks, block pads, asphalt streets, lane markings, parking
    * stripes, zebra crossings & stop bars, plus 3D crater subsoil & compacted rubble mounds.
    */
   private setupGround(
     hf: DeformableHeightfield,
     streets: WorldV2Streets,
     districtExtent: number,
+    parkingLots: readonly (readonly [number, number])[],
   ): void {
     const { width, height, extent: hfExtent } = hf.config;
+    const sidewalk = 4.5; // kerb to the back of the walk, metres
+    const blockHalf = (streets.xs.length > 1 ? Math.abs(streets.xs[1] - streets.xs[0]) : 58) / 2 - streets.width / 2;
     const size = hfExtent * 2;
     const kerb = streets.width / 2;
     const streetReach = districtExtent + 46;
@@ -1522,13 +1999,20 @@ export class WorldV2Renderer {
       const onY: N = step(dy, kerb).mul(step(abs(p.x), streetReach));
       const road: N = max(onX, onY);
       const junction: N = onX.mul(onY);
-      const asphalt: N = vec3(0.105, 0.10, 0.098).mul(grit.mul(0.35).add(0.80)).mul(mid.mul(0.30).add(0.82));
+      // Two broad wheel paths in each travelled lane. In crossings the tracks fade, and a little
+      // pale desert grit collects against the kerb where tyres rarely pass.
+      const fromMedian: N = min(dx, dy);
+      const laneOffset: N = fromMedian.sub(2.32).add(mid.sub(0.5).mul(0.46));
+      const wheelPath: N = float(1).sub(smoothstep(0.12, 0.57, abs(abs(laneOffset).sub(0.82))))
+        .mul(float(1).sub(junction)).mul(broad.mul(0.45).add(0.52));
+      const gutter: N = smoothstep(kerb - 0.9, kerb, fromMedian).mul(grit.mul(0.36).add(0.31));
+      const asphalt: N = mix(vec3(0.115, 0.112, 0.111), vec3(0.19, 0.167, 0.141), gutter)
+        .mul(grit.mul(0.38).add(0.78)).mul(mid.mul(0.3).add(0.82)).mul(float(1).sub(wheelPath.mul(0.2)));
       const deformation = includeDeformation ? buildDeformedGround(mix(padCol, asphalt, road), max(road, pad), grit) : undefined;
       const remainingPaint = deformation?.remainingPaint ?? 1;
 
-      // Crisp road markings: dashed centerline, parking lane stripe, crosswalk zebra, stop bars
-      const marks = (d: N, along: N, across: N, nearCross: N): N => {
-        const centre: N = smoothstep(0.09, 0.05, d).mul(step(fract(along.div(9.0)), 0.4));
+      // White lane edges, crossings and stop bars. The painted median breaks before each crossing.
+      const marks = (d: N, across: N, nearCross: N): N => {
         const lane: N = smoothstep(0.08, 0.04, abs(d.sub(kerb - 2.5)));
         const clear: N = step(kerb + 4.6, nearCross);
         const zebra: N = step(kerb + 1.2, nearCross)
@@ -1536,11 +2020,11 @@ export class WorldV2Renderer {
           .mul(step(fract(across.div(1.1)), 0.5))
           .mul(step(d, kerb - 0.5));
         const stop: N = smoothstep(0.22, 0.16, abs(nearCross.sub(kerb + 4.4))).mul(step(d, kerb - 0.5));
-        return max(max(centre, lane).mul(clear), max(zebra, stop));
+        return max(lane.mul(clear), max(zebra, stop));
       };
       const paint: N = max(
-        marks(dx, p.y, p.x, dy).mul(onX),
-        marks(dy, p.x, p.y, dx).mul(onY),
+        marks(dx, p.x, dy).mul(onX),
+        marks(dy, p.y, dx).mul(onY),
       )
         .mul(float(1.0).sub(junction))
         .mul(grit.mul(0.5).add(0.5));
@@ -1551,12 +2035,43 @@ export class WorldV2Renderer {
         smoothstep(0.16, 0.08, abs(dy.sub(kerb + 0.1))).mul(step(abs(p.x), districtExtent)),
       ).mul(float(1.0).sub(road));
 
+      // Sidewalks: a 4.5 m band of paler, finer-jointed concrete (1.5 m flags) behind every kerb.
+      const nearX: N = step(dx, dy);
+      const walk: N = step(min(dx, dy), kerb + sidewalk).mul(float(1.0).sub(road)).mul(pad);
+      const flag: N = mix(abs(fract(p.y.div(1.5)).sub(0.5)), abs(fract(p.x.div(1.5)).sub(0.5)), float(1.0).sub(nearX)).mul(1.5);
+      const walkCol: N = vec3(0.63, 0.61, 0.57)
+        .mul(grit.mul(0.08).add(0.95))
+        .mul(mix(0.80, 1.0, smoothstep(0.015, 0.045, flag)))
+        .mul(mid.mul(0.12).add(0.92));
+
+      // Open parking lots: asphalt inside the walks, two rows of 4.8 m bays at +-8 m (the cars' rows).
+      let lot: N = float(0.0);
+      let bay: N = float(0.0);
+      for (const [lx, ly] of parkingLots) {
+        const ox: N = p.x.sub(lx);
+        const oy: N = p.y.sub(ly);
+        const inLot: N = step(max(abs(ox), abs(oy)), blockHalf - sidewalk);
+        lot = max(lot, inLot);
+        const row: N = abs(abs(oy).sub(8.0));
+        const divider: N = smoothstep(0.08, 0.04, abs(fract(ox.div(4.8)).sub(0.5)).mul(4.8))
+          .mul(step(abs(ox), 4.8 * 3.5 + 0.05))
+          .mul(step(row, 2.7));
+        const back: N = smoothstep(0.08, 0.04, abs(abs(oy).sub(10.7))).mul(step(abs(ox), 4.8 * 3.5 + 0.05));
+        bay = max(bay, max(divider, back).mul(inLot));
+      }
+      const lotCol: N = vec3(0.15, 0.145, 0.14).mul(grit.mul(0.30).add(0.82)).mul(mid.mul(0.25).add(0.85));
+
       let col: N = mix(sand, vec3(0.30, 0.23, 0.17), scrub.mul(0.8));
       col = mix(col, padCol, pad);
+      col = mix(col, walkCol, walk);
+      col = mix(col, mix(lotCol, vec3(0.70, 0.68, 0.60), bay.mul(grit.mul(0.4).add(0.6)).mul(remainingPaint)), lot.mul(pad));
       col = mix(col, vec3(0.66, 0.64, 0.60), kerbLine.mul(pad).mul(remainingPaint));
       col = mix(col, mix(asphalt, vec3(0.64, 0.62, 0.54), paint.mul(remainingPaint)), road);
+      const median: N = max(smoothstep(0.085, 0.045, abs(dx.sub(0.13))).mul(onX).mul(step(kerb + 4.6, dy)),
+        smoothstep(0.085, 0.045, abs(dy.sub(0.13))).mul(onY).mul(step(kerb + 4.6, dx)));
+      col = mix(col, vec3(0.69, 0.45, 0.105), median.mul(grit.mul(0.42).add(0.48)).mul(remainingPaint));
 
-      let rough: N = mix(float(0.96), float(0.82), road);
+      let rough: N = mix(float(0.96), float(0.82), max(road, lot.mul(pad)));
 
       if (deformation) {
         col = mix(col, deformation.color, deformation.coverage);
@@ -1700,7 +2215,92 @@ export class WorldV2Renderer {
     this.hfGeometry.computeBoundingSphere();
   }
 
-  /** Sync 3-stage glass panes across all 10 buildings (dirty-checked; optional version fast-path). */
+  /**
+   * Paint each building's test-article number (world/types.ts Building.stencil): ink placement for
+   * every facade body that carries part of it; the panes inside the rectangle become opaque spandrel
+   * glass with their share of the digits. Call once the district's bodies are loaded.
+   */
+  syncBuildingNumbers(source: BuildingNumberSource): void {
+    const inkA = this.inkAttrA.array as Float32Array;
+    const inkB = this.inkAttrB.array as Float32Array;
+    inkA.fill(0);
+    inkB.fill(0);
+    this.stencilFaceList = [];
+    source.district.buildings.forEach((building, k) => {
+      const entry = source.buildings[k];
+      if (!entry) return;
+      const faces = stencilFaces(building);
+      this.stencilFaceList.push(...faces);
+      stencilBodyInk(faces, source.bodies, entry.bodyOffset, entry.bodyOffset + entry.bodyCount,
+        (flags) => (flags & BodyFlag.Facade) !== 0, inkA, inkB);
+    });
+    this.inkAttrA.needsUpdate = true;
+    this.inkAttrB.needsUpdate = true;
+    // Re-derive pane roles and re-upload the glass on the next sync.
+    this.paneRoleSource = null;
+    this.lastGlassVersion = -1;
+    this.lastGlassCount = -1;
+  }
+
+  /**
+   * Per pane: 0 for an upper-floor window, 1 for street-level lobby glazing, 2 for the entrance at
+   * the middle of each building face's run of street-level panes, 3 for opaque spandrel glass inside
+   * a building's number rectangle (its ink goes to aGlassInk). Kept until the pane list changes.
+   */
+  private paneRoles(panes: readonly GlassPaneState[], count: number): Uint8Array {
+    if (panes === this.paneRoleSource && count === this.paneRoleCount) return this.paneRoleCache;
+    const roles = new Uint8Array(count);
+    const faces = new Map<string, number[]>();
+    for (let i = 0; i < count; i++) {
+      const p = panes[i];
+      if (p.storey !== 0) continue;
+      roles[i] = 1;
+      const plane = p.pos[0] * p.normal[0] + p.pos[1] * p.normal[1];
+      const key = `${Math.round(p.normal[0])},${Math.round(p.normal[1])},${Math.round(plane * 2)}`;
+      let list = faces.get(key);
+      if (!list) faces.set(key, (list = []));
+      list.push(i);
+    }
+    const along = (i: number) => panes[i].pos[0] * panes[i].right[0] + panes[i].pos[1] * panes[i].right[1];
+    for (const list of faces.values()) {
+      list.sort((a, b) => along(a) - along(b));
+      let run: number[] = [];
+      const close = () => {
+        if (run.length >= 3) roles[run[Math.floor(run.length / 2)]] = 2;
+        run = [];
+      };
+      for (const i of list) {
+        const last = run[run.length - 1];
+        if (last !== undefined && along(i) - along(last) > panes[i].halfWidth * 2 + 1.5) close();
+        run.push(i);
+      }
+      close();
+    }
+    const ink = this.glassInkAttr.array as Float32Array;
+    ink.fill(0);
+    for (let i = 0; i < count && i * 4 < ink.length; i++) {
+      const p = panes[i];
+      for (const f of this.stencilFaceList) {
+        if (p.normal[0] * f.normal[0] + p.normal[1] * f.normal[1] < 0.9) continue;
+        if (!onStencilPlane(f, p.pos[0], p.pos[1])) continue;
+        const dx = p.pos[0] - f.centre[0];
+        const dy = p.pos[1] - f.centre[1];
+        const u0 = dx * f.right[0] + dy * f.right[1];
+        const v0 = p.pos[2] - f.centre[2];
+        if (Math.abs(u0) > f.width / 2 || Math.abs(v0) > f.height / 2) continue;
+        roles[i] = 3;
+        ink.set([u0, v0, f.digits + 1 + 128 * f.tone, f.height], i * 4);
+        break;
+      }
+    }
+    this.glassInkAttr.needsUpdate = true;
+    this.paneRoleSource = panes;
+    this.paneRoleCount = count;
+    this.paneRoleCache = roles;
+    return roles;
+  }
+
+  /** Sync the district's glass panes when their fracture state changes. */
   syncGlass(panes: readonly GlassPaneState[], version?: number): void {
     if (!this.glassGeometry) return;
     if (version !== undefined && version === this.lastGlassVersion) return;
@@ -1711,12 +2311,14 @@ export class WorldV2Renderer {
     const upArr = this.glassUpAttr.array as Float32Array;
     const fracArr = this.glassFracAttr.array as Float32Array;
 
+    const roles = this.paneRoles(panes, count);
     let dirty = count !== this.lastGlassCount;
     for (let i = 0; i < count; i++) {
       const p = panes[i];
       const o = i * 4;
       const mask = p.sectorMask & GLASS_ALL_SECTORS;
-      const seed = glassPaneSeed(p);
+      // Role in the integer part, the pane's crack seed in the fraction.
+      const seed = roles[i] + Math.min(glassPaneSeed(p), 0.999);
 
       if (
         !dirty &&
@@ -1728,7 +2330,8 @@ export class WorldV2Renderer {
         upArr[o + 3] === Math.fround(p.stress) &&
         fracArr[o + 0] === Math.fround(p.impactU) &&
         fracArr[o + 1] === Math.fround(p.impactV) &&
-        fracArr[o + 2] === mask
+        fracArr[o + 2] === mask &&
+        fracArr[o + 3] === Math.fround(seed)
       ) {
         continue;
       }
