@@ -13,7 +13,7 @@
 
 import * as THREE from 'three/webgpu';
 import { createWorld, type Vec3, type World } from '../world/api.ts';
-import { type ChaseView, newChase, shake, stepChase } from './chase.ts';
+import { type ChaseView, newChase, shake, slamLook, slamView, stepChase } from './chase.ts';
 import { blastPoint, BOOST, FLIGHT, type FlightEvent, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
 import { codeOf, GAME_KEYS, inputFrom, KEYS, SENSITIVITY, turnLook } from './input.ts';
 import { Pilot } from './pilot.ts';
@@ -86,7 +86,7 @@ async function start(): Promise<void> {
   };
 
   // --- what has happened, for the readout and the tools
-  const tally = { takeoffs: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, buildingsDown: [] as string[], log: [] as string[] };
+  const tally = { takeoffs: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, buildingsDown: [] as string[], log: [] as string[] };
   const note = (text: string) => {
     tally.log.push(`${state.time.toFixed(2)} ${text}`);
     if (tally.log.length > 80) tally.log.shift();
@@ -96,6 +96,7 @@ async function start(): Promise<void> {
     note(`building ${e.number} down`);
   });
   let lastRam = -9;
+  let lastRubble = -9;
   const happened = (events: FlightEvent[]) => {
     for (const e of events) {
       if (e.type === 'takeoff') {
@@ -114,6 +115,7 @@ async function start(): Promise<void> {
         tally.slams++;
         note(`slam at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)} m`);
         shake(chase, 1);
+        slamView(chase);
       } else if (e.type === 'land') {
         tally.landings++;
         note(`landed at ${e.speed.toFixed(1)} m/s`);
@@ -128,6 +130,12 @@ async function start(): Promise<void> {
       else if (e.type === 'bump') {
         tally.bumps++;
         shake(chase, Math.min(0.35, e.speed / 70));
+      } else if (e.type === 'rubble') {
+        // (a pass through a cloud of it is many knocks: one line in the log)
+        if (state.time - lastRubble > 0.4) note(`rubble: ${e.pieces} pieces knocked aside, ${e.speed.toFixed(0)} m/s off her`);
+        lastRubble = state.time;
+        tally.rubble += e.pieces;
+        shake(chase, Math.min(0.5, 0.1 + e.speed / 30));
       }
     }
   };
@@ -142,7 +150,7 @@ async function start(): Promise<void> {
   const lockRefused: string[] = [];
   const reset = () => {
     world.reset();
-    Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, buildingsDown: [] });
+    Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, buildingsDown: [] });
     note('district reset');
   };
   addEventListener('keydown', (e) => {
@@ -218,6 +226,7 @@ async function start(): Promise<void> {
     fireIn -= dt;
     if (wantFire && fireIn <= 0) fire();
     wantFire = false;
+    slamLook(chase, look, dt);
     view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r), state.boost.phase !== 'ready');
   };
 

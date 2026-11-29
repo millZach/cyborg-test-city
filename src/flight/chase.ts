@@ -9,20 +9,28 @@ import { FLIGHT } from './controller.ts';
 
 export const CHASE = {
   /**
-   * Metres behind her: hovering, at cruise speed, and in a dash. The dash leaves the camera a
-   * long way behind: the glass it breaks goes 12 to 17 m behind her (the wave crosses the street
-   * at the speed of sound while she covers that), and a camera on her heels would have all of it
-   * out of frame.
+   * Metres behind her: hovering, at cruise speed, and in a dash. The dash keeps her near enough
+   * to read and opens the view wide instead: the glass breaks ahead of her (BOOST.waveLead), on
+   * both sides of the street, so it is in frame without the camera dropping back.
    */
-  arm: [5.2, 5.8, 28],
+  arm: [5.2, 5.8, 6.5],
   /** Metres the camera sits above the line through her, so she is below the crosshair: in the same three states. */
-  lift: [1.4, 1.8, 3],
+  lift: [1.4, 1.8, 2.6],
   /** Vertical field of view, degrees: hovering, at cruise speed, in a dash. */
-  fov: [56, 68, 88],
-  /** The spring: how much of a change in her velocity the camera feels, its rate (rad/s), the most it may trail (m). */
+  fov: [56, 68, 92],
+  /**
+   * After a slam the camera backs off, far enough to have her, the crater and the shock spreading
+   * from her in frame: the arm, lift and field of view it goes out to, the rate it gets there
+   * (1/s), and the seconds it stays before it comes back in. She dived looking down, and from
+   * straight overhead she is a head and two shoulders: for the first `levelFor` seconds the line
+   * of sight is brought up, at `level` rad/s, to no steeper than `pitch`.
+   */
+  slam: { arm: 8, lift: 1.4, fov: 60, rate: 9, hold: 1.5, pitch: -0.62, level: 5, levelFor: 0.3 },
+  /** The spring: how much of a change in her velocity the camera feels, its rate (rad/s), the most it may trail (m), and the most in a dash. */
   lagGain: 0.28,
   lagRate: 6,
   lagMost: 5,
+  lagMostDash: 2.5,
   /** The sphere swept from her to the camera to keep it out of things, and the least distance from her. */
   probe: 0.5,
   nearest: 0.35,
@@ -48,6 +56,8 @@ export interface ChaseState {
   fov: number;
   /** 0 to 1: what an impact adds to and time takes away. */
   trauma: number;
+  /** Seconds the slam's wide view has left. */
+  slam: number;
   t: number;
 }
 
@@ -62,7 +72,7 @@ export interface ChaseView {
   distance: number;
 }
 
-export const newChase = (zoom = 1): ChaseState => ({ lag: [0, 0, 0], lagVel: [0, 0, 0], lastVel: [0, 0, 0], arm: CHASE.arm[0], lift: CHASE.lift[0], zoom, reach: CHASE.arm[0] * zoom, fov: CHASE.fov[0], trauma: 0, t: 0 });
+export const newChase = (zoom = 1): ChaseState => ({ lag: [0, 0, 0], lagVel: [0, 0, 0], lastVel: [0, 0, 0], arm: CHASE.arm[0], lift: CHASE.lift[0], zoom, reach: CHASE.arm[0] * zoom, fov: CHASE.fov[0], trauma: 0, slam: 0, t: 0 });
 
 const blend = (v: number[], speed: number, dash: boolean) => (dash ? v[2] : v[0] + (v[1] - v[0]) * smoothstep(FLIGHT.hoverSpeed, FLIGHT.cruiseSpeed, speed));
 
@@ -74,6 +84,16 @@ export const liftFor = (speed: number, dash = false): number => blend(CHASE.lift
 /** An impact: `amount` 0 to 1. */
 export function shake(c: ChaseState, amount: number): void {
   c.trauma = Math.min(1, c.trauma + amount);
+}
+
+/** She has slammed into the ground: the camera backs off to show it. */
+export function slamView(c: ChaseState): void {
+  c.slam = CHASE.slam.hold;
+}
+
+/** The line of sight in the moment after a slam: brought up out of the dive (see CHASE.slam). The mouse still turns it. */
+export function slamLook(c: ChaseState, look: { pitch: number }, dt: number): void {
+  if (c.slam > CHASE.slam.hold - CHASE.slam.levelFor && look.pitch < CHASE.slam.pitch) look.pitch = Math.min(CHASE.slam.pitch, look.pitch + CHASE.slam.level * dt);
 }
 
 const wobble = (t: number, a: number, b: number, c: number) => (Math.sin(t * a) + Math.sin(t * b + 1.3) + Math.sin(t * c + 4.1)) / 3;
@@ -92,12 +112,15 @@ export function stepChase(
   c.lagVel = add(c.lagVel, scale(add(scale(c.lag, -w * w), scale(c.lagVel, -2 * w)), dt));
   c.lag = add(c.lag, scale(c.lagVel, dt));
   const l = length(c.lag);
-  if (l > CHASE.lagMost) c.lag = scale(c.lag, CHASE.lagMost / l);
+  const most = dash ? CHASE.lagMostDash : CHASE.lagMost;
+  if (l > most) c.lag = scale(c.lag, most / l);
 
   const ease = (rate: number) => 1 - Math.exp(-rate * dt);
-  c.arm += (armFor(speed, dash) - c.arm) * ease(4);
-  c.lift += (liftFor(speed, dash) - c.lift) * ease(4);
-  c.fov += (fovFor(speed, dash) - c.fov) * ease(6);
+  const wide = c.slam > 0 && !dash;
+  c.slam = Math.max(0, c.slam - dt);
+  c.arm += ((wide ? CHASE.slam.arm : armFor(speed, dash)) - c.arm) * ease(wide ? CHASE.slam.rate : 4);
+  c.lift += ((wide ? CHASE.slam.lift : liftFor(speed, dash)) - c.lift) * ease(wide ? CHASE.slam.rate : 4);
+  c.fov += ((wide ? CHASE.slam.fov : fovFor(speed, dash)) - c.fov) * ease(wide ? CHASE.slam.rate : 6);
   c.trauma = Math.max(0, c.trauma - CHASE.shakeDecay * dt);
 
   const f = lookDirection(look.yaw, look.pitch);

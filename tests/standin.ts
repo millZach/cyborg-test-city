@@ -3,7 +3,7 @@
 // takes out what the real one would, and a record of every damage call. Nothing falls down in it.
 
 import type { WorldPort } from '../src/flight/controller.ts';
-import type { DamageReport, SweepHit, Vec3 } from '../src/world/api.ts';
+import type { DamageReport, ShoveReport, SweepHit, Vec3 } from '../src/world/api.ts';
 import { generateDistrict } from '../src/world/generate.ts';
 import { CollisionGrid } from '../src/world/grid.ts';
 import { segmentDistance } from '../src/world/math.ts';
@@ -23,7 +23,10 @@ export class StandIn implements WorldPort {
     tube: [] as { from: Vec3; to: Vec3; radius: number; speed: number; pieces: number; glass: number }[],
     groundShock: [] as { at: Vec3; radius: number; power: number }[],
     pressureWave: [] as { from: Vec3; to: Vec3; radius: number; speed: number; glass: number }[],
+    shove: [] as { from: Vec3; to: Vec3; radius: number; velocity: Vec3 }[],
   };
+  /** Nothing is ever loose here. A test that wants rubble in her way sets what the next shove meets. */
+  rubble: ShoveReport | null = null;
   private readonly grid: CollisionGrid;
   private readonly alive: boolean[];
 
@@ -88,6 +91,13 @@ export class StandIn implements WorldPort {
   groundShock(at: Vec3, radius: number, power = 1): DamageReport {
     this.calls.groundShock.push({ at, radius, power });
     return { pieces: 0, glass: 0, buildings: [] };
+  }
+
+  shove(from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport {
+    this.calls.shove.push({ from: [...from], to: [...to], radius, velocity: [...velocity] });
+    const met = this.rubble ?? { pieces: 0, impulse: [0, 0, 0] };
+    this.rubble = null;
+    return met;
   }
 
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport {

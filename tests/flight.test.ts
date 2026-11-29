@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { armFor, CHASE, fovFor, liftFor, newChase, stepChase } from '../src/flight/chase.ts';
+import { armFor, CHASE, fovFor, liftFor, newChase, slamLook, slamView, stepChase } from '../src/flight/chase.ts';
 import {
-  animationFor, blastPoint, BOOST, boostSpeed, FLIGHT, type FlightEvent, type FlightInput, type FlightState, length, lookDirection, NO_INPUT, RAM, rams, SLAM, slams, slamShock,
-  speedAfterRam, speedLimit, startOnGround, stepFlight, targetVelocity,
+  animationFor, blastPoint, BOOST, boostSpeed, cornerSpeed, FLIGHT, type FlightEvent, type FlightInput, type FlightState, knocked, length, lookDirection, NO_INPUT, RAM, rams, RUBBLE,
+  SLAM, slams, slamShock, speedAfterRam, speedLimit, startOnGround, stepFlight, targetVelocity,
 } from '../src/flight/controller.ts';
 import { inputFrom, turnLook } from '../src/flight/input.ts';
 import type { Vec3 } from '../src/world/api.ts';
@@ -54,11 +54,9 @@ describe('speed limits', () => {
   it('flies where she looks: W held, the velocity ends along the line of sight', () => {
     const s = airborne([0, 0, 50]);
     fly(s, { forward: 1, yaw: 0 }, 3, open());
-    // looking somewhere else: the heading swings round to it, at the turn rate
+    // looking somewhere else: she comes round to it, and is back at cruise speed along it
     const yaw = 2, pitch = 0.4;
-    fly(s, { forward: 1, yaw, pitch }, 0.2, open());
-    expect(s.vel[0]).toBeGreaterThan(60);
-    fly(s, { forward: 1, yaw, pitch }, 1.5, open());
+    fly(s, { forward: 1, yaw, pitch }, 3, open());
     const look = lookDirection(yaw, pitch);
     for (let a = 0; a < 3; a++) expect(s.vel[a] / FLIGHT.cruiseSpeed).toBeCloseTo(look[a], 5);
   });
@@ -102,9 +100,9 @@ describe('speed limits', () => {
     const waves = world.calls.pressureWave;
     expect(waves.length).toBeGreaterThan(10);
     expect(waves[0].from[0]).toBeLessThan(from![0] + 0.01);
-    // (each stretch is sent as she reaches it, so the last may run a little past where the dash ends)
+    // (each stretch is sent as she comes within the lead of it, so the last runs that far past where the dash ends)
     expect(waves[waves.length - 1].to[0]).toBeGreaterThan(to![0] - 0.01);
-    expect(waves[waves.length - 1].to[0]).toBeLessThan(to![0] + BOOST.waveEvery + 5);
+    expect(waves[waves.length - 1].to[0]).toBeLessThan(to![0] + BOOST.waveLead + BOOST.waveEvery + 5);
     for (let k = 1; k < waves.length; k++) expect(waves[k].from).toEqual(waves[k - 1].to);
     expect(world.calls.tube.length + world.calls.groundShock.length).toBe(0);
     // no second dash until it has charged
@@ -113,6 +111,172 @@ describe('speed limits', () => {
     expect(again.some((e) => e.type === 'boost')).toBe(false);
     fly(s, { forward: 1 }, BOOST.recharge, world);
     expect(stepFlight(s, { ...NO_INPUT, forward: 1, boost: true }, DT, world)).toContainEqual({ type: 'boost', phase: 'windup' });
+  });
+});
+
+describe('the pressure wave runs ahead of her', () => {
+  it('each stretch is sent while she is still short of it, by no more than the lead', () => {
+    const world = open();
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    let sent = 0;
+    const ahead: number[] = [];
+    for (let k = 0; k < 150; k++) {
+      stepFlight(s, { ...NO_INPUT, forward: 1, boost: true }, DT, world);
+      for (const w of world.calls.pressureWave.slice(sent)) ahead.push(w.from[0] - s.pos[0]);
+      sent = world.calls.pressureWave.length;
+    }
+    // (the first starts where the dash did, a step behind her by the time it is sent, and the next
+    // few go out with it; after that one at a time, each at the lead)
+    expect(ahead[0]).toBeGreaterThan(-boostSpeed(DT) * DT - 1e-6);
+    expect(Math.max(...ahead)).toBeLessThanOrEqual(BOOST.waveLead + 1e-6);
+    expect(Math.min(...ahead.slice(4))).toBeGreaterThan(BOOST.waveLead - BOOST.waveEvery - 6);
+    expect(ahead.slice(1).filter((a) => a < 0)).toEqual([]);
+  });
+});
+
+describe('turning', () => {
+  /** At cruise along +x with W held, the line of sight turned `degrees` to the left over `seconds`: where she went, and how slow she got, until she was on the new heading. */
+  const turn = (degrees: number, seconds: number) => {
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    const world = open();
+    const total = (degrees * Math.PI) / 180;
+    let on = 0, across = 0, slowest = Infinity, took = -1;
+    for (let k = 0; k < 600 && took < 0; k++) {
+      const yaw = total * Math.min(1, seconds > 0 ? ((k + 1) * DT) / seconds : 1);
+      stepFlight(s, { ...NO_INPUT, forward: 1, yaw }, DT, world);
+      on = Math.max(on, s.pos[0]);
+      across = Math.max(across, Math.abs(s.pos[1]));
+      slowest = Math.min(slowest, length(s.vel));
+      if ((s.vel[0] * Math.cos(total) + s.vel[1] * Math.sin(total)) / length(s.vel) > 0.985) took = (k + 1) * DT;
+    }
+    return { on, across, slowest, took };
+  };
+
+  it('asks for all her speed in an easy turn and little of it in a turn back', () => {
+    expect(cornerSpeed(0)).toBe(1);
+    expect(cornerSpeed(FLIGHT.corner[0])).toBe(1);
+    expect(cornerSpeed(FLIGHT.corner[1])).toBeCloseTo(FLIGHT.cornerLow, 9);
+    expect(cornerSpeed(Math.PI)).toBeCloseTo(FLIGHT.cornerLow, 9);
+    expect(cornerSpeed(0.7)).toBeGreaterThan(FLIGHT.cornerLow);
+    expect(cornerSpeed(0.7)).toBeLessThan(1);
+  });
+
+  it('an easy turn costs no speed: her heading swings at what the grip gives', () => {
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    // the line of sight kept 10 degrees ahead of her heading
+    let turned = 0;
+    for (let k = 0; k < 30; k++) {
+      const heading = Math.atan2(s.vel[1], s.vel[0]);
+      stepFlight(s, { ...NO_INPUT, forward: 1, yaw: heading + 0.175 }, DT, open());
+      turned = Math.atan2(s.vel[1], s.vel[0]);
+    }
+    expect(turned / 0.5).toBeCloseTo(FLIGHT.grip / FLIGHT.cruiseSpeed, 1);
+    expect(length(s.vel)).toBeGreaterThan(FLIGHT.cruiseSpeed - 1.5);
+  });
+
+  it('a hard turn sheds her speed, brings her round in a few metres, and she wins the speed back', () => {
+    const quick = turn(180, 0.45);
+    expect(quick.across).toBeLessThan(11);
+    expect(quick.on).toBeLessThan(22);
+    expect(quick.slowest).toBeLessThan(25);
+    expect(quick.took).toBeLessThan(0.7);
+    // a quarter turn, as quick
+    const quarter = turn(90, 0.25);
+    expect(quarter.on).toBeLessThan(24);
+    expect(quarter.slowest).toBeLessThan(60);
+    // back at cruise speed two and a half seconds after a turn back
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    fly(s, { forward: 1, yaw: 3.1 }, 2.5, open());
+    expect(length(s.vel)).toBeCloseTo(FLIGHT.cruiseSpeed, 3);
+    expect(s.vel[0]).toBeLessThan(-FLIGHT.cruiseSpeed + 1);
+  });
+
+  it('a slow sweep of the mouse is still a wide, fast turn', () => {
+    const slow = turn(180, 0.9);
+    expect(slow.across).toBeGreaterThan(40);
+    expect(slow.slowest).toBeGreaterThan(70);
+  });
+
+  it('turns round inside one crossroads of the district at cruise, either way, touching nothing', () => {
+    const d = StandIn.ofDistrict().district!;
+    const x = d.streets.xs[0], y = d.streets.ys[1];
+    for (const side of [1, -1]) {
+      const world = StandIn.ofDistrict();
+      // south down the west street at the sixth storey, and a half turn of the mouse in 0.45 s begun as she comes into the crossroads
+      const s = airborne([x, y + 80, 18], [0, -FLIGHT.cruiseSpeed, 0]);
+      const touched: string[] = [];
+      let began = -1, furthest = Infinity, widest = 0;
+      for (let k = 0; k < 240; k++) {
+        if (began < 0 && s.pos[1] <= y + d.streets.width / 2) began = s.time;
+        const yaw = -Math.PI / 2 + (began < 0 ? 0 : side * Math.PI * Math.min(1, (s.time - began + DT) / 0.45));
+        for (const e of stepFlight(s, { ...NO_INPUT, forward: 1, yaw }, DT, world)) if (e.type === 'bump' || e.type === 'ram') touched.push(e.type);
+        furthest = Math.min(furthest, s.pos[1]);
+        widest = Math.max(widest, Math.abs(s.pos[0] - x));
+        if (began >= 0 && s.time - began > 1.2) break;
+      }
+      expect(touched).toEqual([]);
+      // she went no further than the far side of the crossroads' buildings, and came back up her own street
+      expect(y - furthest).toBeLessThan(16);
+      expect(widest).toBeLessThan(10.5);
+      expect(s.vel[1]).toBeGreaterThan(20);
+    }
+  });
+});
+
+describe('rubble in the air', () => {
+  it('asks the world every step about the stretch she covered, a little wider than she is', () => {
+    const world = open();
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    stepFlight(s, { ...NO_INPUT, forward: 1 }, DT, world);
+    expect(world.calls.shove).toHaveLength(1);
+    const call = world.calls.shove[0];
+    expect(call.from).toEqual([0, 0, 50]);
+    expect(call.to[0]).toBeCloseTo(FLIGHT.cruiseSpeed * DT, 6);
+    expect(call.radius).toBeCloseTo(FLIGHT.radius + RUBBLE.reach, 9);
+    expect(call.velocity[0]).toBeCloseTo(FLIGHT.cruiseSpeed, 6);
+  });
+
+  it('slows her the way she was going, never to less than she needs to ram her way out, and knocks her the way it was going', () => {
+    // a little rubble dead ahead: slowed by what it took, over her mass
+    expect(knocked([90, 0, 0], [40, 0, 0])).toEqual([90 - 40 / RUBBLE.mass, 0, 0]);
+    // a great deal of it: still fast enough to go through a wall
+    expect(knocked([90, 0, 0], [5000, 0, 0])).toEqual([RUBBLE.floor, 0, 0]);
+    expect(RUBBLE.floor).toBeGreaterThan(RAM.speed);
+    // already slower than that: it takes what it takes
+    expect(knocked([20, 0, 0], [60, 0, 0])).toEqual([20 - 60 / RUBBLE.mass, 0, 0]);
+    // a slab coming down on her as she hovers (it lost momentum upwards, so she is driven down), without limit
+    expect(knocked([0, 0, 0], [0, 0, 160])[2]).toBeCloseTo(-160 / RUBBLE.mass, 9);
+    // the same slab as she passes under it at speed: driven down, and her speed forward kept
+    const v = knocked([90, 0, 0], [0, 0, 160]);
+    expect(v[0]).toBe(90);
+    expect(v[2]).toBeCloseTo(-160 / RUBBLE.mass, 9);
+  });
+
+  it('tells the page when it is felt, takes it off a dash, and leaves her alone on the ground', () => {
+    const world = open();
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    world.rubble = { pieces: 3, impulse: [10 * RUBBLE.mass, 0, 0] };
+    const events = stepFlight(s, { ...NO_INPUT, forward: 1 }, DT, world);
+    expect(events).toContainEqual({ type: 'rubble', pieces: 3, speed: 10 });
+    expect(length(s.vel)).toBeCloseTo(FLIGHT.cruiseSpeed - 10, 6);
+    // a touch too light to feel: knocked aside all the same, and nothing said
+    world.rubble = { pieces: 1, impulse: [RUBBLE.mass * RUBBLE.felt * 0.5, 0, 0] };
+    expect(stepFlight(s, { ...NO_INPUT, forward: 1 }, DT, world).some((e) => e.type === 'rubble')).toBe(false);
+    // in a dash, what it takes stays taken
+    const d = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    for (let k = 0; k < 30; k++) stepFlight(d, { ...NO_INPUT, forward: 1, boost: true }, DT, world);
+    expect(d.boost.phase).toBe('dash');
+    const fast = length(d.vel);
+    world.rubble = { pieces: 4, impulse: [fast * RUBBLE.mass * 0.25, 0, 0] };
+    stepFlight(d, { ...NO_INPUT, forward: 1, boost: true }, DT, world);
+    stepFlight(d, { ...NO_INPUT, forward: 1, boost: true }, DT, world);
+    expect(length(d.vel)).toBeCloseTo(fast * 0.75, 0);
+    // standing on the ground she is braced
+    const g = startOnGround(0, 0);
+    world.rubble = { pieces: 2, impulse: [0, 0, 300] };
+    stepFlight(g, NO_INPUT, DT, world);
+    expect(g.mode).toBe('landed');
+    expect(g.vel).toEqual([0, 0, 0]);
   });
 });
 
@@ -391,6 +555,56 @@ describe('the chase camera', () => {
     // looking straight up from near the ground: the camera would be below it
     const low = settle(open(), [0, 0, 1], [0, 0, 0], 0, 1.2);
     expect(low.eye[2]).toBeGreaterThanOrEqual(CHASE.probe - 1e-6);
+  });
+
+  it('stays near her through a dash: no further than the dash arm and its short trail', () => {
+    const world = open();
+    const c = newChase();
+    const sweep = (a: Vec3, b: Vec3, r: number) => world.sweep(a, b, r);
+    const s = airborne([0, 0, 50], [FLIGHT.cruiseSpeed, 0, 0]);
+    for (let k = 0; k < 60; k++) stepChase(c, s, { yaw: 0, pitch: 0 }, DT, sweep);
+    let furthest = 0;
+    for (let k = 0; k < 110; k++) {
+      stepFlight(s, { ...NO_INPUT, forward: 1, boost: true }, DT, world);
+      const view = stepChase(c, s, { yaw: 0, pitch: 0 }, DT, sweep, s.boost.phase !== 'ready');
+      if (s.boost.phase === 'dash') furthest = Math.max(furthest, view.distance);
+    }
+    expect(furthest).toBeGreaterThan(CHASE.arm[1]);
+    expect(furthest).toBeLessThan(Math.hypot(CHASE.arm[2] + CHASE.lagMostDash, CHASE.lift[2]) + 0.01);
+    expect(CHASE.arm[2]).toBeLessThan(8);
+  });
+
+  it('backs off after a slam and brings the line of sight up out of the dive, then comes back in', () => {
+    const world = open();
+    const c = newChase();
+    const sweep = (a: Vec3, b: Vec3, r: number) => world.sweep(a, b, r);
+    const pilot = { pos: [0, 0, 0.78] as Vec3, vel: [0, 0, 0] as Vec3 };
+    // she dived looking almost straight down
+    const look = { yaw: 0, pitch: -1.36 };
+    for (let k = 0; k < 60; k++) stepChase(c, pilot, look, DT, sweep);
+    slamView(c);
+    let view = stepChase(c, pilot, look, DT, sweep);
+    for (let k = 0; k < 30; k++) {
+      slamLook(c, look, DT);
+      view = stepChase(c, pilot, look, DT, sweep);
+    }
+    // half a second on: the camera is out at the slam's arm, behind and above her, looking down at her and not from overhead
+    expect(look.pitch).toBeCloseTo(CHASE.slam.pitch, 6);
+    expect(view.distance).toBeGreaterThan(CHASE.slam.arm - 0.5);
+    expect(view.eye[2]).toBeGreaterThan(4);
+    expect(view.eye[0]).toBeLessThan(-5);
+    // the mouse still turns it: looking down again after that moment is the player's to do
+    look.pitch = -1.2;
+    for (let k = 0; k < 20; k++) slamLook(c, look, DT);
+    expect(look.pitch).toBe(-1.2);
+    // a look already level is left alone by a slam
+    const level = { yaw: 0, pitch: -0.2 };
+    slamView(c);
+    slamLook(c, level, DT);
+    expect(level.pitch).toBe(-0.2);
+    // and when its time is up the camera comes back in
+    for (let k = 0; k < 240; k++) view = stepChase(c, pilot, level, DT, sweep);
+    expect(view.distance).toBeLessThan(CHASE.arm[0] + 1.5);
   });
 
   it('falls behind when she leaps forward, and comes back', () => {

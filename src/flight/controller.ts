@@ -10,11 +10,12 @@
 //   ram     into a building faster than RAM.speed: a tube is punched along her path and she is slowed
 //   slam    into the ground from above faster than SLAM.speed: the ground shock, and she lands hard
 //   fall    X cuts the thrust and she drops; a thrust key relights it
+//   rubble  loose pieces in the air and falling blocks: she knocks them aside and they knock her
 //
 // Units and axes are the world's: metres, seconds, z up. Angles: yaw turns about z from +x
 // towards +y, pitch lifts the line of sight.
 
-import type { DamageReport, SweepHit, Vec3 } from '../world/api.ts';
+import type { DamageReport, ShoveReport, SweepHit, Vec3 } from '../world/api.ts';
 
 /** What the controller needs of the world (the World in api.ts fits as it is). */
 export interface WorldPort {
@@ -22,6 +23,7 @@ export interface WorldPort {
   tube(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
   groundShock(at: Vec3, radius: number, power?: number): DamageReport;
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
+  shove(from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport;
 }
 
 export const FLIGHT = {
@@ -34,8 +36,19 @@ export const FLIGHT = {
   hoverAccel: 60,
   cruiseAccel: 42,
   brake: 75,
-  /** rad/s the heading swings towards the line of sight at cruise, and during the dash. */
-  turnRate: 2.8,
+  /**
+   * Turning, with W held. `grip` is the m/s2 she can push across the way she is going: at cruise
+   * it swings her heading at 2.8 rad/s, and an easy turn costs her no speed. A hard turn does:
+   * with the line of sight more than `corner[0]` radians off her heading she asks for less speed,
+   * down to `cornerLow` of it at `corner[1]` and beyond, and sheds what she has at up to `flare`
+   * m/s2. Slower, the same grip swings her faster, so she comes round in a few metres and then has
+   * to win her speed back at `cruiseAccel`. A wide turn is fast and a tight one is slow.
+   */
+  grip: 252,
+  flare: 400,
+  corner: [0.26, 1.22],
+  cornerLow: 0.15,
+  /** rad/s the dash's heading swings towards the line of sight. */
   boostTurnRate: 0.6,
   /** She leaves the ground at this speed, and will not take off for this long after landing (a slam, a set-down). */
   takeoff: 9,
@@ -60,6 +73,12 @@ export const BOOST = {
   /** The pressure wave: its reach to each side of the path, and the length of each stretch of path it is sent along. */
   waveRadius: 32,
   waveEvery: 15,
+  /**
+   * Metres ahead of her the wave is sent. She is just under the speed of sound, so the pressure
+   * she pushes runs on in front: glass breaks as she comes up to it, in the player's view, not
+   * behind her back. (Sent from where she is, it broke 12 to 17 m behind her.)
+   */
+  waveLead: 28,
 };
 
 export const RAM = {
@@ -77,6 +96,21 @@ export const RAM = {
   lossPerPane: 0.5,
   /** The speed a ram never takes her below. */
   floor: 22,
+};
+
+export const RUBBLE = {
+  /** How far past her capsule she reaches loose rubble in the air (m): her arms and legs. */
+  reach: 0.35,
+  /** Tonnes she counts as when rubble takes momentum off her: herself, and the thrust behind her. */
+  mass: 12,
+  /**
+   * The speed rubble never takes her below, the way she was going: a little over the ram's
+   * threshold. Slower than that, a building full of loose rubble that she flew into through a
+   * hole would hold her: she could no longer punch her way out through its far wall.
+   */
+  floor: 36,
+  /** A knock of less than this (m/s) is not told to the page. */
+  felt: 1.5,
 };
 
 export const SLAM = {
@@ -142,6 +176,8 @@ export type FlightEvent =
   | { type: 'wave'; glass: number }
   | { type: 'ram'; at: Vec3; speed: number; pieces: number; glass: number; building: number }
   | { type: 'bump'; speed: number }
+  /** Rubble in the air: `pieces` of it knocked aside, and what that did to her speed (m/s). */
+  | { type: 'rubble'; pieces: number; speed: number }
   | { type: 'slam'; at: Vec3; speed: number; radius: number }
   | { type: 'land'; speed: number };
 
@@ -237,6 +273,9 @@ export function targetVelocity(input: FlightInput): Vec3 {
   return l > limit ? scale(t, limit / l) : t;
 }
 
+/** The share of the speed asked for that she goes for when it lies `off` radians from the way she is going: all of it in an easy turn, little of it in a turn back. */
+export const cornerSpeed = (off: number): number => 1 - (1 - FLIGHT.cornerLow) * smoothstep(FLIGHT.corner[0], FLIGHT.corner[1], off);
+
 /** One step of thrust: the velocity `v` on its way to `target`. */
 export function steer(v: Vec3, target: Vec3, dt: number): Vec3 {
   const speed = length(v);
@@ -244,13 +283,21 @@ export function steer(v: Vec3, target: Vec3, dt: number): Vec3 {
   const slow = FLIGHT.hoverSpeed + 0.5;
   // hovering: straight to what is asked, any way
   if (speed <= slow && want <= slow) return moveTowards(v, target, FLIGHT.hoverAccel * dt);
-  // nothing asked, or what is asked is behind her: brake in a straight line
-  if (want < 1e-3 || dot(v, target) <= 0) return moveTowards(v, target, (speed < 1 ? FLIGHT.hoverAccel : FLIGHT.brake) * dt);
-  // cruising: the heading swings to what is asked, the speed climbs or falls to it
-  const dir = turnTowards(scale(v, 1 / speed), scale(target, 1 / want), FLIGHT.turnRate * dt);
-  const gain = speed < FLIGHT.hoverSpeed ? FLIGHT.hoverAccel : FLIGHT.cruiseAccel;
-  const next = want > speed ? Math.min(want, speed + gain * dt) : Math.max(want, speed - FLIGHT.brake * dt);
-  return scale(dir, next);
+  // no forward thrust asked (the keys let go, or S, or sideways only): brake in a straight line
+  if (want <= slow) return moveTowards(v, target, (speed < 1 ? FLIGHT.hoverAccel : FLIGHT.brake) * dt);
+  if (speed < 1e-3) return moveTowards(v, target, FLIGHT.hoverAccel * dt);
+  // cruising: her velocity goes for what is asked (less of it the harder the turn), pushed across
+  // her motion as hard as the thrusters grip and against it as hard as she can flare; speed itself
+  // is won only at the thrust's own rate
+  const goal = scale(target, cornerSpeed(Math.acos(Math.max(-1, Math.min(1, dot(v, target) / (speed * want))))));
+  const d = sub(goal, v);
+  const along = dot(d, v) / speed;
+  const across = length(sub(d, scale(v, along / speed)));
+  const need = Math.hypot(along / (along < 0 ? FLIGHT.flare : FLIGHT.grip), across / FLIGHT.grip);
+  const next = add(v, scale(d, need > dt ? dt / need : 1));
+  const most = speed + (speed < FLIGHT.hoverSpeed ? FLIGHT.hoverAccel : FLIGHT.cruiseAccel) * dt;
+  const l = length(next);
+  return l > most ? scale(next, most / l) : next;
 }
 
 /**
@@ -264,6 +311,20 @@ export function rams(kind: SweepHit['kind'], into: number, committed = false): b
 
 /** Her speed after a punch that knocked out `pieces` pieces and `panes` panes. */
 export const speedAfterRam = (speed: number, pieces: number, panes = 0): number => Math.min(speed, Math.max(RAM.floor, speed - RAM.loss - RAM.lossPerPiece * pieces - RAM.lossPerPane * panes));
+
+/**
+ * Her velocity after rubble has taken `impulse` (tonne-metres a second) off her. It slows her
+ * the way she was going, to no less than RUBBLE.floor if she was faster than that, and knocks
+ * her whichever way the rubble was going, without limit: a slab coming down on her takes her with it.
+ */
+export function knocked(v: Vec3, impulse: Vec3): Vec3 {
+  const speed = length(v);
+  const next = sub(v, scale(impulse, 1 / RUBBLE.mass));
+  if (speed < RUBBLE.floor) return next;
+  const dir = scale(v, 1 / speed);
+  const along = dot(next, dir);
+  return along >= RUBBLE.floor ? next : add(next, scale(dir, RUBBLE.floor - along));
+}
 
 /** Is a touch on the ground at `into` m/s downwards a slam? */
 export const slams = (kind: SweepHit['kind'], into: number): boolean => kind === 'ground' && into >= SLAM.speed;
@@ -452,13 +513,28 @@ export function stepFlight(s: FlightState, input: FlightInput, dt: number, world
     }
   }
 
+  const from: Vec3 = [s.pos[0], s.pos[1], s.pos[2]];
   advance(s, input, dt, world, events);
+
+  // rubble in the air along the way she went: knocked aside, and it knocks her
+  const met = world.shove(from, s.pos, FLIGHT.radius + RUBBLE.reach, s.vel);
+  if (met.pieces > 0) {
+    const before = length(s.vel);
+    // (on the ground she is braced: it goes round her)
+    if ((s.mode as Mode) !== 'landed') {
+      s.vel = knocked(s.vel, met.impulse);
+      if (b.phase === 'dash' && before > 1) b.scale *= Math.min(1, length(s.vel) / before);
+    }
+    const felt = length(met.impulse) / RUBBLE.mass;
+    if (felt >= RUBBLE.felt) events.push({ type: 'rubble', pieces: met.pieces, speed: felt });
+  }
 
   if (wasDash || b.phase === 'dash') {
     const over = ended || s.mode !== 'flying';
-    // the pressure wave: as she comes to the end of the stretch it was last sent along, it is sent
-    // along the next (the world times each pane from the call: the source is at the stretch's start now)
-    if (!over && dot(sub(b.mark, s.pos), b.dir) <= 0) {
+    // the pressure wave: sent a stretch at a time along the way she is going, each stretch as its
+    // start comes within BOOST.waveLead of her (the world times each pane from the call, as if the
+    // source were at the stretch's start now)
+    for (let k = 0; k < 4 && !over && dot(sub(b.mark, s.pos), b.dir) <= BOOST.waveLead; k++) {
       const next = add(b.mark, scale(b.dir, BOOST.waveEvery));
       const report = world.pressureWave(b.mark, next, BOOST.waveRadius, Math.max(FLIGHT.cruiseSpeed, length(s.vel)));
       events.push({ type: 'wave', glass: report.glass });
