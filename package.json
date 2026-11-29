@@ -15,7 +15,10 @@
     "play": "node tools/play.mjs",
     "fly:film": "node tools/fly.mjs film",
     "fly:time": "node tools/fly.mjs time",
-    "fly:plan": "node tools/fly.mjs plan"
+    "fly:plan": "node tools/fly.mjs plan",
+    "foot:film": "node tools/fly.mjs film --route foot",
+    "foot:time": "node tools/fly.mjs time --route foot",
+    "foot:plan": "node tools/fly.mjs plan --route foot"
   },
   "dependencies": {
     "three": "0.187.0",

@@ -15,6 +15,7 @@ A browser game. You fly a cyborg through a purpose-built test city and break it,
 - Browser, played from a link: three.js on WebGPU with the `three-avbd` GPU rigid-body solver. The city is generated in code.
 - Setting: a mid-rise test city in the desert, 6 to 20 storeys, every structure a numbered test article.
 - Camera: third person, the cyborg always in frame.
+- She starts on foot (run, sprint, a charged jump); Space in the air lights the thrusters, and that is the only way into flight.
 - Lead with the body: flight, a ram through a building, a dive slam, a supersonic boost that blows out windows. Ranged powers come after.
 - First playable: keyboard and mouse. Touch comes next.
 
@@ -42,10 +43,12 @@ The commands, from the repo root (`README.md` says what each writes and how to r
 | `npm run time` | The worst case (a 20-storey tower brought down at mid-height onto the rubble of an earlier collapse), free-running, into `captures/timings.json`. `-- --windowed` for a real window. It refuses any adapter but the NVIDIA one, and a run in which the solver stopped itself. |
 | `node tools/stills.mjs --name x --query "scene=midblast&dust=0" --at 2,6,12` | Stills at chosen times from any view, for looking at one thing closely. |
 | `npx vitest run tests/structure.test.ts` | One test file: the pure logic needs no GPU. |
-| `npm run dev`, then http://127.0.0.1:5340/fly.html | The test flight, by hand: click to take the mouse, W A S D, Space, C, Shift to boost, click to blast, hold F for the eye beams, R resets. |
+| `npm run dev`, then http://127.0.0.1:5340/fly.html | The test flight, by hand: click to take the mouse. On foot W A S D, Shift sprints, Alt walks, Space jumps (hold to charge); Space in the air lights the thrusters, then W A S D, Space, C, Shift to boost. Click to blast, hold F for the eye beams, R resets. |
 | `npm run fly:film` | The test flight along a fixed route (`tools/fly-route.mjs`) by real key, mouse and click events in a real window, fixed steps: `captures/fly.mp4`, `fly.sheet.jpg` and a closer sheet each of the boost, the turn, the slam, the beams, the ram and the rubble. Look at the sheets. |
 | `npm run fly:time` | The same route free-running, nothing captured, into `captures/fly-timings.json`. |
 | `npm run fly:plan` | Where the route goes, with no browser and no GPU. Run it after changing the route or the flight's numbers, before filming. |
+| `npm run foot:film`, `foot:time`, `foot:plan` | The same three for the route on foot (walk, run, sprint through a building, a charged leap, a roof, a fall): `captures/foot.mp4` and its sheets; timings in the `foot-windowed` set. |
+| `node tools/fly.mjs alt` | The walk key with real key presses, pointer locked and not. It takes the keyboard focus for about six seconds and presses nothing unless the test page is the window in front. |
 
 The tools serve the page themselves on ports 5341 to 5344 (the flight tools on 5350 to 5353) and write every process ID they start to `captures/pids.log`. The flight tools wait while another Edge with a debugging port is running.
 
