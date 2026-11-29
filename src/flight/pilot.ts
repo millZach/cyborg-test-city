@@ -1,10 +1,10 @@
-// The pilot as she is drawn: the character model, its four clips mixed by what the controller
-// says she is doing, the body pitching and rolling with her velocity, and her thrusters: a jet
+// The pilot as she is drawn: the character model, its clips mixed by what the controller
+// says she is doing (in the air, and on foot: standing, walking, running, crouched for a jump), the body pitching and rolling with her velocity, and her thrusters: a jet
 // of flame out of each boot, white at the nozzle and orange at the tip, longer the harder they
 // burn, and two small lights on her back.
 //
-// The model will be replaced. Everything that depends on it is in MODEL: one file, four clip
-// names, and the bone names the code reaches for. The file's axes are glTF's: y up, the
+// The model will be replaced. Everything that depends on it is in MODEL: one file, the clip
+// names, how fast each cycle of steps walks, and the bone names the code reaches for. The file's axes are glTF's: y up, the
 // character facing +z, her left hand towards +x.
 
 import { abs, dot, mix, normalView, positionGeometry, positionViewDirection, pow, sin, uniform, vec3 } from 'three/tsl';
@@ -12,12 +12,28 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import * as THREE from 'three/webgpu';
 import type { Vec3 } from '../world/api.ts';
-import { animationFor, type Clip, FLIGHT, type FlightState } from './controller.ts';
+import { animationFor, type Clip, FLIGHT, type FlightState, FOOT } from './controller.ts';
 
 export const MODEL = {
   /** Under the site's base path (public/character/pilot.glb). It is meshopt-compressed with WebP textures. */
   file: 'character/pilot.glb',
-  clips: ['Floating', 'Flying', 'Hard Landing', 'Falling To Landing'] as const satisfies readonly Clip[],
+  clips: ['Floating', 'Flying', 'Hard Landing', 'Idle', 'Walking', 'Running', 'Sprint', 'Jump', 'Falling'] as const satisfies readonly Clip[],
+  /** The clips an older file does not have: `Floating` stands in for them, so the game still starts. */
+  optional: ['Idle', 'Walking', 'Running', 'Sprint', 'Jump', 'Falling'] as readonly Clip[],
+  /**
+   * The cycles of steps: the speed (m/s) each walks at when played as made, measured from how fast
+   * a foot on the ground goes back under her. Each is one left step and one right, and all start
+   * with the left foot furthest forward, so they can be mixed in step.
+   */
+  gaits: [['Walking', 1.54], ['Running', 5.13], ['Sprint', 5.09]] as const,
+  /** Above this speed (m/s) `Running` gives way to `Sprint`, wholly by the second. */
+  sprintFrom: [7, 13],
+  /** A cycle is played no faster than this: past it (the sprint) her feet slide, and the jets carry her. */
+  fastest: 1.6,
+  /** Seconds into `Jump` at which she is lowest: the crouch she holds while a jump is charged. */
+  crouchAt: 10 / 30,
+  /** Metres the clips' floor is above the file's (her toe joints come that much lower in them than at rest). */
+  floor: -0.03,
   bones: {
     hips: 'Hips',
     chest: 'Spine',
@@ -119,6 +135,8 @@ export class Pilot {
   private bank = 0;
   private glow = 0;
   private last = '';
+  /** Where she is in a cycle of steps, 0 to 1, shared by the gaits. */
+  private phase = 0;
   private started = false;
   private t = 0;
 
@@ -169,18 +187,24 @@ export class Pilot {
     // --- the clips, all running, mixed by weight
     this.mixer = new THREE.AnimationMixer(model);
     for (const name of MODEL.clips) {
-      const clip = clips.find((c) => c.name === name);
+      let clip = clips.find((c) => c.name === name);
+      if (!clip && MODEL.optional.includes(name)) {
+        console.warn(`the character model has no clip called ${name}: Floating stands in`);
+        clip = clips.find((c) => c.name === 'Floating')?.clone();
+      }
       if (!clip) throw new Error(`the character model has no clip called ${name}`);
       // (the file's first key is a frame in: start every clip at zero)
       const first = Math.min(...clip.tracks.map((t) => t.times[0]));
       if (first > 0) for (const t of clip.tracks) t.shift(-first);
       clip.resetDuration();
       const action = this.mixer.clipAction(clip);
-      const landing = name === 'Hard Landing' || name === 'Falling To Landing';
-      if (landing) {
+      if (name === 'Hard Landing') {
         action.setLoop(THREE.LoopOnce, 1);
         action.clampWhenFinished = true;
       }
+      // (the cycles of steps and the crouch are not run by the clock: their time is set, each frame)
+      if (name === 'Jump' || MODEL.gaits.some((g) => g[0] === name)) action.timeScale = 0;
+      if (name === 'Jump') action.time = MODEL.crouchAt;
       action.play();
       action.weight = 0;
       this.actions.set(name, action);
@@ -297,21 +321,44 @@ export class Pilot {
     this.t += dt;
     const choice = animationFor(s);
 
-    // --- the clips: weights ease to what is asked; a landing clip is held or started when asked
+    // --- the clips: weights ease to what is asked; the landing clip is held or started when asked
     const key = `${choice.set}:${choice.play}`;
     if (key !== this.last) {
       this.last = key;
-      if (choice.set !== 'flight') {
+      if (choice.set === 'Hard Landing') {
         const a = this.actions.get(choice.set)!;
         a.reset();
-        a.time = choice.play === 'end' ? a.getClip().duration : 0;
+        a.time = 0;
         a.paused = choice.play !== 'run';
       }
     }
-    const k = this.started ? ease(14, dt) : 1;
+    const share = new Map<Clip, number>(MODEL.clips.map((name) => [name, 0]));
+    if (choice.set === 'flight') {
+      share.set('Flying', choice.fly);
+      share.set('Floating', 1 - choice.fly);
+    } else if (choice.set === 'air') share.set('Falling', 1);
+    else if (choice.set === 'Hard Landing') share.set('Hard Landing', 1);
+    else {
+      // on foot: standing, the gaits mixed by how fast she goes, and the crouch over them
+      const gait = gaitMix(choice.speed);
+      const up = 1 - 0.9 * choice.crouch;
+      share.set('Idle', gait.idle * up);
+      share.set('Walking', gait.walk * up);
+      share.set('Running', gait.run * up);
+      share.set('Sprint', gait.sprint * up);
+      share.set('Jump', 0.9 * choice.crouch);
+      // her feet keep step with the ground: the cycle turns as fast as her speed asks, up to a limit
+      this.phase = (this.phase + gait.rate * dt) % 1;
+    }
+    for (const [name] of MODEL.gaits) {
+      const a = this.actions.get(name)!;
+      a.time = this.phase * a.getClip().duration;
+    }
+    this.actions.get('Jump')!.time = MODEL.crouchAt;
+    // (a jump leaves the ground at once, and a landing is on its feet at once: the mix moves faster then)
+    const k = this.started ? ease(choice.set === 'air' || choice.set === 'foot' ? 22 : 14, dt) : 1;
     for (const name of MODEL.clips) {
-      const want = choice.set === 'flight' ? (name === 'Flying' ? choice.fly : name === 'Floating' ? 1 - choice.fly : 0) : name === choice.set ? 1 : 0;
-      const w = this.weights.get(name)! + (want - this.weights.get(name)!) * k;
+      const w = this.weights.get(name)! + (share.get(name)! - this.weights.get(name)!) * k;
       this.weights.set(name, w);
       this.actions.get(name)!.weight = w;
     }
@@ -322,12 +369,17 @@ export class Pilot {
     const vel = new THREE.Vector3(...s.vel);
     const speed = vel.length();
     const prone = s.mode === 'flying' && !s.brace ? choice.fly : 0;
-    if (s.mode !== 'landed') {
-      const turn = Math.atan2(Math.sin(lookYaw - this.yaw), Math.cos(lookYaw - this.yaw));
-      this.yaw += Math.max(-10 * dt, Math.min(10 * dt, turn));
-    }
+    // (in the air she faces where the camera looks; on foot, the way she is going)
+    const toward = s.mode === 'landed' ? s.facing : lookYaw;
+    const turn = Math.atan2(Math.sin(toward - this.yaw), Math.cos(toward - this.yaw));
+    const most = (s.mode === 'landed' ? 30 : 10) * dt;
+    this.yaw += this.started ? Math.max(-most, Math.min(most, turn)) : turn;
     const facing = new THREE.Vector3(Math.cos(this.yaw), Math.sin(this.yaw), 0);
-    const lean = s.mode === 'flying' ? new THREE.Vector3(vel.x, vel.y, 0).multiplyScalar(0.36 / FLIGHT.hoverSpeed).clampLength(0, 0.45) : new THREE.Vector3();
+    // (she leans the way she moves: hovering, and a little into the sprint)
+    const lean =
+      s.mode === 'flying' ? new THREE.Vector3(vel.x, vel.y, 0).multiplyScalar(0.36 / FLIGHT.hoverSpeed).clampLength(0, 0.45)
+      : s.mode === 'landed' ? new THREE.Vector3(vel.x, vel.y, 0).multiplyScalar(0.3 / FOOT.sprintSpeed)
+      : new THREE.Vector3();
     const upright = frame(facing, UP.clone().add(lean));
     const forward = speed > 1 ? vel.clone().divideScalar(speed) : facing;
     const side = forward.clone().cross(UP);
@@ -349,11 +401,12 @@ export class Pilot {
     this.rig.updateMatrixWorld(true);
     const local = (b: THREE.Object3D) => this.model.worldToLocal(b.getWorldPosition(new THREE.Vector3()));
     const target = new THREE.Vector3();
-    if (s.mode === 'landed') {
+    if (choice.set === 'foot') target.set(0, -(FLIGHT.radius + FLIGHT.skin) - MODEL.floor, 0);
+    else if (s.mode === 'landed') {
       const sole = Math.min(...this.ankles.map((b) => local(b).y - this.ankleHeight), ...this.toes.map((b) => local(b).y - this.toeHeight));
       target.set(0, -(FLIGHT.radius + FLIGHT.skin) - sole, 0);
     } else target.copy(local(this.hips)).negate();
-    if (this.started) this.offset.lerp(target, ease(12, dt));
+    if (this.started) this.offset.lerp(target, ease(choice.set === 'foot' || choice.set === 'air' ? 20 : 12, dt));
     else this.offset.copy(target);
     this.model.position.copy(this.offset);
 
@@ -390,6 +443,24 @@ export class Pilot {
     this.started = true;
   }
 }
+
+/**
+ * On foot at `speed` m/s: the share of standing and of each gait in the mix, and how fast the
+ * shared cycle of steps turns (cycles a second) for her feet to keep step with the ground.
+ */
+export function gaitMix(speed: number): { idle: number; walk: number; run: number; sprint: number; rate: number } {
+  const [[, walkAt], [, runAt], [, sprintAt]] = MODEL.gaits;
+  const share = (a: number, b: number) => Math.max(0, Math.min(1, (speed - a) / (b - a)));
+  const sprint = share(MODEL.sprintFrom[0], MODEL.sprintFrom[1]);
+  const moving = share(0, walkAt);
+  const running = share(walkAt, runAt);
+  const mix = { idle: 1 - moving, walk: moving * (1 - running), run: moving * running * (1 - sprint), sprint: moving * running * sprint };
+  // each gait would turn at its own rate for this speed; the mix turns at their mean
+  const rate = (name: 'Walking' | 'Running' | 'Sprint', at: number) => Math.min(MODEL.fastest, speed / at) / CYCLE[name];
+  return { ...mix, rate: speed < 0.05 ? 0 : (mix.walk * rate('Walking', walkAt) + mix.run * rate('Running', runAt) + mix.sprint * rate('Sprint', sprintAt)) / Math.max(1e-6, mix.walk + mix.run + mix.sprint) };
+}
+/** Seconds one cycle of each gait lasts, as made. */
+const CYCLE = { Walking: 31 / 30, Running: 19 / 30, Sprint: 16 / 30 };
 
 /** The turn that takes the model's axes (left +x, up +y, forward +z) to `forward` and, as nearly as it can, `up`. */
 function frame(forward: THREE.Vector3, up: THREE.Vector3): THREE.Quaternion {

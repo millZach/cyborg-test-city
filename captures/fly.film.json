@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-29T00:59:14.758Z",
+  "when": "2026-11-29T03:04:10.007Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -14,9 +14,9 @@
   "end": {
     "time": 24,
     "pos": [
-      64.09,
-      3.44,
-      38.09
+      63.4,
+      5.43,
+      36.24
     ],
     "vel": [
       0,
@@ -27,6 +27,8 @@
     "mode": "flying",
     "landing": "none",
     "brace": false,
+    "facing": -4.59,
+    "jumpCharge": -1,
     "boost": {
       "phase": "ready",
       "charge": 1
@@ -37,9 +39,9 @@
     },
     "camera": {
       "eye": [
-        64.66,
-        -1.05,
-        41.01
+        63.97,
+        0.94,
+        39.16
       ],
       "distance": 5.39,
       "fov": 56
@@ -51,14 +53,14 @@
       "bodies": 12363,
       "panes": 3892,
       "fixed": 10213,
-      "loose": 1222,
-      "frozen": 260,
-      "carried": 499,
-      "gone": 169,
+      "loose": 1347,
+      "frozen": 266,
+      "carried": 317,
+      "gone": 220,
       "looseCap": 3000,
-      "peakLoose": 1222,
-      "glassBroken": 1928,
-      "damage": 10165813,
+      "peakLoose": 1347,
+      "glassBroken": 1872,
+      "damage": 10307802,
       "value": 39099952,
       "buildingsDown": 0,
       "blocks": 1,
@@ -66,36 +68,38 @@
     },
     "tally": {
       "takeoffs": 2,
-      "rams": 2,
-      "ramPieces": 3,
+      "jumps": 2,
+      "rams": 1,
+      "ramPieces": 2,
       "slams": 1,
       "landings": 0,
       "boosts": 1,
-      "waveGlass": 4769,
+      "waveGlass": 4550,
       "blasts": 3,
       "bumps": 0,
-      "rubble": 50,
+      "rubble": 58,
       "cars": 5,
-      "cut": 12,
+      "cut": 23,
       "buildingsDown": [],
       "log": [
-        "0.42 takeoff",
+        "0.48 hop",
+        "0.62 thrusters lit",
         "1.62 boost windup",
         "1.83 boost dash",
         "3.33 boost end",
-        "11.63 slam at 55 m/s, shock radius 10.5 m",
-        "11.82 a car goes up",
-        "11.82 a car goes up",
-        "11.85 a car goes up",
-        "11.85 a car goes up",
-        "11.87 a car goes up",
-        "13.32 takeoff",
-        "15.62 blast at 51,48,31: 123 pieces, 109 panes",
-        "15.98 blast at 49,63,37: 136 pieces, 85 panes",
-        "17.88 rubble: 2 pieces knocked aside, 15 m/s off her",
-        "18.28 ram at 41 m/s into building 27",
-        "20.77 rubble: 1 pieces knocked aside, 2 m/s off her",
-        "20.85 ram at 67 m/s into building 27"
+        "11.58 slam at 53 m/s, shock radius 10.2 m",
+        "11.75 a car goes up",
+        "11.75 a car goes up",
+        "11.80 a car goes up",
+        "11.80 a car goes up",
+        "11.80 a car goes up",
+        "13.28 hop",
+        "13.42 thrusters lit",
+        "15.62 blast at 51,48,31: 125 pieces, 101 panes",
+        "15.98 blast at 49,62,37: 137 pieces, 83 panes",
+        "17.87 rubble: 1 pieces knocked aside, 9 m/s off her",
+        "18.22 ram at 41 m/s into building 27",
+        "20.92 rubble: 3 pieces knocked aside, 11 m/s off her"
       ]
     },
     "errors": [],

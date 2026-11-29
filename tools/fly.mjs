@@ -11,6 +11,9 @@
 //   node tools/fly.mjs plan     no browser and no GPU: where the route takes her through a stand-in for the district
 //                               (what she hits, where she slams, what the blasts land on). For changing the route.
 //   node tools/fly.mjs look --at 3,8.5,12     stills of the route at those seconds into captures/stills/fly-*.jpg (headless)
+//   node tools/fly.mjs alt      the walk key as a player has it: takes the keyboard focus for about six seconds and presses the
+//                               real Alt key with W, A, S and D, pointer unlocked and locked, to check that it only walks her
+//                               (Alt with a letter is a browser shortcut, and Alt alone opens the browser's menu)
 //   node tools/fly.mjs lock     the page as a player has it: takes the keyboard focus and the real mouse pointer for about
 //                               three seconds to check that a click locks the pointer and the locked mouse turns her view
 //
@@ -23,7 +26,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { args, CAPTURES, flag, launch, logPid, needGpu, needMemory, serve } from './browser.mjs';
-import { BEATS, FPS, frames, ROUTE, SECONDS, SENSITIVITY, STEPS } from './fly-route.mjs';
+import { BEATS as FLY_BEATS, FOOT_BEATS, FOOT_ROUTE, FOOT_SECONDS, FPS, frames, ROUTE, SECONDS as FLY_SECONDS, SENSITIVITY, STEPS } from './fly-route.mjs';
 
 const mode = args[0];
 /**
@@ -34,8 +37,13 @@ const mode = args[0];
 const PLAYED = `lock=0&sens=${SENSITIVITY}&hand=marked`;
 /** The mark: Alt and Meta held, as the DevTools protocol numbers them. */
 const MARK = 1 | 4;
-/** `--route file.json`: another list of actions in place of the filmed route (for trying things). */
-const route = flag('route', '') ? JSON.parse(readFileSync(flag('route'), 'utf8')) : ROUTE;
+/** `--route foot`: the route on foot in place of the flight. `--route file.json`: another list of actions (for trying things). */
+const FOOT = flag('route', '') === 'foot';
+const route = FOOT ? FOOT_ROUTE : flag('route', '') ? JSON.parse(readFileSync(flag('route'), 'utf8')) : ROUTE;
+const BEATS = FOOT ? FOOT_BEATS : FLY_BEATS;
+const SECONDS = FOOT ? FOOT_SECONDS : FLY_SECONDS;
+/** What a run's files are called, and the set its timings are kept under. */
+const NAME = flag('name', FOOT ? 'foot' : 'fly');
 
 /** The frames of the route, having checked that the mouse stays inside a window `width` by `height` from its middle. */
 function routeFrames(seconds, width, height) {
@@ -68,7 +76,7 @@ async function gpuTurn(minutes = 20) {
 }
 
 // --- real input, as the DevTools protocol sends it: the same events a keyboard and a mouse make
-const KEYS = { KeyW: ['w', 87], KeyA: ['a', 65], KeyS: ['s', 83], KeyD: ['d', 68], KeyC: ['c', 67], KeyX: ['x', 88], KeyF: ['f', 70], KeyR: ['r', 82], KeyH: ['h', 72], Space: [' ', 32], ShiftLeft: ['Shift', 16], ControlLeft: ['Control', 17] };
+const KEYS = { KeyW: ['w', 87], KeyA: ['a', 65], KeyS: ['s', 83], KeyD: ['d', 68], KeyC: ['c', 67], KeyX: ['x', 88], KeyF: ['f', 70], AltLeft: ['Alt', 18], KeyR: ['r', 82], KeyH: ['h', 72], Space: [' ', 32], ShiftLeft: ['Shift', 16], ControlLeft: ['Control', 17] };
 function hands(page, width, height) {
   const mouse = { x: Math.round(width / 2), y: Math.round(height / 2), sent: [0, 0] };
   return {
@@ -122,7 +130,7 @@ async function lookCheck(page, hand, before) {
   return { ok: off < 0.01, text: `look yaw ${after.yaw.toFixed(3)} against ${yaw.toFixed(3)} from the ${hand.mouse.sent[0]} px sent (${off < 0.01 ? 'as sent' : 'NOT what was sent: something else moved the mouse, or movement was lost'})` };
 }
 
-const summary = (s) => `at ${s.pos.map((v) => v.toFixed(0)).join(',')}  ${s.speed.toFixed(0)} m/s  ${s.mode}  damage $${Math.round(s.stats.damage).toLocaleString('en-US')}  glass ${s.stats.glassBroken}  loose ${s.stats.loose}  blocks ${s.stats.blocks}  down ${s.stats.buildingsDown}  rams ${s.tally.rams} slams ${s.tally.slams} boosts ${s.tally.boosts} blasts ${s.tally.blasts} rubble ${s.tally.rubble} cars ${s.tally.cars} cut ${s.tally.cut}`;
+const summary = (s) => `at ${s.pos.map((v) => v.toFixed(0)).join(',')}  ${s.speed.toFixed(0)} m/s  ${s.mode}  damage $${Math.round(s.stats.damage).toLocaleString('en-US')}  glass ${s.stats.glassBroken}  loose ${s.stats.loose}  blocks ${s.stats.blocks}  down ${s.stats.buildingsDown}  rams ${s.tally.rams} slams ${s.tally.slams} jumps ${s.tally.jumps} boosts ${s.tally.boosts} blasts ${s.tally.blasts} rubble ${s.tally.rubble} cars ${s.tally.cars} cut ${s.tally.cut}`;
 
 /** A contact sheet of `clip`: `count` frames, `across` to a row, from frame `first`, every `every` frames. */
 function sheetOf(clip, sheet, first, every, count, across = 4) {
@@ -141,7 +149,7 @@ async function plan() {
   const world = StandIn.ofDistrict(Number(flag('seed', 7)));
   const d = world.district;
   const from = startOf(d);
-  const s = startOnGround(from.x, from.y);
+  const s = startOnGround(from.x, from.y, from.yaw);
   const look = { yaw: from.yaw, pitch: from.pitch };
   const chase = newChase();
   const held = new Set();
@@ -158,6 +166,7 @@ async function plan() {
         if (e.type === 'ram') console.log(`${where()}   RAM ${number(e.building)} at ${e.speed.toFixed(0)} m/s: ${e.pieces} pieces, ${e.glass} panes`);
         else if (e.type === 'slam') slamView(chase), console.log(`${where()}   SLAM at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)}`);
         else if (e.type === 'wave') continue;
+        else if (e.type === 'jump') console.log(`${where()}   JUMP ${e.height.toFixed(1)} m (charged ${(e.charge * 100).toFixed(0)}%)`);
         else console.log(`${where()}   ${e.type}${e.phase ? ' ' + e.phase : ''}${e.speed ? ' ' + e.speed.toFixed(0) + ' m/s' : ''}`);
       }
       if (f.click && i === 0) {
@@ -165,7 +174,7 @@ async function plan() {
         console.log(`${where()}   BLAST ${target ? `at ${target.at.map((v) => v.toFixed(0)).join(',')} in ${target.hit.kind === 'ground' ? 'the ground' : number(target.hit.building)}, ${target.hit.distance.toFixed(0)} m off` : 'into the sky'}`);
       }
       slamLook(chase, look, 1 / 60);
-      view = stepChase(chase, s, look, 1 / 60, (a, b, r) => world.sweep(a, b, r), s.boost.phase !== 'ready');
+      view = stepChase(chase, s, look, 1 / 60, (a, b, r) => world.sweep(a, b, r), s.boost.phase !== 'ready', s.mode === 'landed');
       closest = Math.min(closest, view.distance);
     }
     if ((k + 1) % Math.round(every * FPS) === 0) console.log(`${where()}   camera ${view.distance.toFixed(1)} m back, fov ${view.fov.toFixed(0)}`);
@@ -188,9 +197,9 @@ function sheets(clip, name, seconds, log) {
   };
   const beat = (pattern) => BEATS.find((b) => pattern.test(b[1]))?.[0] ?? null;
   // [sheet, the second it starts at, frames of the clip between its pictures]
-  const close = [
-    ['boost', logged('boost dash'), 2], ['turn', beat(/turn round in/), 2], ['slam', logged('slam '), 3], ['beam', beat(/beams across/), 3], ['ram', logged('ram '), 2], ['rubble', beat(/back through/), 3],
-  ];
+  const close = FOOT
+    ? [...BEATS.filter((b) => b[2]).map((b) => [b[2], b[0], 3]), ['slam', logged('slam '), 3]]
+    : [['boost', logged('boost dash'), 2], ['turn', beat(/turn round in/), 2], ['slam', logged('slam '), 3], ['beam', beat(/beams across/), 3], ['ram', logged('ram '), 2], ['rubble', beat(/back through/), 3]];
   for (const [what, at, every] of close) {
     if (at === null || at >= seconds) continue;
     sheetOf(clip, resolve(CAPTURES, `${name}.${what}.sheet.jpg`), Math.max(0, Math.round((at - (what === 'ram' ? 0.5 : 0.2)) * FPS)), every, 16);
@@ -199,7 +208,7 @@ function sheets(clip, name, seconds, log) {
 
 async function film() {
   const seconds = Number(flag('seconds', SECONDS));
-  const name = flag('name', 'fly');
+  const name = NAME;
   const clip = resolve(CAPTURES, `${name}.mp4`);
   // (filmed under another name, and given its own only when the run was good: a bad run leaves the last good clip and sheets alone)
   const part = resolve(CAPTURES, `${name}.part.mp4`);
@@ -258,7 +267,7 @@ async function film() {
 
 async function time() {
   const headless = args.includes('--headless');
-  const set = flag('set', headless ? 'headless' : 'windowed');
+  const set = flag('set', (FOOT ? 'foot-' : '') + (headless ? 'headless' : 'windowed'));
   const [width, height] = flag('size', '1280x720').split('x').map(Number);
   const file = resolve(CAPTURES, 'fly-timings.json');
   needMemory();
@@ -307,7 +316,7 @@ async function time() {
   await server.close();
   if (result && failed) console.log('not a good run: nothing written');
   if (result && !failed) {
-    const note = 'The filmed route (tools/fly-route.mjs) played free-running by real key and mouse input, nothing captured. Frame times are requestAnimationFrame intervals, so a frame cannot read faster than the display refresh. cpuWork* is the page\'s own work in a frame (script only).';
+    const note = 'The filmed routes (tools/fly-route.mjs: the flight, and in the sets named foot- the route on foot) played free-running by real key and mouse input, nothing captured. Frame times are requestAnimationFrame intervals, so a frame cannot read faster than the display refresh. cpuWork* is the page\'s own work in a frame (script only).';
     const all = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { note, sets: {} };
     all.sets[set] = { when: new Date().toISOString(), mode: headless ? 'headless' : 'windowed', size: [width, height], ...result };
     writeFileSync(file, JSON.stringify(all, null, 2));
@@ -318,7 +327,7 @@ async function time() {
 
 async function look() {
   const at = flag('at', '1').split(',').map(Number).sort((a, b) => a - b);
-  const name = flag('name', 'fly');
+  const name = NAME;
   const dir = resolve(CAPTURES, 'stills');
   mkdirSync(dir, { recursive: true });
   needMemory();
@@ -415,9 +424,95 @@ async function lock() {
   process.exit(ok ? 0 : 1);
 }
 
+/**
+ * Real key presses, as the keyboard makes them (not through the DevTools protocol, which goes round the browser's own
+ * shortcuts): Alt held with W, then D, A and S, let go, and W alone. Only if the window in front is the test page's.
+ */
+const REAL_KEYS = `
+Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra); [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(System.IntPtr w, System.Text.StringBuilder text, int most);'
+$title = New-Object System.Text.StringBuilder 300; [void][W.U]::GetWindowText([W.U]::GetForegroundWindow(), $title, 300)
+if ("$title" -notlike 'Test city: test flight*') { "not in front: $title"; exit 3 }
+function Key($vk, $down) { [W.U]::keybd_event($vk, 0, $(if ($down) { 0 } else { 2 }), [System.UIntPtr]::Zero) }
+"alt"; Key 0x12 $true; Start-Sleep -Milliseconds 150
+Key 0x57 $true; Start-Sleep -Milliseconds 700; Key 0x57 $false
+foreach ($k in 0x44, 0x41, 0x53) { Key $k $true; Start-Sleep -Milliseconds 220; Key $k $false }
+Key 0x12 $false; "released"; Start-Sleep -Milliseconds 350
+Key 0x57 $true; "w"; Start-Sleep -Milliseconds 700; Key 0x57 $false; "done"
+`;
+
+async function alt() {
+  needMemory();
+  await gpuTurn();
+  const server = await serve(Number(flag('port', 5353)));
+  let ok = true;
+  const say = (pass, text) => {
+    ok = ok && pass;
+    console.log(`${pass ? 'ok  ' : 'FAIL'} ${text}`);
+  };
+  for (const locked of [false, true]) {
+    console.log(locked ? '--- with the pointer locked' : '--- without pointer lock');
+    const page = await launch({ headless: false, width: 1280, height: 720 });
+    try {
+      await open(page, `${server.url}fly.html${locked ? '' : '?lock=0'}`);
+      await page.until('window.__fly.load.flowingMs', 120, 50);
+      const viewport = await page.evaluate('[innerWidth, innerHeight]');
+      const hand = hands(page, viewport[0], viewport[1]);
+      await page.evaluate(`(window.__alt = { blurs: 0, keys: [] }, addEventListener('blur', () => window.__alt.blurs++), addEventListener('keydown', (e) => { if (!e.repeat) window.__alt.keys.push(e.code + (e.altKey ? '+alt' : '')); }, true), 1)`);
+      const t0 = Date.now();
+      spawnSync('powershell', ['-NoProfile', '-Command', `(New-Object -ComObject WScript.Shell).AppActivate(${page.pid})`]);
+      await page.send('Page.bringToFront');
+      await sleep(300);
+      // (a click gives the page the keyboard: with the lock, it takes the pointer; without, it fires a blast down the street)
+      await hand.move(0, 0);
+      await hand.click();
+      await sleep(400);
+      if (locked) say((await page.evaluate('window.__fly.state()')).locked, 'the click took the pointer');
+      const keys = spawn('powershell', ['-NoProfile', '-Command', REAL_KEYS]);
+      let phase = 'before', out = '';
+      keys.stdout.on('data', (d) => {
+        out += d;
+        phase = out.trim().split(/\s+/).pop();
+      });
+      const done = new Promise((r) => keys.on('close', r));
+      const seen = { alt: 0, w: 0, lost: 0, unlocked: 0 };
+      const watch = (async () => {
+        while (phase !== 'done' && !phase.startsWith('not') && keys.exitCode === null) {
+          const s = await page.evaluate('({ s: window.__fly.state(), focus: document.hasFocus() })');
+          const along = Math.hypot(s.s.vel[0], s.s.vel[1]);
+          if (phase === 'alt') seen.alt = Math.max(seen.alt, along);
+          if (phase === 'w') seen.w = Math.max(seen.w, along);
+          if (!s.focus) seen.lost++;
+          if (locked && !s.s.locked) seen.unlocked++;
+          await sleep(30);
+        }
+      })();
+      const code = await done;
+      await watch;
+      console.log(`the focus was held for ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+      if (code === 3) throw new Error(`the test page was not the window in front (${out.trim()}): no key was pressed`);
+      const end = await page.evaluate('({ alt: window.__alt, focus: document.hasFocus(), s: window.__fly.state(), url: location.href })');
+      say(['KeyW+alt', 'KeyD+alt', 'KeyA+alt', 'KeyS+alt'].every((k) => end.alt.keys.includes(k)), `the page saw W, D, A and S with Alt held (${end.alt.keys.join(' ')})`);
+      say(seen.alt > 1 && seen.alt < 2, `Alt and W walked her: ${seen.alt.toFixed(2)} m/s at most`);
+      say(seen.w > 6, `with Alt let go, W alone ran her: ${seen.w.toFixed(2)} m/s (the keys still reach the page: the browser's menu did not take them)`);
+      say(end.alt.blurs === 0 && end.focus && seen.lost === 0, `the page kept the keyboard throughout (${end.alt.blurs} blurs, ${seen.lost} checks without it)`);
+      if (locked) say(end.s.locked && seen.unlocked === 0, 'the pointer stayed locked');
+      say(end.s.mode === 'landed' && end.s.held.length === 0, `she is on her feet with no key stuck down (${end.s.mode}, held: ${end.s.held.join(' ') || 'none'})`);
+    } catch (e) {
+      ok = false;
+      console.log('FAILED:', e.message);
+    }
+    const problems = page.problems();
+    if (problems.length) console.log('page problems:\n' + problems.slice(0, 8).join('\n'));
+    await page.close();
+  }
+  await server.close();
+  process.exit(ok ? 0 : 1);
+}
+
 if (mode === 'plan') await plan();
+else if (mode === 'alt') await alt();
 else if (mode === 'sheets') {
-  const name = flag('name', 'fly');
+  const name = NAME;
   const run = JSON.parse(readFileSync(resolve(CAPTURES, `${name}.film.json`), 'utf8'));
   sheets(resolve(CAPTURES, `${name}.mp4`), name, run.seconds, run.end.tally.log);
 }

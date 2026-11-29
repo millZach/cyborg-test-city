@@ -433,7 +433,7 @@ describe('the dive slam', () => {
     expect(s.pos[0]).toBeGreaterThan(60);
   });
 
-  it('sets down softly with the descend key, and takes off again on a thrust key after a moment', () => {
+  it('sets down softly with the descend key, and is on her feet: no key but a jump lifts her', () => {
     const world = open();
     const s = airborne([0, 0, 4]);
     const { events } = fly(s, { climb: -1 }, 1, world);
@@ -441,20 +441,28 @@ describe('the dive slam', () => {
     expect(world.calls.groundShock.length).toBe(0);
     expect(s.mode).toBe('landed');
     expect(s.landing).toBe('soft');
-    // (the descend key alone does not lift her)
+    // (the descend key does not lift her, and W runs her along the ground)
     expect(fly(s, { climb: -1 }, 1, world).events).toEqual([]);
-    expect(fly(s, { climb: 1 }, 0.5, world).events).toEqual([{ type: 'takeoff' }]);
-    expect(s.mode).toBe('flying');
-    expect(s.pos[2]).toBeGreaterThan(3);
+    expect(fly(s, { forward: 1 }, 1, world).events).toEqual([]);
+    expect(s.mode).toBe('landed');
+    expect(s.pos[2]).toBeCloseTo(REST, 9);
+    expect(s.pos[0]).toBeGreaterThan(5);
   });
 
-  it('does not take off in the moment after a slam', () => {
+  it('does nothing in the moment after a slam: no step, no jump', () => {
     const world = open();
     const s = airborne([0, 0, 1.5], [0, 0, -80]);
     stepFlight(s, { ...NO_INPUT }, DT, world);
     expect(s.landing).toBe('hard');
-    expect(fly(s, { climb: 1 }, FLIGHT.lockHard - 0.1, world).events).toEqual([]);
-    expect(fly(s, { climb: 1 }, 0.2, world).events).toEqual([{ type: 'takeoff' }]);
+    expect(fly(s, { forward: 1, climb: 1 }, FLIGHT.lockHard - 0.1, world).events).toEqual([]);
+    expect(s.pos[0]).toBe(0);
+    expect(s.jump.charge).toBe(-1);
+    // (Space, still held when the moment is over, is not a press: let go and pressed again, it is a jump)
+    fly(s, { climb: 1 }, 0.2, world);
+    expect(s.mode).toBe('landed');
+    fly(s, {}, DT, world);
+    fly(s, { climb: 1 }, 2 * DT, world);
+    expect(fly(s, {}, DT, world).events.map((e) => e.type)).toEqual(['jump']);
   });
 });
 
@@ -473,12 +481,14 @@ describe('falling', () => {
     }
   });
 
-  it('a thrust key relights it', () => {
+  it('Space relights it, and W alone does not', () => {
     const world = open();
-    const s = airborne([0, 0, 200]);
+    const s = airborne([0, 0, 400]);
     fly(s, { cut: true }, 1, world);
     expect(s.vel[2]).toBeCloseTo(-FLIGHT.gravity, 1);
-    fly(s, { climb: 1 }, 1, world);
+    fly(s, { forward: 1 }, 0.5, world);
+    expect(s.mode).toBe('falling');
+    expect(fly(s, { climb: 1 }, 1.5, world).events).toEqual([{ type: 'takeoff' }]);
     expect(s.mode).toBe('flying');
     expect(s.vel[2]).toBeCloseTo(FLIGHT.hoverSpeed, 6);
   });
@@ -490,7 +500,7 @@ describe('falling', () => {
     expect(fly(s, {}, 0.5, world).events).toEqual([]);
     expect(s.mode).toBe('landed');
     world.tube([-9, 0, 19.5], [9, 0, 19.5], 1, 50);
-    fly(s, {}, 0.2, world);
+    expect(fly(s, {}, 0.1, world).events).toContainEqual({ type: 'fall' });
     expect(s.mode).toBe('falling');
     fly(s, {}, 3, world);
     expect(s.mode).toBe('landed');
@@ -499,10 +509,11 @@ describe('falling', () => {
 });
 
 describe('the animation she is in', () => {
-  const at = (speed: number, extra: Partial<FlightState> = {}) => animationFor({ mode: 'flying', landing: 'none', brace: false, vel: [speed, 0, 0], ...extra });
+  const at = (speed: number, extra: Partial<FlightState> = {}) => animationFor({ mode: 'flying', landing: 'none', landedFor: 0, brace: false, vel: [speed, 0, 0], jump: { charge: -1, held: false }, ...extra });
+  const none = { fly: 0, speed: 0, crouch: 0 };
 
   it('floats while hovering and flies at speed, mixed by speed in between', () => {
-    expect(at(0)).toEqual({ set: 'flight', fly: 0, play: 'loop' });
+    expect(at(0)).toEqual({ ...none, set: 'flight', play: 'loop' });
     expect(at(FLIGHT.hoverSpeed * 0.8).fly).toBe(0);
     expect(at(FLIGHT.cruiseSpeed).fly).toBe(1);
     expect(at(boostSpeed(0.7)).fly).toBe(1);
@@ -513,15 +524,27 @@ describe('the animation she is in', () => {
   });
 
   it('lands hard after a slam, and is already in that clip as she braces for one', () => {
-    expect(at(0, { mode: 'landed', landing: 'hard' })).toEqual({ set: 'Hard Landing', fly: 0, play: 'run' });
-    expect(at(90, { brace: true })).toEqual({ set: 'Hard Landing', fly: 0, play: 'start' });
-    expect(at(60, { mode: 'falling', brace: true })).toEqual({ set: 'Hard Landing', fly: 0, play: 'start' });
+    expect(at(0, { mode: 'landed', landing: 'hard' })).toEqual({ ...none, set: 'Hard Landing', play: 'run' });
+    expect(at(90, { brace: true })).toEqual({ ...none, set: 'Hard Landing', play: 'start' });
+    expect(at(60, { mode: 'falling', brace: true })).toEqual({ ...none, set: 'Hard Landing', play: 'start' });
+    // she stays in the landing while she stands there, and leaves it when she moves off or crouches for a jump
+    expect(at(0, { mode: 'landed', landing: 'hard', landedFor: 5 }).set).toBe('Hard Landing');
+    expect(at(3, { mode: 'landed', landing: 'hard', landedFor: 0.3 }).set).toBe('Hard Landing');
+    expect(at(3, { mode: 'landed', landing: 'hard', landedFor: 1 }).set).toBe('foot');
+    expect(at(0, { mode: 'landed', landing: 'hard', landedFor: 1, jump: { charge: 0.2, held: true } }).set).toBe('foot');
   });
 
-  it('falls to a landing with the thrust cut, and after a set-down; stands where she started', () => {
-    expect(at(20, { mode: 'falling' })).toEqual({ set: 'Falling To Landing', fly: 0, play: 'start' });
-    expect(at(0, { mode: 'landed', landing: 'soft' })).toEqual({ set: 'Falling To Landing', fly: 0, play: 'run' });
-    expect(at(0, { mode: 'landed', landing: 'none' })).toEqual({ set: 'Falling To Landing', fly: 0, play: 'end' });
+  it('is in the air without thrust; on her feet stands, steps by her speed, and crouches as a jump charges', () => {
+    expect(at(20, { mode: 'falling' })).toEqual({ ...none, set: 'air', play: 'loop' });
+    expect(at(0, { mode: 'landed', landing: 'soft' })).toEqual({ ...none, set: 'foot', play: 'loop' });
+    expect(at(0, { mode: 'landed', landing: 'none' })).toEqual({ ...none, set: 'foot', play: 'loop' });
+    expect(at(6.5, { mode: 'landed' }).speed).toBe(6.5);
+    // (her speed along the floor: not how fast she is falling onto it)
+    expect(animationFor({ mode: 'landed', landing: 'soft', landedFor: 0, brace: false, vel: [3, 4, 0], jump: { charge: -1, held: false } }).speed).toBe(5);
+    const half = at(0, { mode: 'landed', jump: { charge: 0.5, held: true } }).crouch;
+    expect(half).toBeGreaterThan(0.5);
+    expect(half).toBeLessThan(1);
+    expect(at(0, { mode: 'landed', jump: { charge: 1, held: true } }).crouch).toBe(1);
   });
 });
 
@@ -680,6 +703,9 @@ describe('keys and mouse', () => {
     expect(inputFrom(new Set(['KeyW', 'KeyD', 'Space', 'ShiftLeft']), look)).toMatchObject({ forward: 1, strafe: 1, climb: 1, boost: true, cut: false });
     expect(inputFrom(new Set(['KeyS', 'KeyA', 'ControlLeft']), look)).toMatchObject({ forward: -1, strafe: -1, climb: -1 });
     expect(inputFrom(new Set(['KeyC', 'KeyX']), look)).toMatchObject({ climb: -1, cut: true });
+    expect(inputFrom(new Set(['AltLeft', 'KeyW']), look)).toMatchObject({ walk: true, forward: 1 });
+    expect(inputFrom(new Set(['KeyW']), look).walk).toBe(false);
+    expect(GAME_KEYS.has('AltLeft') && GAME_KEYS.has('AltRight')).toBe(true);
     expect(inputFrom(new Set(['KeyW', 'KeyS']), look).forward).toBe(0);
   });
 

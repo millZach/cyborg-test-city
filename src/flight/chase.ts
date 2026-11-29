@@ -5,7 +5,7 @@
 
 import type { SweepHit, Vec3 } from '../world/api.ts';
 import { add, dot, length, lookDirection, rightOf, scale, smoothstep, sub } from './controller.ts';
-import { FLIGHT } from './controller.ts';
+import { FLIGHT, FOOT } from './controller.ts';
 
 export const CHASE = {
   /**
@@ -18,6 +18,8 @@ export const CHASE = {
   lift: [1.4, 1.8, 2.6],
   /** Vertical field of view, degrees: hovering, at cruise speed, in a dash. */
   fov: [56, 68, 92],
+  /** On foot, nearer: metres behind her, metres above the line through her, and the field of view, each at a run and at the full sprint. */
+  foot: { arm: [4, 5.4], lift: [1.2, 1.5], fov: [58, 78] },
   /**
    * After a slam the camera backs off, far enough to have her, the crater and the shock spreading
    * from her in frame: the arm, lift and field of view it goes out to, the rate it gets there
@@ -98,10 +100,20 @@ export function slamLook(c: ChaseState, look: { pitch: number }, dt: number): vo
 
 const wobble = (t: number, a: number, b: number, c: number) => (Math.sin(t * a) + Math.sin(t * b + 1.3) + Math.sin(t * c + 4.1)) / 3;
 
-/** Advance the camera by `dt` and say where it is. `sweep` is the world's swept test; `dash` is true from a dash's wind-up to its end. */
+/** On foot at a speed: the arm's length, the lift (metres) and the field of view (degrees). */
+export function footView(speed: number): { arm: number; lift: number; fov: number } {
+  const k = smoothstep(FOOT.runSpeed, FOOT.sprintSpeed, speed);
+  const at = (v: number[]) => v[0] + (v[1] - v[0]) * k;
+  return { arm: at(CHASE.foot.arm), lift: at(CHASE.foot.lift), fov: at(CHASE.foot.fov) };
+}
+
+/**
+ * Advance the camera by `dt` and say where it is. `sweep` is the world's swept test; `dash` is
+ * true from a dash's wind-up to its end; `foot` is true while she is on her feet.
+ */
 export function stepChase(
   c: ChaseState, pilot: { pos: Vec3; vel: Vec3 }, look: { yaw: number; pitch: number }, dt: number,
-  sweep: (from: Vec3, to: Vec3, radius: number) => SweepHit | null, dash = false,
+  sweep: (from: Vec3, to: Vec3, radius: number) => SweepHit | null, dash = false, foot = false,
 ): ChaseView {
   c.t += dt;
   const speed = length(pilot.vel);
@@ -118,9 +130,10 @@ export function stepChase(
   const ease = (rate: number) => 1 - Math.exp(-rate * dt);
   const wide = c.slam > 0 && !dash;
   c.slam = Math.max(0, c.slam - dt);
-  c.arm += ((wide ? CHASE.slam.arm : armFor(speed, dash)) - c.arm) * ease(wide ? CHASE.slam.rate : 4);
-  c.lift += ((wide ? CHASE.slam.lift : liftFor(speed, dash)) - c.lift) * ease(wide ? CHASE.slam.rate : 4);
-  c.fov += ((wide ? CHASE.slam.fov : fovFor(speed, dash)) - c.fov) * ease(wide ? CHASE.slam.rate : 6);
+  const want = wide ? CHASE.slam : foot ? footView(speed) : { arm: armFor(speed, dash), lift: liftFor(speed, dash), fov: fovFor(speed, dash) };
+  c.arm += (want.arm - c.arm) * ease(wide ? CHASE.slam.rate : 4);
+  c.lift += (want.lift - c.lift) * ease(wide ? CHASE.slam.rate : 4);
+  c.fov += (want.fov - c.fov) * ease(wide ? CHASE.slam.rate : 6);
   c.trauma = Math.max(0, c.trauma - CHASE.shakeDecay * dt);
 
   const f = lookDirection(look.yaw, look.pitch);

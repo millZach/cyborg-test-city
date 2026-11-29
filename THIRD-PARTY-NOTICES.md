@@ -8,7 +8,7 @@ The district, its buildings, the rules that bring them down, the look and every 
 | three-avbd 0.3.0 | npm (`node_modules/three-avbd`) | MIT, (c) 2026 Steven Bobyn. Its own third parties (avbd-demo2d/3d ports, MIT (c) Chris Giles; box2d-lite, MIT (c) Erin Catto) are listed in its `THIRD_PARTY_NOTICES.md`. |
 | Vite 8.4.0, Vitest 5.1.2, TypeScript 5.9.3 | npm, development only | MIT (Vite, Vitest), Apache-2.0 (TypeScript) |
 | The meshoptimizer decoder, as three.js ships it (`examples/jsm/libs/meshopt_decoder.module.js`) | npm (`node_modules/three`), bundled into `fly.html` to read the character file | MIT, (c) 2016-2026 Arseny Kapoulkine |
-| The four animation clips in `public/character/pilot.glb` (`Flying`, `Floating`, `Hard Landing`, `Falling To Landing`) | Mixamo, fitted to our model | Adobe's Mixamo terms. The file is kept out of this repository and ships only inside the built game. |
+| The ten animation clips in `public/character/pilot.glb` (`Flying`, `Floating`, `Hard Landing`, `Falling To Landing`, `Idle`, `Walking`, `Running`, `Sprint`, `Jump`, `Falling`) | Mixamo, fitted to our model | Adobe's Mixamo terms. The file is kept out of this repository and ships only inside the built game. |
 
 ## Methods taken from references (no code copied)
 
