@@ -42,8 +42,8 @@ The commands, from the repo root (`README.md` says what each writes and how to r
 | `npm run time` | The worst case (a 20-storey tower brought down at mid-height onto the rubble of an earlier collapse), free-running, into `captures/timings.json`. `-- --windowed` for a real window. It refuses any adapter but the NVIDIA one, and a run in which the solver stopped itself. |
 | `node tools/stills.mjs --name x --query "scene=midblast&dust=0" --at 2,6,12` | Stills at chosen times from any view, for looking at one thing closely. |
 | `npx vitest run tests/structure.test.ts` | One test file: the pure logic needs no GPU. |
-| `npm run dev`, then http://127.0.0.1:5340/fly.html | The test flight, by hand: click to take the mouse, W A S D, Space, C, Shift to boost, click to blast, R resets. |
-| `npm run fly:film` | The test flight along a fixed route (`tools/fly-route.mjs`) by real key, mouse and click events in a real window, fixed steps: `captures/fly.mp4`, `fly.sheet.jpg` and a closer sheet each of the boost, the turn, the slam, the ram and the rubble. Look at the sheets. |
+| `npm run dev`, then http://127.0.0.1:5340/fly.html | The test flight, by hand: click to take the mouse, W A S D, Space, C, Shift to boost, click to blast, hold F for the eye beams, R resets. |
+| `npm run fly:film` | The test flight along a fixed route (`tools/fly-route.mjs`) by real key, mouse and click events in a real window, fixed steps: `captures/fly.mp4`, `fly.sheet.jpg` and a closer sheet each of the boost, the turn, the slam, the beams, the ram and the rubble. Look at the sheets. |
 | `npm run fly:time` | The same route free-running, nothing captured, into `captures/fly-timings.json`. |
 | `npm run fly:plan` | Where the route goes, with no browser and no GPU. Run it after changing the route or the flight's numbers, before filming. |
 

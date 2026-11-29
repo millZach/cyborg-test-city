@@ -3,12 +3,14 @@
 // fly a ballistic arc worked out in the vertex shader (nothing per frame on the CPU) and lie
 // where they land; dust is a few thousand soft puffs moved on the CPU and shaded against a
 // coarse grid of their own density, so a cloud is lit on its sunny side and dark in its core.
+// A puff can be hot: it is drawn as fire while it cools, and is smoke after. Embers are sparks
+// and glowing scars: bright streaks that fly, fall and go out, worked out in the vertex shader.
 //
 // Ported from the tower prototype's effects.js. (The self-shadowing grid is the idea Voxel
 // City's particles use, MIT, sbobyn; this is a small CPU version, not its code.)
 
 import {
-  abs, attribute, cameraFar, cameraNear, cameraViewMatrix, clamp, cos, cross, dot, float, floor, max, mix, normalGeometry, perspectiveDepthToViewZ, positionGeometry, positionView,
+  abs, attribute, cameraFar, cameraNear, cameraPosition, cameraViewMatrix, clamp, cos, cross, dot, float, floor, length, max, mix, normalGeometry, perspectiveDepthToViewZ, positionGeometry, positionView,
   pow, screenUV, select, sin, sqrt, storage, texture, transformNormalToView, uniform, uv, varying, vec2, vec3, viewportDepthTexture,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
@@ -135,6 +137,95 @@ class Bits {
 }
 
 // ------------------------------------------------------------------------------------------
+// Embers: sparks, and the glowing scar a beam leaves
+// ------------------------------------------------------------------------------------------
+
+class Embers {
+  readonly capacity: number;
+  private next = 0;
+  private dirty = false;
+  private readonly p0: THREE.InstancedBufferAttribute; // xyz, born (0: unused)
+  private readonly v0: THREE.InstancedBufferAttribute; // xyz, how much of gravity it feels (0: it stays where it is put)
+  private readonly look: THREE.InstancedBufferAttribute; // width (m), length per m/s of its speed, life (s), 0
+  private readonly tone: THREE.InstancedBufferAttribute; // rgb, 0
+
+  constructor(scene: THREE.Scene, time: N, capacity: number) {
+    this.capacity = capacity;
+    this.p0 = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
+    this.v0 = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
+    this.look = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
+    this.tone = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
+    for (const a of [this.p0, this.v0, this.look, this.tone]) a.setUsage(THREE.DynamicDrawUsage);
+    const p0: N = attribute('eP0', 'vec4');
+    const v0: N = attribute('eV0', 'vec4');
+    const look: N = attribute('eLook', 'vec4');
+    const age = time.sub(p0.w);
+    const life = max(look.z, 0.01);
+    // (air drag: a spark is quick off the mark and soon spent)
+    const k = float(1.6);
+    const spent = k.mul(age).negate().exp();
+    const fallen = age.mul(age).mul(G / 2).mul(v0.w);
+    const flown = p0.xyz.add(v0.xyz.mul(float(1).sub(spent).div(k)));
+    const centre = vec3(flown.x, flown.y, max(flown.z.sub(fallen), 0.04));
+    const vel = vec3(v0.x.mul(spent), v0.y.mul(spent), v0.z.mul(spent).sub(age.mul(G).mul(v0.w)));
+    const speed = length(vel);
+    // a card that faces the camera, drawn out along the way the spark is going
+    const vm: N = cameraViewMatrix;
+    const up = vec3(vm.element(0).y, vm.element(1).y, vm.element(2).y);
+    const along = select(speed.greaterThan(0.3), vel.div(max(speed, 0.001)), up);
+    const side = cross(along, cameraPosition.sub(centre)).normalize();
+    const q: N = positionGeometry.xy;
+    const half = look.x.mul(0.5);
+    const gone = p0.w.lessThanEqual(0).or(age.lessThan(0)).or(age.greaterThan(life));
+    const material = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false, blending: THREE.AdditiveBlending });
+    material.positionNode = select(gone, vec3(0, 0, -60), centre.add(along.mul(q.x.mul(half.add(speed.mul(look.y))))).add(side.mul(q.y.mul(half))));
+    // white hot, then its own colour, then out
+    const left: N = varying(clamp(float(1).sub(age.div(life)), 0, 1));
+    const vTone: N = varying(attribute('eTone', 'vec4'));
+    const d: N = uv().sub(0.5).mul(2);
+    material.colorNode = mix(vTone.xyz, vec3(1.6, 1.5, 1.3).mul(max(vTone.x, max(vTone.y, vTone.z))), pow(left, 6)).mul(pow(left, 1.4));
+    material.opacityNode = clamp(float(1).sub(dot(d, d)), 0, 1);
+    const quad = new THREE.PlaneGeometry(2, 2);
+    const geometry = new THREE.InstancedBufferGeometry();
+    geometry.index = quad.index;
+    geometry.setAttribute('position', quad.getAttribute('position'));
+    geometry.setAttribute('uv', quad.getAttribute('uv'));
+    geometry.setAttribute('eP0', this.p0);
+    geometry.setAttribute('eV0', this.v0);
+    geometry.setAttribute('eLook', this.look);
+    geometry.setAttribute('eTone', this.tone);
+    geometry.instanceCount = capacity;
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 11;
+    scene.add(mesh);
+  }
+
+  /** `gravity`: 1 falls as a spark does, 0 stays where it is put. `streak`: metres of length per m/s of its speed. */
+  add(at: ArrayLike<number>, vel: ArrayLike<number>, width: number, life: number, born: number, tone: ArrayLike<number>, gravity = 1, streak = 0.02): void {
+    const i = this.next;
+    this.next = (this.next + 1) % this.capacity;
+    this.p0.array.set([at[0], at[1], at[2], Math.max(born, 1e-3)], 4 * i);
+    this.v0.array.set([vel[0], vel[1], vel[2], gravity], 4 * i);
+    this.look.array.set([width, streak, life, 0], 4 * i);
+    this.tone.array.set([tone[0], tone[1], tone[2], 0], 4 * i);
+    this.dirty = true;
+  }
+
+  flush(): void {
+    if (!this.dirty) return;
+    this.dirty = false;
+    for (const a of [this.p0, this.v0, this.look, this.tone]) a.needsUpdate = true;
+  }
+
+  clear(): void {
+    (this.p0.array as Float32Array).fill(0);
+    this.next = 0;
+    this.dirty = true;
+  }
+}
+
+// ------------------------------------------------------------------------------------------
 // Dust
 // ------------------------------------------------------------------------------------------
 
@@ -146,7 +237,9 @@ const CELL = 4;
 const GRID = [72, 72, 26];
 const ORIGIN = [-144, -144, 0];
 /** Dust colours (linear): pulverised concrete, brick, and the desert floor it kicks up. */
-export const DUST = { concrete: [0.56, 0.53, 0.48], brick: [0.52, 0.36, 0.28], sand: [0.58, 0.46, 0.32] } as const;
+export const DUST = { concrete: [0.56, 0.53, 0.48], brick: [0.52, 0.36, 0.28], sand: [0.58, 0.46, 0.32], smoke: [0.07, 0.065, 0.06] } as const;
+/** Sparks: what a beam strikes off concrete, and what a burning car throws. */
+const SPARK = { beam: [2.2, 3.4, 4.2], hot: [4.5, 2.2, 0.6], scar: [3.6, 1.1, 0.2] } as const;
 
 /** A soft, lumpy puff (alpha in every channel), built once. */
 function puffTexture(size = 128): THREE.DataTexture {
@@ -193,6 +286,9 @@ export interface PuffOptions {
   drag?: number;
   lift?: number;
   tint?: readonly number[];
+  /** Fire: how hot it starts (0: it is dust; 1: flame; more: white at the heart) and the seconds it takes to cool to smoke of its tint. */
+  heat?: number;
+  cool?: number;
 }
 
 class Dust {
@@ -203,11 +299,12 @@ class Dust {
   private readonly vel = new Float32Array(MAX_DUST * 3);
   private readonly par = new Float32Array(MAX_DUST * 8); // size, growth, age, life, alpha, drag, lift, seed
   private readonly tint = new Float32Array(MAX_DUST * 3);
+  private readonly heat = new Float32Array(MAX_DUST * 2); // heat at first, seconds to cool
   private readonly alive = new Uint8Array(MAX_DUST);
   private readonly density = new Float32Array(GRID[0] * GRID[1] * GRID[2]);
   private readonly aPos = new THREE.InstancedBufferAttribute(new Float32Array(MAX_DUST * 4), 4); // xyz, size
   private readonly aCol = new THREE.InstancedBufferAttribute(new Float32Array(MAX_DUST * 4), 4); // rgb, alpha
-  private readonly aLit = new THREE.InstancedBufferAttribute(new Float32Array(MAX_DUST * 4), 4); // sunlight, turn, seed, 0
+  private readonly aLit = new THREE.InstancedBufferAttribute(new Float32Array(MAX_DUST * 4), 4); // sunlight, turn, seed, heat
   private readonly sunView = uniform(new THREE.Vector3(0, 0, 1));
   private readonly mesh: THREE.Mesh;
 
@@ -237,7 +334,11 @@ class Dust {
     const facing = dot(ball.normalize(), this.sunView).mul(0.5).add(0.5);
     const sun = vec3(1.0, 0.8, 0.58).mul(1.9).mul(vLit.x).mul(mix(0.22, 1.0, facing.mul(facing)));
     const skyLight = vec3(0.4, 0.46, 0.56).mul(mix(0.6, 1.0, ball.y.mul(0.5).add(0.5))).mul(vLit.x.mul(0.4).add(0.6));
-    material.colorNode = vCol.rgb.mul(sun.add(skyLight));
+    // hot, it gives its own light: deep red as it cools, orange, then yellow-white at the heart, mottled by the puff's lumps
+    const hot = clamp(vLit.w, 0, 1.5);
+    const flame = mix(mix(vec3(0.45, 0.04, 0.0), vec3(1.0, 0.36, 0.04), clamp(hot.mul(1.5), 0, 1)), vec3(1.0, 0.72, 0.3), clamp(hot.sub(0.9).mul(2), 0, 1));
+    const fire = flame.mul(hot.mul(3.2).add(0.25)).mul(mix(0.2, 1.0, puff.r.mul(puff.r)));
+    material.colorNode = mix(vCol.rgb.mul(sun.add(skyLight)), fire, clamp(hot.mul(3), 0, 1));
     // soft where it meets the ground and the pieces
     const sceneZ = perspectiveDepthToViewZ(viewportDepthTexture(screenUV).r, cameraNear, cameraFar);
     const soft = clamp(positionView.z.sub(sceneZ).div(vSize.mul(0.45)), 0, 1);
@@ -271,6 +372,7 @@ class Dust {
     const shade = 0.86 + 0.28 * Math.random();
     const tint = o.tint ?? DUST.concrete;
     this.tint.set([tint[0] * shade, tint[1] * shade, tint[2] * shade], 3 * i);
+    this.heat.set([o.heat ?? 0, o.cool ?? 1], 2 * i);
   }
 
   clear(): void {
@@ -334,6 +436,7 @@ class Dust {
       C[4 * i] = this.tint[3 * i]; C[4 * i + 1] = this.tint[3 * i + 1]; C[4 * i + 2] = this.tint[3 * i + 2]; C[4 * i + 3] = alpha;
       L[4 * i + 1] = seed * 6.283 + age * (seed - 0.5) * 0.25;
       L[4 * i + 2] = seed;
+      L[4 * i + 3] = this.heat[2 * i] > 0 ? this.heat[2 * i] * Math.max(0, 1 - age / this.heat[2 * i + 1]) ** 1.5 : 0;
       // its optical depth, in its own cell (the grid is as coarse as a puff)
       const cell = cellOf(pos[3 * i], pos[3 * i + 1], nz);
       if (cell >= 0) density[cell] += alpha * Math.min(4, (size * size) / (CELL * CELL));
@@ -361,8 +464,10 @@ export class Effects {
   readonly dust: Dust;
   readonly shards: Bits;
   readonly chunks: Bits;
+  readonly embers: Embers;
 
   constructor(scene: THREE.Scene, time: N, panes: number, chunkTable: Float32Array) {
+    this.embers = new Embers(scene, time, 4000);
     this.dust = new Dust(scene);
     this.shards = new Bits(scene, time, Math.min(30000, Math.max(4000, panes * 8)), null);
     this.chunks = new Bits(scene, time, 16000, chunkTable);
@@ -380,12 +485,88 @@ export class Effects {
     this.dust.clear();
     this.shards.clear();
     this.chunks.clear();
+    this.embers.clear();
   }
 
   update(dt: number, camera: THREE.Camera | null): void {
     this.dust.update(dt, camera);
     this.shards.flush();
     this.chunks.flush();
+    this.embers.flush();
+  }
+
+  /** Sparks struck off `at`, thrown mostly along `dir` (unit) at up to `speed` m/s. */
+  sparks(at: ArrayLike<number>, dir: ArrayLike<number>, n: number, speed: number, now: number, tone: readonly number[] = SPARK.hot): void {
+    for (let k = 0; k < n; k++) {
+      const sp = speed * rand(0.25, 1);
+      const v = [dir[0] * sp + rand(-0.45, 0.45) * speed, dir[1] * sp + rand(-0.45, 0.45) * speed, dir[2] * sp + rand(-0.3, 0.6) * speed];
+      this.embers.add([at[0], at[1], Math.max(0.05, at[2])], v, rand(0.035, 0.07), rand(0.35, 1.1), now, tone);
+    }
+  }
+
+  /**
+   * A cutting beam strikes `at`, coming along `dir` (unit): a white point where it strikes, sparks
+   * thrown back off it, a wisp of smoke, and a scar left glowing for a few seconds.
+   */
+  burn(at: ArrayLike<number>, dir: ArrayLike<number>, now: number): void {
+    // (a hand's breadth off the face it struck, so the face does not hide them)
+    const off = [at[0] - dir[0] * 0.12, at[1] - dir[1] * 0.12, at[2] - dir[2] * 0.12];
+    for (let k = 0; k < 6; k++) {
+      const sp = rand(3, 12);
+      this.embers.add(off, [-dir[0] * sp + rand(-5, 5), -dir[1] * sp + rand(-5, 5), -dir[2] * sp + rand(-2, 6)], rand(0.1, 0.2), rand(0.4, 1.1), now, Math.random() < 0.5 ? SPARK.beam : SPARK.hot, 1, 0.035);
+    }
+    this.embers.add(off, [0, 0, 0], rand(0.5, 0.7), rand(3, 4.5), now, SPARK.scar, 0, 0);
+    if (Math.random() < 0.35) this.dust.puff(at, [-dir[0] * 1.5, -dir[1] * 1.5, 1.2], { size: rand(0.3, 0.5), growth: rand(0.8, 1.4), life: rand(1.2, 2.2), alpha: rand(0.18, 0.28), drag: 1.5, lift: 0.6, tint: DUST.smoke });
+  }
+
+  /**
+   * Something full of fuel goes up at `at`: a flash, a ball of fire that rolls up and out and
+   * cools to black smoke, sparks thrown high, and a column of smoke after. `size` 1 is a car.
+   */
+  fireball(at: ArrayLike<number>, now: number, size = 1): void {
+    const z = Math.max(0.8, at[2]);
+    // the flash: one great puff at white heat, gone in a blink
+    this.dust.puff([at[0], at[1], z + 0.4], [0, 0, 2], { size: 1.6 * size, growth: 9 * size, life: 0.22, alpha: 0.7, drag: 3, lift: 0, tint: DUST.smoke, heat: 1.4, cool: 0.5 });
+    // the ball: fire all ways and up, each puff cooling to smoke
+    for (let k = 0; k < 14; k++) {
+      const a = Math.random() * 6.283;
+      const out = rand(2, 8) * size;
+      this.dust.puff([at[0] + Math.cos(a) * rand(0, 1.2), at[1] + Math.sin(a) * rand(0, 1.2), z + rand(-0.3, 1)], [Math.cos(a) * out, Math.sin(a) * out, rand(2, 10) * size], {
+        size: rand(0.8, 1.4) * size, growth: rand(2.6, 4.6) * size, life: rand(1.5, 2.6), alpha: rand(0.75, 0.92), drag: 2.4, lift: rand(1, 2.4), tint: DUST.smoke, heat: rand(1, 1.4), cool: rand(0.6, 1.1),
+      });
+    }
+    // the column after: black smoke that climbs and thins
+    for (let k = 0; k < 5; k++) {
+      this.dust.puff([at[0] + rand(-1, 1), at[1] + rand(-1, 1), z + rand(0, 1.5)], [rand(-1.5, 1.5), rand(-1.5, 1.5), rand(3, 8)], {
+        size: rand(1, 1.6) * size, growth: rand(1.4, 2.4), life: rand(4, 7), alpha: rand(0.32, 0.48), drag: 1, lift: rand(0.6, 1.3), tint: DUST.smoke, heat: 0.5, cool: rand(0.3, 0.6),
+      });
+    }
+    for (let k = 0; k < 70; k++) {
+      const a = Math.random() * 6.283;
+      const sp = rand(6, 30) * size;
+      const up = rand(0.1, 1);
+      const c = Math.sqrt(1 - up * up);
+      this.embers.add([at[0] + rand(-0.8, 0.8), at[1] + rand(-0.8, 0.8), z + rand(0, 0.8)], [Math.cos(a) * c * sp, Math.sin(a) * c * sp, up * sp], rand(0.05, 0.11), rand(0.5, 1.6), now, SPARK.hot);
+    }
+    // what it was made of, in black bits
+    this.chips([at[0], at[1], z], [0, 0, 7], 14, 15 * size, now, 0.42, [0.05, 0.05, 0.05]);
+  }
+
+  /** A wreck burning at `at`: a lick of flame and a puff of black smoke. Call it while it burns. */
+  flame(at: ArrayLike<number>, strength: number): void {
+    this.dust.puff([at[0] + rand(-0.6, 0.6), at[1] + rand(-0.6, 0.6), at[2] + rand(0.2, 0.7)], [rand(-0.5, 0.5), rand(-0.5, 0.5), rand(1.5, 3.5)], {
+      size: rand(0.3, 0.55) * (0.6 + 0.4 * strength), growth: rand(0.6, 1.2), life: rand(0.5, 0.9), alpha: rand(0.5, 0.75), drag: 1.2, lift: 2.2, tint: DUST.smoke, heat: rand(0.7, 1.1), cool: rand(0.45, 0.8),
+    });
+    if (Math.random() < 0.35) this.dust.puff([at[0], at[1], at[2] + 1.2], [rand(-0.6, 0.6), rand(-0.6, 0.6), rand(2, 4)], { size: rand(0.5, 0.9), growth: rand(0.9, 1.7), life: rand(2.5, 4.5), alpha: rand(0.2, 0.34) * strength, drag: 0.8, lift: 0.7, tint: DUST.smoke });
+  }
+
+  /** A jet blowing on the ground at `at`, `strength` 0 to 1: dust lifted there and rolled outward. */
+  wash(at: ArrayLike<number>, strength: number): void {
+    const a = Math.random() * 6.283;
+    const sp = rand(3, 8) * (0.4 + 0.6 * strength);
+    this.dust.puff([at[0] + Math.cos(a) * rand(0.2, 0.8), at[1] + Math.sin(a) * rand(0.2, 0.8), 0.4], [Math.cos(a) * sp, Math.sin(a) * sp, rand(0.3, 1.2)], {
+      size: rand(0.5, 0.9), growth: rand(1.2, 2.4), life: rand(1.6, 3), alpha: rand(0.12, 0.24) * (0.4 + 0.6 * strength), drag: 1.8, lift: 0.1, tint: DUST.sand,
+    });
   }
 
   /** A pane breaks at `centre`: shards from across it, thrown along `push` (m/s) and carried with whatever it hung on (`vel`). */

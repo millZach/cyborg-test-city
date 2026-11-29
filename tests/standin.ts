@@ -65,7 +65,7 @@ export class StandIn implements WorldPort {
     this.grid.remove(id);
   }
 
-  /** As the district's tube: pieces whose box is within `radius` of the path go, and panes whose middle is within a little more. */
+  /** As the district's tube: pieces whose box is within `radius` of the path go, and panes whose middle is within a little more or whose box is within `radius`. */
   tube(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport {
     let pieces = 0, glass = 0;
     const buildings = new Set<number>();
@@ -73,12 +73,13 @@ export class StandIn implements WorldPort {
       if (!this.alive[id]) return;
       const c: Vec3 = [(b.lo[0] + b.hi[0]) / 2, (b.lo[1] + b.hi[1]) / 2, (b.lo[2] + b.hi[2]) / 2];
       const s = segmentDistance(c, from, to);
+      const on = [0, 1, 2].map((a) => from[a] + (to[a] - from[a]) * s.t);
+      const reached = Math.hypot(...[0, 1, 2].map((a) => Math.max(0, Math.abs(on[a] - c[a]) - (b.hi[a] - b.lo[a]) / 2))) <= radius;
       if (b.pane) {
-        if (s.d > radius * 1.6 + 0.8) return;
+        if (s.d > radius * 1.6 + 0.8 && !reached) return;
         glass++;
       } else {
-        const on = [0, 1, 2].map((a) => from[a] + (to[a] - from[a]) * s.t);
-        if (Math.hypot(...[0, 1, 2].map((a) => Math.max(0, Math.abs(on[a] - c[a]) - (b.hi[a] - b.lo[a]) / 2))) > radius) return;
+        if (!reached) return;
         pieces++;
         if (b.building !== undefined && b.building >= 0) buildings.add(b.building);
       }

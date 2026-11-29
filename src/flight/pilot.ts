@@ -1,10 +1,13 @@
 // The pilot as she is drawn: the character model, its four clips mixed by what the controller
-// says she is doing, the body pitching and rolling with her velocity, and glows at her thrusters.
+// says she is doing, the body pitching and rolling with her velocity, and her thrusters: a jet
+// of flame out of each boot, white at the nozzle and orange at the tip, longer the harder they
+// burn, and two small lights on her back.
 //
 // The model will be replaced. Everything that depends on it is in MODEL: one file, four clip
 // names, and the bone names the code reaches for. The file's axes are glTF's: y up, the
 // character facing +z, her left hand towards +x.
 
+import { abs, dot, mix, normalView, positionGeometry, positionViewDirection, pow, sin, uniform, vec3 } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import * as THREE from 'three/webgpu';
@@ -18,9 +21,12 @@ export const MODEL = {
   bones: {
     hips: 'Hips',
     chest: 'Spine',
-    /** Thrusters: down the spine, and in the back of each calf. */
+    /** Thrusters: two lights on the spine, and a jet out of the sole of each boot, in line with the calf. */
     spine: 'Spine01',
     calves: ['LeftLeg', 'RightLeg'],
+    /** Her eyes are placed from the head joint (at the chin's height) and the top of the head. */
+    head: 'Head',
+    headTop: 'head_end',
     /** What may touch the ground when she stands: the ankles and the toes. */
     ankles: ['LeftFoot', 'RightFoot'],
     toes: ['LeftToeBase', 'RightToeBase'],
@@ -32,11 +38,32 @@ export const MODEL = {
   fill: 0.2,
 };
 
-/** Thruster glows: [metres along the bone from its joint, metres out of her back, size in metres]. */
+/** The lights on her back: [metres along the bone from its joint, metres out of her back, size in metres]. */
 const NOZZLES = {
-  calf: [[0.17, 0.085, 0.2]],
-  spine: [[-0.1, 0.13, 0.12], [0.03, 0.14, 0.15], [0.17, 0.14, 0.12]],
+  spine: [[-0.06, 0.13, 0.1], [0.12, 0.14, 0.1]],
 };
+/**
+ * The boot jets. Each starts `past` metres beyond the ankle, in line with the calf. Its length
+ * and width (metres) go with how hard the thrusters burn: [dark, hovering, cruise, dash].
+ */
+const JET = {
+  past: 0.1,
+  burn: [0, 0.3, 1, 2],
+  length: [0, 0.9, 1.7, 3.6],
+  width: [0.06, 0.14, 0.17, 0.2],
+  /** The glow at the nozzle, seen when the jet points at the camera: its size against the jet's width. */
+  glow: 3,
+  /** Where her eyes are: this share of the way from the head joint to the top of the head, metres forward of the joint, metres to each side. */
+  eyes: [0.5, 0.105, 0.033],
+};
+const along = (v: number[], burn: number): number => {
+  const b = JET.burn;
+  for (let k = 1; k < b.length; k++) if (burn <= b[k]) return v[k - 1] + ((v[k] - v[k - 1]) * (burn - b[k - 1])) / (b[k] - b[k - 1]);
+  return v[v.length - 1];
+};
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type N = any;
 const UP = new THREE.Vector3(0, 0, 1);
 const ease = (rate: number, dt: number) => 1 - Math.exp(-rate * dt);
 
@@ -72,6 +99,15 @@ export class Pilot {
   private readonly toeHeight: number;
   private readonly glows: { sprite: THREE.Sprite; size: number; phase: number }[] = [];
   private readonly glowMaterial: THREE.SpriteMaterial;
+  /** The boot jets: a group at each sole whose +y runs down the leg, holding the flame and its glow; `unit` is metres per unit of its bone. */
+  private readonly jets: { group: THREE.Group; glow: THREE.Sprite; unit: number; phase: number }[] = [];
+  private readonly jetGlow: THREE.SpriteMaterial;
+  private readonly jetTime = uniform(0);
+  private readonly jetBurn = uniform(0);
+  private readonly headBone: THREE.Object3D;
+  private readonly eyesLocal: [THREE.Vector3, THREE.Vector3];
+  /** The soft round glow the thrusters use, for whoever else wants one (the beams from her eyes). */
+  readonly glowMap: THREE.Texture;
   /** The dash: a glow about her and a streak down the way she came, so she can be found when the camera has dropped far behind. */
   private readonly halo: THREE.Sprite;
   private readonly trail: THREE.Mesh;
@@ -123,6 +159,12 @@ export class Pilot {
     this.toes = MODEL.bones.toes.map(bone);
     this.ankleHeight = Math.min(...this.ankles.map(height));
     this.toeHeight = Math.min(...this.toes.map(height));
+    // her eyes, in the head joint's own frame, from where they are as she stands in the file
+    this.headBone = bone(MODEL.bones.head);
+    const chin = this.headBone.getWorldPosition(new THREE.Vector3());
+    const top = bone(MODEL.bones.headTop).getWorldPosition(new THREE.Vector3());
+    const eye = (side: number) => this.headBone.worldToLocal(new THREE.Vector3(chin.x + side * JET.eyes[2], chin.y + (top.y - chin.y) * JET.eyes[0], chin.z + JET.eyes[1]));
+    this.eyesLocal = [eye(1), eye(-1)];
 
     // --- the clips, all running, mixed by weight
     this.mixer = new THREE.AnimationMixer(model);
@@ -145,8 +187,9 @@ export class Pilot {
       this.weights.set(name, 0);
     }
 
-    // --- thruster glows, placed from the rest pose: along each bone, out of her back
-    this.glowMaterial = new THREE.SpriteMaterial({ map: glowTexture(), color: new THREE.Color(0.5, 0.85, 1.0), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
+    // --- the lights on her back, placed from the rest pose: along the bone, out of her back
+    this.glowMap = glowTexture();
+    this.glowMaterial = new THREE.SpriteMaterial({ map: this.glowMap, color: new THREE.Color(0.5, 0.85, 1.0), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
     const back = new THREE.Vector3(0, 0, -1);
     const nozzle = (b: THREE.Object3D, [along, out, size]: number[]) => {
       const child = b.children.find((c) => (c as THREE.Bone).isBone) ?? b.children[0];
@@ -160,14 +203,60 @@ export class Pilot {
       b.add(sprite);
       this.glows.push({ sprite, size: size / unit, phase: this.glows.length * 1.7 });
     };
-    for (const name of MODEL.bones.calves) for (const n of NOZZLES.calf) nozzle(bone(name), n);
     for (const n of NOZZLES.spine) nozzle(bone(MODEL.bones.spine), n);
 
-    const haloMaterial = new THREE.SpriteMaterial({ map: this.glowMaterial.map, color: new THREE.Color(0.9, 1.7, 2.4), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false });
+    // --- the boot jets: a cone of flame down the line of each calf from just past the ankle, and
+    // a glow at its nozzle for when it points at the camera and the cone is seen end on
+    this.jetGlow = new THREE.SpriteMaterial({ map: this.glowMap, color: new THREE.Color(1, 0.7, 0.35), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false });
+    // (a unit cone along +y: as wide as 1 at the nozzle, a point at the tip)
+    const jetCone = new THREE.CylinderGeometry(0.06, 0.5, 1, 12, 10, true).translate(0, 0.5, 0);
+    const flame = (hot: boolean, phase: number) => {
+      const m = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+      const at: N = positionGeometry;
+      const t: N = at.y;
+      // it swells a little past the nozzle and wavers more towards the tip
+      const swell = sin(t.mul(3.1)).mul(0.3).add(1);
+      const waver = (a: number, b: number): N => sin(t.mul(a).sub(this.jetTime.mul(b)).add(phase)).mul(0.1).mul(t);
+      m.positionNode = vec3(at.x.mul(swell).add(waver(9, 41)), at.y, at.z.mul(swell).add(waver(7, 33)));
+      // (bright where the cone is seen square on and nothing at its edge: a flame, not a funnel)
+      const body: N = pow(abs(dot(normalView, positionViewDirection)), hot ? 0.8 : 1.7);
+      const flicker = sin(t.mul(23).sub(this.jetTime.mul(67)).add(phase * 2)).mul(0.16).add(0.84);
+      const near = pow(t.oneMinus(), 2);
+      // white at the nozzle; the heart stays white-blue further down, the outside goes yellow and then orange
+      const colour = hot ? mix(vec3(1.0, 0.72, 0.4), vec3(1.25, 1.3, 1.5), near).mul(3.2) : mix(vec3(1.0, 0.3, 0.05), vec3(1.0, 0.75, 0.4), near).mul(2.1);
+      // (the harder she burns, the whiter)
+      m.colorNode = mix(colour, vec3(1.3, 1.25, 1.2).mul(3), this.jetBurn.sub(1).clamp(0, 1).mul(0.6));
+      m.opacityNode = body.mul(pow(t.oneMinus(), hot ? 0.9 : 1.3)).mul(flicker);
+      return m;
+    };
+    MODEL.bones.calves.forEach((name, k) => {
+      const b = bone(name);
+      const child = b.children.find((c) => (c as THREE.Bone).isBone) ?? b.children[0];
+      const unit = b.getWorldScale(new THREE.Vector3()).x || 1;
+      const down = child.position.clone().normalize();
+      const group = new THREE.Group();
+      group.position.copy(child.position).addScaledVector(down, JET.past / unit);
+      group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), down);
+      const outer = new THREE.Mesh(jetCone, flame(false, k * 2.3));
+      const heart = new THREE.Mesh(jetCone, flame(true, k * 2.3 + 1));
+      heart.scale.set(0.5, 0.62, 0.5);
+      for (const m of [outer, heart]) {
+        m.frustumCulled = false;
+        m.renderOrder = 5;
+        group.add(m);
+      }
+      const glow = new THREE.Sprite(this.jetGlow);
+      glow.renderOrder = 5;
+      group.add(glow);
+      b.add(group);
+      this.jets.push({ group, glow, unit, phase: k * 1.9 });
+    });
+
+    const haloMaterial = new THREE.SpriteMaterial({ map: this.glowMaterial.map, color: new THREE.Color(2.2, 1.6, 1.0), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false });
     this.halo = new THREE.Sprite(haloMaterial);
     // (a cone along the rig's -z: wide at her, to a point behind)
     const cone = new THREE.CylinderGeometry(0.02, 1, 1, 10, 1, true).rotateX(-Math.PI / 2).translate(0, 0, -0.5);
-    const trailMaterial = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 0.7, 1.2), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, side: THREE.DoubleSide, fog: false });
+    const trailMaterial = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.2, 0.75, 0.35), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, side: THREE.DoubleSide, fog: false });
     this.trail = new THREE.Mesh(cone, trailMaterial);
     this.trail.frustumCulled = false;
     this.dashMaterials = [haloMaterial, trailMaterial];
@@ -184,6 +273,15 @@ export class Pilot {
   chest(): Vec3 {
     const p = this.chestBone.getWorldPosition(new THREE.Vector3());
     return [p.x, p.y, p.z];
+  }
+
+  /** Where her eyes are, in the world: left and right. */
+  eyes(): [Vec3, Vec3] {
+    this.headBone.updateWorldMatrix(true, false);
+    return this.eyesLocal.map((e) => {
+      const p = this.headBone.localToWorld(e.clone());
+      return [p.x, p.y, p.z] as Vec3;
+    }) as [Vec3, Vec3];
   }
 
   /** Hide her when the camera has been pushed right up to her. */
@@ -268,6 +366,21 @@ export class Pilot {
     const bright = 0.3 + 1.5 * this.glow;
     this.glowMaterial.color.setRGB(0.45 * bright, 0.8 * bright, 1.0 * bright);
     this.glowMaterial.opacity = Math.min(1, 0.15 + this.glow);
+    // the boot jets: longer, wider and whiter the harder they burn
+    this.jetTime.value = this.t;
+    this.jetBurn.value = this.glow;
+    const length = along(JET.length, this.glow);
+    const width = along(JET.width, this.glow);
+    for (const j of this.jets) {
+      const gust = 1 + 0.1 * Math.sin(this.t * 53 + j.phase) + 0.06 * Math.sin(this.t * 97 + j.phase * 3);
+      j.group.scale.set(width / j.unit, Math.max(0.001, (length * gust) / j.unit), width / j.unit);
+      // (the glow is a child of the stretched group: undo the stretch so it stays round)
+      const g = width * JET.glow * (0.9 + 0.1 * gust);
+      j.glow.scale.set(g / width, g / Math.max(0.001, length * gust), 1);
+    }
+    const warm = Math.min(1, this.glow);
+    this.jetGlow.color.setRGB(1.2 + 1.3 * warm, 0.75 + 1.1 * warm, 0.35 + 1.0 * warm);
+    this.jetGlow.opacity = Math.min(1, this.glow * 3);
     // (the thrust is over 1 only in a dash and its wind-up)
     const dash = Math.max(0, Math.min(1, this.glow - 1));
     this.halo.scale.setScalar(Math.max(0.001, 2.4 * dash));

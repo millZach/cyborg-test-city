@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { armFor, CHASE, fovFor, liftFor, newChase, slamLook, slamView, stepChase } from '../src/flight/chase.ts';
 import {
-  animationFor, blastPoint, BOOST, boostSpeed, cornerSpeed, FLIGHT, type FlightEvent, type FlightInput, type FlightState, knocked, length, lookDirection, NO_INPUT, RAM, rams, RUBBLE,
-  SLAM, slams, slamShock, speedAfterRam, speedLimit, startOnGround, stepFlight, targetVelocity,
+  animationFor, beamEnd, blastPoint, BOOST, boostSpeed, cornerSpeed, FLIGHT, type FlightEvent, type FlightInput, type FlightState, knocked, LASER, length, lookDirection, NO_INPUT, RAM, rams,
+  RUBBLE, SLAM, slams, slamShock, speedAfterRam, speedLimit, startOnGround, stepFlight, targetVelocity,
 } from '../src/flight/controller.ts';
-import { inputFrom, turnLook } from '../src/flight/input.ts';
+import { GAME_KEYS, inputFrom, KEYS, turnLook } from '../src/flight/input.ts';
 import type { Vec3 } from '../src/world/api.ts';
 import { type Box, StandIn } from './standin.ts';
 
@@ -242,8 +242,9 @@ describe('rubble in the air', () => {
     // a great deal of it: still fast enough to go through a wall
     expect(knocked([90, 0, 0], [5000, 0, 0])).toEqual([RUBBLE.floor, 0, 0]);
     expect(RUBBLE.floor).toBeGreaterThan(RAM.speed);
-    // already slower than that: it takes what it takes
-    expect(knocked([20, 0, 0], [60, 0, 0])).toEqual([20 - 60 / RUBBLE.mass, 0, 0]);
+    // already slower than that: it does not slow her the way she is going, but it still knocks her aside
+    expect(knocked([20, 0, 0], [60, 0, 0])).toEqual([20, 0, 0]);
+    expect(knocked([20, 0, 0], [60, 24, 0])).toEqual([20, -24 / RUBBLE.mass, 0]);
     // a slab coming down on her as she hovers (it lost momentum upwards, so she is driven down), without limit
     expect(knocked([0, 0, 0], [0, 0, 160])[2]).toBeCloseTo(-160 / RUBBLE.mass, 9);
     // the same slab as she passes under it at speed: driven down, and her speed forward kept
@@ -342,6 +343,26 @@ describe('the ram', () => {
     expect(rams[1].speed).toBeLessThan(RAM.speed);
     expect(rams[1].speed).toBeGreaterThanOrEqual(RAM.floor);
     expect(s.pos[0]).toBeGreaterThan(55.3 + FLIGHT.radius);
+  });
+
+  it('goes through a wide pane she strikes near its edge, and slides along a thing that will not give', () => {
+    // a pane 12 m wide, struck 5 m from its middle: its middle is out of the tube's reach, but she reaches the pane
+    const pane: Box = { lo: [50, -6, 0], hi: [50.05, 6, 30], building: 0, pane: true };
+    const world = new StandIn([pane]);
+    const s = airborne([40, 5, 10], [90, 0, 0]);
+    const { events } = fly(s, { forward: 1, yaw: 0 }, 0.4, world);
+    expect(events.filter((e) => e.type === 'ram')).toHaveLength(1);
+    expect(s.pos[0]).toBeGreaterThan(60);
+    // a world whose tube takes nothing out: she is not held against it ramming for ever, she slides
+    const stubborn = new StandIn([wall()]);
+    stubborn.tube = () => ({ pieces: 0, glass: 0, buildings: [] });
+    const t = airborne([40, 0, 10], [90 * Math.cos(1), 90 * Math.sin(1), 0]);
+    // (a quarter of a second: she reaches it, and has not yet slid off its end)
+    const hit = fly(t, { forward: 1, yaw: 1 }, 0.25, stubborn).events;
+    expect(hit.some((e) => e.type === 'ram')).toBe(false);
+    expect(hit.some((e) => e.type === 'bump')).toBe(true);
+    expect(t.pos[0]).toBeLessThan(50);
+    expect(Math.abs(t.vel[1])).toBeGreaterThan(5);
   });
 
   it('a glancing touch at speed slides: it is the speed into the wall that counts', () => {
@@ -518,6 +539,34 @@ describe('the blast', () => {
     expect(onGround.hit.kind).toBe('ground');
     expect(onGround.at[2]).toBeCloseTo(0.05, 6);
     expect(blastPoint(world, eye, [0, 0, 1], pilot)).toBeNull();
+  });
+});
+
+describe('the beams from her eyes', () => {
+  it('end on the first thing on the line of sight past her and cut into it; the ground is only scarred', () => {
+    const world = new StandIn([wall()]);
+    // the camera behind her, both looking along +x at the wall
+    const b = beamEnd(world, [0, 0, 10], [1, 0, 0], [5, 0, 10]);
+    expect(b.end[0]).toBeCloseTo(50 - 0.05, 6);
+    expect(b.cut).toEqual({ at: b.end, depth: LASER.depth });
+    // looking down at the ground
+    const g = beamEnd(new StandIn([]), [0, 0, 10], [0.6, 0, -0.8], [0.6, 0, 9.2]);
+    expect(g.end[2]).toBeCloseTo(0.05, 6);
+    expect(g.cut!.depth).toBeLessThan(0.2);
+  });
+
+  it('run out to their reach in open sky and cut nothing; what is between the camera and her does not stop them', () => {
+    const sky = beamEnd(new StandIn([]), [0, 0, 10], [1, 0, 0], [5, 0, 10]);
+    expect(sky.cut).toBeNull();
+    expect(sky.end[0]).toBeCloseTo(LASER.reach, 6);
+    // a wall between the camera and her, another beyond her: the beams start at her
+    const world = new StandIn([{ lo: [2, -20, 0], hi: [2.3, 20, 30], building: 0 }, wall()]);
+    expect(beamEnd(world, [0, 0, 10], [1, 0, 0], [5, 0, 10]).end[0]).toBeCloseTo(50 - 0.05, 6);
+  });
+
+  it('are on F, which the page keeps from the browser', () => {
+    expect(KEYS.laser).toEqual(['KeyF']);
+    expect(GAME_KEYS.has('KeyF')).toBe(true);
   });
 });
 

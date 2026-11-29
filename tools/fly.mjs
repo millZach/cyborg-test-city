@@ -4,7 +4,7 @@
 //   node tools/fly.mjs film     a real Edge window, the game stepped a fixed sixtieth of a second at a time and every
 //                               other step grabbed: captures/fly.mp4 (1280x720, 30 frames a second) and its contact
 //                               sheets: fly.sheet.jpg (a frame a second) and one each of the boost, the turn in the
-//                               crossroads, the slam, the ram and the pass through the falling tower (a frame every
+//                               crossroads, the slam, the beams, the ram and the pass through the falling tower (a frame every
 //                               1/15 or 1/10 s). `node tools/fly.mjs sheets` makes the sheets again from the last film.
 //   node tools/fly.mjs time     the same route free-running in a real window, nothing captured: frame times into
 //                               captures/fly-timings.json. `--headless` for no window, `--set name` to keep a run under a name.
@@ -68,7 +68,7 @@ async function gpuTurn(minutes = 20) {
 }
 
 // --- real input, as the DevTools protocol sends it: the same events a keyboard and a mouse make
-const KEYS = { KeyW: ['w', 87], KeyA: ['a', 65], KeyS: ['s', 83], KeyD: ['d', 68], KeyC: ['c', 67], KeyX: ['x', 88], KeyR: ['r', 82], KeyH: ['h', 72], Space: [' ', 32], ShiftLeft: ['Shift', 16], ControlLeft: ['Control', 17] };
+const KEYS = { KeyW: ['w', 87], KeyA: ['a', 65], KeyS: ['s', 83], KeyD: ['d', 68], KeyC: ['c', 67], KeyX: ['x', 88], KeyF: ['f', 70], KeyR: ['r', 82], KeyH: ['h', 72], Space: [' ', 32], ShiftLeft: ['Shift', 16], ControlLeft: ['Control', 17] };
 function hands(page, width, height) {
   const mouse = { x: Math.round(width / 2), y: Math.round(height / 2), sent: [0, 0] };
   return {
@@ -122,7 +122,7 @@ async function lookCheck(page, hand, before) {
   return { ok: off < 0.01, text: `look yaw ${after.yaw.toFixed(3)} against ${yaw.toFixed(3)} from the ${hand.mouse.sent[0]} px sent (${off < 0.01 ? 'as sent' : 'NOT what was sent: something else moved the mouse, or movement was lost'})` };
 }
 
-const summary = (s) => `at ${s.pos.map((v) => v.toFixed(0)).join(',')}  ${s.speed.toFixed(0)} m/s  ${s.mode}  damage $${Math.round(s.stats.damage).toLocaleString('en-US')}  glass ${s.stats.glassBroken}  loose ${s.stats.loose}  blocks ${s.stats.blocks}  down ${s.stats.buildingsDown}  rams ${s.tally.rams} slams ${s.tally.slams} boosts ${s.tally.boosts} blasts ${s.tally.blasts} rubble ${s.tally.rubble}`;
+const summary = (s) => `at ${s.pos.map((v) => v.toFixed(0)).join(',')}  ${s.speed.toFixed(0)} m/s  ${s.mode}  damage $${Math.round(s.stats.damage).toLocaleString('en-US')}  glass ${s.stats.glassBroken}  loose ${s.stats.loose}  blocks ${s.stats.blocks}  down ${s.stats.buildingsDown}  rams ${s.tally.rams} slams ${s.tally.slams} boosts ${s.tally.boosts} blasts ${s.tally.blasts} rubble ${s.tally.rubble} cars ${s.tally.cars} cut ${s.tally.cut}`;
 
 /** A contact sheet of `clip`: `count` frames, `across` to a row, from frame `first`, every `every` frames. */
 function sheetOf(clip, sheet, first, every, count, across = 4) {
@@ -189,7 +189,7 @@ function sheets(clip, name, seconds, log) {
   const beat = (pattern) => BEATS.find((b) => pattern.test(b[1]))?.[0] ?? null;
   // [sheet, the second it starts at, frames of the clip between its pictures]
   const close = [
-    ['boost', logged('boost dash'), 2], ['turn', beat(/turn round in/), 2], ['slam', logged('slam '), 3], ['ram', logged('ram '), 2], ['rubble', beat(/back through/), 3],
+    ['boost', logged('boost dash'), 2], ['turn', beat(/turn round in/), 2], ['slam', logged('slam '), 3], ['beam', beat(/beams across/), 3], ['ram', logged('ram '), 2], ['rubble', beat(/back through/), 3],
   ];
   for (const [what, at, every] of close) {
     if (at === null || at >= seconds) continue;
@@ -344,6 +344,7 @@ async function look() {
         next++;
       }
     }
+    console.log('log:\n  ' + (await page.evaluate('window.__fly.state()')).tally.log.join('\n  '));
   } catch (e) {
     console.log('FAILED:', e.message);
   }
