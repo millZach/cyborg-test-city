@@ -22,8 +22,9 @@
 //
 // The player is not a solver body. The solver has no continuous collision and its results come
 // back a frame or two late, so move the player on the CPU and ask `sweep` what it would hit.
-// To go through a building, call `tube` along the way the player went; to push loose rubble
-// aside, a small `tube` or a weak `blast` does it.
+// To go through a building, call `tube` along the way the player went. To fly through rubble
+// in the air, call `shove` every step with the stretch the player covered: it knocks loose
+// pieces aside, breaks nothing that stands, and says what momentum that took.
 
 import type * as THREE from 'three/webgpu';
 import type { District, MaterialName, Vec3 } from './types.ts';
@@ -57,6 +58,14 @@ export interface DamageReport {
   glass: number;
   /** Buildings whose structure was touched (indices into `district.buildings`). */
   buildings: number[];
+}
+
+/** What a `shove` met. */
+export interface ShoveReport {
+  /** Loose pieces knocked aside, and pieces knocked off a falling block. */
+  pieces: number;
+  /** The momentum they were given, tonne-metres a second: what hit them lost it. */
+  impulse: Vec3;
 }
 
 export interface SweepHit {
@@ -156,10 +165,22 @@ export interface World {
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
 
   /**
+   * A body that breaks nothing, flying from `from` to `to` at `velocity` (m/s) this step, a
+   * sphere of `radius`: rubble in the air that it touches is knocked aside, and a falling block
+   * it is inside loses the pieces it touches, which go on as loose rubble. A whole piece hit at
+   * 30 m/s or more breaks. What stands, rubble at rest and glass are not touched: `sweep` sees
+   * those. Loose pieces are taken to be where the solver last reported them (a twentieth of a
+   * second ago or so), moved on as they were then moving; one call shoves 24 pieces at most, and
+   * a piece once shoved is left alone for a fifth of a second. Nothing loose and nothing falling:
+   * it costs nothing.
+   */
+  shove(from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport;
+
+  /**
    * Swept capsule: the first thing a sphere of `radius` touches as its centre goes from `from`
    * to `to`, or null. Runs on the CPU against a coarse grid (the solver has no continuous
    * collision and answers late): standing pieces, glass, street things, rubble that has come to
-   * rest, and the ground. It does not see pieces in flight or a falling block. Corners are
+   * rest, and the ground. It does not see pieces in flight or a falling block (`shove` does). Corners are
    * square: a hit may be reported up to 0.41 radii early at a corner.
    */
   sweep(from: Vec3, to: Vec3, radius: number): SweepHit | null;

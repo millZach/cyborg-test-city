@@ -2,8 +2,10 @@
 // the fixed route in tools/fly-route.mjs.
 //
 //   node tools/fly.mjs film     a real Edge window, the game stepped a fixed sixtieth of a second at a time and every
-//                               other step grabbed: captures/fly.mp4 (1280x720, 30 frames a second) and two contact
-//                               sheets, fly.sheet.jpg (a frame a second) and fly.ram.sheet.jpg (the ram, a frame every 1/15 s)
+//                               other step grabbed: captures/fly.mp4 (1280x720, 30 frames a second) and its contact
+//                               sheets: fly.sheet.jpg (a frame a second) and one each of the boost, the turn in the
+//                               crossroads, the slam, the ram and the pass through the falling tower (a frame every
+//                               1/15 or 1/10 s). `node tools/fly.mjs sheets` makes the sheets again from the last film.
 //   node tools/fly.mjs time     the same route free-running in a real window, nothing captured: frame times into
 //                               captures/fly-timings.json. `--headless` for no window, `--set name` to keep a run under a name.
 //   node tools/fly.mjs plan     no browser and no GPU: where the route takes her through a stand-in for the district
@@ -120,7 +122,7 @@ async function lookCheck(page, hand, before) {
   return { ok: off < 0.01, text: `look yaw ${after.yaw.toFixed(3)} against ${yaw.toFixed(3)} from the ${hand.mouse.sent[0]} px sent (${off < 0.01 ? 'as sent' : 'NOT what was sent: something else moved the mouse, or movement was lost'})` };
 }
 
-const summary = (s) => `at ${s.pos.map((v) => v.toFixed(0)).join(',')}  ${s.speed.toFixed(0)} m/s  ${s.mode}  damage $${Math.round(s.stats.damage).toLocaleString('en-US')}  glass ${s.stats.glassBroken}  loose ${s.stats.loose}  down ${s.stats.buildingsDown}  rams ${s.tally.rams} slams ${s.tally.slams} boosts ${s.tally.boosts} blasts ${s.tally.blasts}`;
+const summary = (s) => `at ${s.pos.map((v) => v.toFixed(0)).join(',')}  ${s.speed.toFixed(0)} m/s  ${s.mode}  damage $${Math.round(s.stats.damage).toLocaleString('en-US')}  glass ${s.stats.glassBroken}  loose ${s.stats.loose}  blocks ${s.stats.blocks}  down ${s.stats.buildingsDown}  rams ${s.tally.rams} slams ${s.tally.slams} boosts ${s.tally.boosts} blasts ${s.tally.blasts} rubble ${s.tally.rubble}`;
 
 /** A contact sheet of `clip`: `count` frames, `across` to a row, from frame `first`, every `every` frames. */
 function sheetOf(clip, sheet, first, every, count, across = 4) {
@@ -134,7 +136,7 @@ function sheetOf(clip, sheet, first, every, count, across = 4) {
 async function plan() {
   const { StandIn } = await import('../tests/standin.ts');
   const { blastPoint, length, lookDirection, startOf, startOnGround, stepFlight } = await import('../src/flight/controller.ts');
-  const { newChase, stepChase } = await import('../src/flight/chase.ts');
+  const { newChase, slamLook, slamView, stepChase } = await import('../src/flight/chase.ts');
   const { inputFrom, turnLook } = await import('../src/flight/input.ts');
   const world = StandIn.ofDistrict(Number(flag('seed', 7)));
   const d = world.district;
@@ -154,7 +156,7 @@ async function plan() {
     for (let i = 0; i < STEPS; i++) {
       for (const e of stepFlight(s, inputFrom(held, look), 1 / 60, world)) {
         if (e.type === 'ram') console.log(`${where()}   RAM ${number(e.building)} at ${e.speed.toFixed(0)} m/s: ${e.pieces} pieces, ${e.glass} panes`);
-        else if (e.type === 'slam') console.log(`${where()}   SLAM at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)}`);
+        else if (e.type === 'slam') slamView(chase), console.log(`${where()}   SLAM at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)}`);
         else if (e.type === 'wave') continue;
         else console.log(`${where()}   ${e.type}${e.phase ? ' ' + e.phase : ''}${e.speed ? ' ' + e.speed.toFixed(0) + ' m/s' : ''}`);
       }
@@ -162,6 +164,7 @@ async function plan() {
         const target = blastPoint(world, view.eye, lookDirection(look.yaw, look.pitch), s.pos);
         console.log(`${where()}   BLAST ${target ? `at ${target.at.map((v) => v.toFixed(0)).join(',')} in ${target.hit.kind === 'ground' ? 'the ground' : number(target.hit.building)}, ${target.hit.distance.toFixed(0)} m off` : 'into the sky'}`);
       }
+      slamLook(chase, look, 1 / 60);
       view = stepChase(chase, s, look, 1 / 60, (a, b, r) => world.sweep(a, b, r), s.boost.phase !== 'ready');
       closest = Math.min(closest, view.distance);
     }
@@ -170,6 +173,28 @@ async function plan() {
   const waves = world.calls.pressureWave;
   console.log(`\nthe pressure wave: ${waves.length} stretches, ${waves.reduce((a, w) => a + w.glass, 0)} panes; tubes: ${world.calls.tube.length}, ${world.calls.tube.reduce((a, t) => a + t.pieces, 0)} pieces; ground shocks: ${world.calls.groundShock.map((g) => `at ${g.at.map((v) => v.toFixed(0)).join(',')} r ${g.radius.toFixed(1)}`).join('; ') || 'none'}`);
   console.log(`the camera's nearest to her: ${closest.toFixed(2)} m. (A stand-in: nothing falls down, and the blasts break nothing.)`);
+}
+
+/**
+ * The contact sheets of a filmed run: a frame a second from half a second in, and a close look at
+ * each thing the route is there to show, timed from the run's own log (or, where the log has no
+ * line for it, from the route's beats).
+ */
+function sheets(clip, name, seconds, log) {
+  sheetOf(clip, resolve(CAPTURES, `${name}.sheet.jpg`), FPS / 2, FPS, Math.floor(seconds));
+  const logged = (pattern) => {
+    const hit = log.map((l) => new RegExp(`^([\\d.]+) ${pattern}`).exec(l)).find(Boolean);
+    return hit ? Number(hit[1]) : null;
+  };
+  const beat = (pattern) => BEATS.find((b) => pattern.test(b[1]))?.[0] ?? null;
+  // [sheet, the second it starts at, frames of the clip between its pictures]
+  const close = [
+    ['boost', logged('boost dash'), 2], ['turn', beat(/turn round in/), 2], ['slam', logged('slam '), 3], ['ram', logged('ram '), 2], ['rubble', beat(/back through/), 3],
+  ];
+  for (const [what, at, every] of close) {
+    if (at === null || at >= seconds) continue;
+    sheetOf(clip, resolve(CAPTURES, `${name}.${what}.sheet.jpg`), Math.max(0, Math.round((at - (what === 'ram' ? 0.5 : 0.2)) * FPS)), every, 16);
+  }
 }
 
 async function film() {
@@ -218,10 +243,7 @@ async function film() {
     if (!check.ok || code !== 0) throw new Error(`not a good run: the clip is left at ${part}, and the last good clip and sheets are untouched`);
     renameSync(part, clip);
     writeFileSync(resolve(CAPTURES, `${name}.film.json`), JSON.stringify({ when: new Date().toISOString(), seconds, fps: FPS, adapter, query: PLAYED, lookAsSent: check.ok, end: { ...end, held: undefined }, beats: BEATS }, null, 2));
-    // a frame a second from half a second in; and the ram, a frame every fifteenth of a second from just before it
-    sheetOf(clip, resolve(CAPTURES, `${name}.sheet.jpg`), FPS / 2, FPS, Math.floor(seconds));
-    const ram = end.tally.log.map((l) => /^([\d.]+) ram /.exec(l)).find(Boolean);
-    if (ram) sheetOf(clip, resolve(CAPTURES, `${name}.ram.sheet.jpg`), Math.max(0, Math.round((Number(ram[1]) - 0.5) * FPS)), 2, 16);
+    sheets(clip, name, seconds, end.tally.log);
     console.log(`${existsSync(clip) ? (statSync(clip).size / 1e6).toFixed(1) + ' MB clip' : 'NO CLIP'} at ${clip}`);
   } catch (e) {
     failed = true;
@@ -393,11 +415,16 @@ async function lock() {
 }
 
 if (mode === 'plan') await plan();
+else if (mode === 'sheets') {
+  const name = flag('name', 'fly');
+  const run = JSON.parse(readFileSync(resolve(CAPTURES, `${name}.film.json`), 'utf8'));
+  sheets(resolve(CAPTURES, `${name}.mp4`), name, run.seconds, run.end.tally.log);
+}
 else if (mode === 'film') await film();
 else if (mode === 'time') await time();
 else if (mode === 'look') await look();
 else if (mode === 'lock') await lock();
 else {
-  console.log('usage: node tools/fly.mjs film | time | plan | look --at 3,8.5 | lock   (see the top of the file)');
+  console.log('usage: node tools/fly.mjs film | sheets | time | plan | look --at 3,8.5 | lock   (see the top of the file)');
   process.exit(2);
 }

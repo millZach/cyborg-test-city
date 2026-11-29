@@ -10,13 +10,14 @@ import type * as THREE from 'three/webgpu';
 import { Effects, DUST } from '../render/effects.ts';
 import { MAX_BLOCKS, PieceMeshes } from '../render/pieces.ts';
 import { SUN, View } from '../render/view.ts';
-import type { DamageReport, SweepHit, World, WorldEvents, WorldOptions, WorldStats } from './api.ts';
+import type { DamageReport, ShoveReport, SweepHit, World, WorldEvents, WorldOptions, WorldStats } from './api.ts';
 import { Bodies, type Motion, type Readback, State } from './bodies.ts';
 import { BRICK_TONE } from './building.ts';
 import { type BlockSpec, COLLAPSE, FallingBlock, type StoreyBand } from './collapse.ts';
 import { generateDistrict } from './generate.ts';
 import { CollisionGrid } from './grid.ts';
-import { normalize, qjitter, qmul, segmentDistance } from './math.ts';
+import { normalize, qjitter, qmul, qrot, segmentDistance } from './math.ts';
+import { knock, SHOVE, touch } from './shove.ts';
 import { type Part, Structure } from './structure.ts';
 import { CLEAR, type District, G, H, Kind, Material, MATERIAL_NAMES, type Pane, type Piece, type Vec3 } from './types.ts';
 
@@ -95,6 +96,8 @@ export class DistrictWorld implements World {
   private readonly paneAlive: Uint8Array;
   private readonly hosted = new Map<number, number[]>();
   private readonly queued: Uint8Array;
+  /** When each piece was last shoved (world time). */
+  private readonly shoved: Float64Array;
   private releases: Release[] = [];
   private glassQueue: { t: number; pane: number; cause: Cause; push: Vec3 }[] = [];
   private readonly blocks: (BlockRun | null)[] = new Array(MAX_BLOCKS).fill(null);
@@ -154,6 +157,7 @@ export class DistrictWorld implements World {
       else this.hosted.set(p.host, [p.id]);
     }
     this.queued = new Uint8Array(this.pieces.length);
+    this.shoved = new Float64Array(this.pieces.length).fill(-Infinity);
     this.waveAt = new Float64Array(district.buildings.length).fill(Infinity);
     this.fallAt = new Float64Array(district.buildings.length).fill(Infinity);
     this.down = new Uint8Array(district.buildings.length);
@@ -546,6 +550,75 @@ export class DistrictWorld implements World {
       glass++;
     }
     return { pieces: 0, glass, buildings: [] };
+  }
+
+  shove(from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport {
+    const { bodies, pieces } = this;
+    const now = this.time;
+    const impulse: Vec3 = [0, 0, 0];
+    let n = 0;
+    const took = (k: { impulse: Vec3 }) => {
+      n++;
+      for (let a = 0; a < 3; a++) impulse[a] += k.impulse[a];
+    };
+    const spin = (): Vec3 => [rand(-4, 4), rand(-4, 4), rand(-3, 3)];
+    // loose pieces in flight, where the solver last had them and moved on from there
+    if (bodies.loose.size) {
+      const reach = radius + 4.5;
+      const lo = [0, 1, 2].map((a) => Math.min(from[a], to[a]) - reach);
+      const hi = [0, 1, 2].map((a) => Math.max(from[a], to[a]) + reach);
+      const thrown: number[] = [];
+      const motion = new Map<number, Motion>();
+      for (const id of bodies.loose) {
+        if (thrown.length >= SHOVE.most) break;
+        if (now - this.shoved[id] < SHOVE.rest || this.queued[id]) continue;
+        const c = bodies.estimate(id);
+        if (c[0] < lo[0] || c[0] > hi[0] || c[1] < lo[1] || c[1] > hi[1] || c[2] < lo[2] || c[2] > hi[2]) continue;
+        const rot = bodies.rot.subarray(4 * id, 4 * id + 4);
+        const dir = touch(from, to, radius, c, rot, bodies.size.subarray(3 * id, 3 * id + 3));
+        const k = dir && knock(dir, velocity, bodies.vel.subarray(3 * id, 3 * id + 3), pieces[id].mass);
+        if (!k) continue;
+        const p = pieces[id];
+        bodies.place(id, c, rot);
+        if (k.closing >= SHOVE.breakAt && !bodies.broken[id] && p.prop < 0 && Math.max(p.size[0], p.size[1], p.size[2]) >= 0.9) {
+          // hit hard and whole: it breaks, as a piece that lands does
+          const thin = p.size.indexOf(Math.min(...p.size));
+          bodies.breakUp(id, [0, 1, 2].map((a) => (a === thin ? 1 : rand(0.6, 0.9))));
+          this.effects.chips(c, k.v, 3, Math.min(10, k.closing * 0.15), now, 0.45, this.toneOf(p));
+          this.effects.wisp(c, k.v, this.dustOf(p));
+        }
+        motion.set(id, { v: k.v, w: spin() });
+        thrown.push(id);
+        this.shoved[id] = now;
+        took(k);
+      }
+      if (thrown.length) bodies.rewrite(thrown, (i) => motion.get(i)!);
+    }
+    // falling blocks: the pieces riding one are where they were built, in the block's own frame
+    for (const run of this.blocks) {
+      if (!run || !run.carried.size) continue;
+      const { fb } = run;
+      const a = fb.home(from), b = fb.home(to);
+      const lo = [0, 1, 2].map((k) => Math.min(a[k], b[k]) - radius);
+      const hi = [0, 1, 2].map((k) => Math.max(a[k], b[k]) + radius);
+      if ([0, 1, 2].some((k) => hi[k] < fb.spec.lo[k] || lo[k] > fb.spec.hi[k])) continue;
+      let shed = 0;
+      for (const id of run.carried) {
+        if (shed >= SHOVE.most) break;
+        const p = pieces[id];
+        if ([0, 1, 2].some((k) => hi[k] < p.pos[k] - p.size[k] / 2 || lo[k] > p.pos[k] + p.size[k] / 2)) continue;
+        const dir = touch(a, b, radius, p.pos, [0, 0, 0, 1], p.size);
+        if (!dir) continue;
+        const moving = fb.velocityAt(fb.place(p.pos));
+        const k = knock(qrot(fb.rot, dir), velocity, moving, p.mass);
+        if (!k) continue;
+        // (a piece that comes off a block goes on at three quarters of the block's speed there, plus this kick)
+        this.shed(run, id, [k.v[0] - moving[0] * 0.75, k.v[1] - moving[1] * 0.75, k.v[2] - moving[2] * 0.75], k.closing >= SHOVE.breakAt && p.kind !== Kind.Car ? 'chunk' : 'loose');
+        shed++;
+        took(k);
+      }
+    }
+    return { pieces: n, impulse };
   }
 
   // ------------------------------------------------------------------------------------------
@@ -991,6 +1064,7 @@ export class DistrictWorld implements World {
     this.releases = [];
     this.glassQueue = [];
     this.queued.fill(0);
+    this.shoved.fill(-Infinity);
     this.waveAt.fill(Infinity);
     this.fallAt.fill(Infinity);
     this.down.fill(0);

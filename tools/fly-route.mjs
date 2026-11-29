@@ -1,8 +1,10 @@
 // The filmed route: what a player's hands do, second by second, as key presses, mouse movement
 // and clicks. tools/fly.mjs plays it into fly.html with real input, and plans it without a GPU.
 //
-//   take off, cruise south down the west street, turn back, boost north up the east street,
-//   turn back, ram through a building, climb, dive slam on a crossroads, blast the tall tower.
+//   take off, boost south down the west street, a wide fast turn in the desert onto the east
+//   street, a tight turn round inside a crossroads, climb, dive slam in the parking lot, blast the
+//   tower, fly through what the blasts threw and on through the tower, turn round, back through
+//   its top as it comes down, and watch it go.
 //
 // Times are seconds from the start and are played at 30 a second (every second step of the
 // game's sixty). `turn` is degrees: right and up are positive, as the mouse moves.
@@ -21,37 +23,44 @@ export const SECONDS = 24;
 
 /** The beats, for the log and the contact sheets. */
 export const BEATS = [
-  [0.4, 'take off'], [1, 'cruise down the west street'], [4, 'turn back'], [5, 'boost up the east street'], [6.6, 'turn back'], [10.4, 'ram through building 27'], [10.8, 'climb'], [12.3, 'dive'], [14, 'slam in the parking lot'], [15.7, 'blast building 27'],
+  [0.4, 'take off'], [1.6, 'boost down the west street'], [3.35, 'a wide turn onto the east street'], [8.13, 'turn round in the crossroads'], [8.8, 'climb over the parking lot'], [10.4, 'dive'],
+  [11.6, 'slam in the parking lot'], [14.2, 'blast building 27'], [15, 'through the rubble and the tower'], [17.9, 'turn round'], [19.3, 'back through its top as it falls'], [20.4, 'watch it go'],
 ];
 
 const ROUTE = [
-  // take off, and up to the middle of the sixth storey (18 m)
+  // take off, and forward
   { t: 0.4, down: 'Space' },
   { t: 1.5333, up: 'Space' },
-  // cruise south down the west street
   { t: 1.0, down: 'KeyW' },
-  // turn back to the left onto the east street
-  { t: 4.03, turn: [-180, 0], over: 0.9 },
-  // boost north up it
-  { t: 4.77, down: 'ShiftLeft' },
-  { t: 4.92, up: 'ShiftLeft' },
-  // turn back to the right, and a little more, to come down on the east side of building 27
-  { t: 6.57, turn: [190, 0], over: 0.9 },
-  { t: 9.47, turn: [-10, 0], over: 0.2 },
-  // (the ram: straight through its outer bay, between the columns and between the floors)
-  // climb over the parking lot, and stop at the top
-  { t: 10.77, turn: [0, 78], over: 0.15 },
-  { t: 11.2, up: 'KeyW' },
-  // look down at the lot, and dive
-  { t: 11.7, turn: [90, -161], over: 0.45 },
-  { t: 12.3, down: 'KeyW' },
-  // (the slam)
-  { t: 14.2, up: 'KeyW' },
-  // up again, face the tower she went through, and blast it
-  { t: 14.2, turn: [90, 104], over: 0.8 },
-  { t: 14.8, down: 'Space' },
-  { t: 15.4, up: 'Space' },
-  { t: 15.7, click: true }, { t: 16.05, click: true }, { t: 16.4, click: true }, { t: 16.75, click: true },
+  // boost south down the west street
+  { t: 1.6, down: 'ShiftLeft' },
+  { t: 1.75, up: 'ShiftLeft' },
+  // out in the desert: a slow sweep of the mouse, a wide turn at speed, onto the line of the east street
+  { t: 3.35, turn: [-180, 0], over: 0.97 },
+  // north up it, and in the crossroads a quick half turn of the mouse: she sheds her speed and comes round inside it
+  { t: 8.13, turn: [180, 0], over: 0.4 },
+  // up and across to over the parking lot, and stop
+  { t: 8.8, turn: [-35, 36], over: 0.25 },
+  { t: 9.5, up: 'KeyW' },
+  // face the tower beyond the lot, look down, and dive
+  { t: 9.8, turn: [-152, -116], over: 0.5 },
+  { t: 10.4, down: 'KeyW' },
+  // (the slam: the camera backs off and the line of sight is brought up to 36 degrees down)
+  { t: 12.2, up: 'KeyW' },
+  // up, look at the tower, and blast it
+  { t: 13.3, down: 'Space' },
+  { t: 13.9, up: 'Space' },
+  { t: 13.3, turn: [0, 58], over: 0.5 },
+  { t: 14.2, click: true }, { t: 14.55, click: true }, { t: 14.9, click: true },
+  // into what the blasts threw out, level off, and on through the tower between two floors
+  { t: 15.0, down: 'KeyW' },
+  { t: 16.2, turn: [0, -22], over: 0.1 },
+  // out the far side: turn round and come back through its top, which is on its way down by now
+  { t: 17.9, turn: [180, 8], over: 0.4 },
+  { t: 19.9, turn: [0, -8], over: 0.1 },
+  // stop over the lot, and look back at it
+  { t: 20.3, up: 'KeyW' },
+  { t: 20.4, turn: [180, -18], over: 0.5 },
 ];
 
 /**

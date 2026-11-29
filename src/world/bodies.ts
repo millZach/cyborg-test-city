@@ -89,6 +89,8 @@ export class Bodies {
   private readonly dirty = new Set<number>();
   private readonly speedWas: Float32Array;
   private readonly stillFor: Float32Array;
+  /** The time each piece's `pos` and `vel` are of: when it was let loose, or when the read that last brought them back was asked for. */
+  private readonly seen: Float32Array;
   /**
    * A count of writes to the solver, and the count at each piece's last write: a readback that
    * was asked for before a piece was rewritten still holds that piece's old body, and must not be believed.
@@ -126,6 +128,7 @@ export class Bodies {
     this.broken = new Uint8Array(n);
     this.speedWas = new Float32Array(n);
     this.stillFor = new Float32Array(n);
+    this.seen = new Float32Array(n);
     this.wrote = new Uint32Array(n);
     this.box = new Float32Array(4 * (n + 1));
     this.frame = new Float32Array(4 * (n + 1));
@@ -195,6 +198,7 @@ export class Bodies {
       this.vel.set(m.v, 3 * i);
       this.speedWas[i] = Math.hypot(m.v[0], m.v[1], m.v[2]);
       this.stillFor[i] = 0;
+      this.seen[i] = this.time;
       this.state[i] = State.Loose;
       this.loose.add(i);
       this.dirty.add(i);
@@ -393,6 +397,7 @@ export class Bodies {
     const epoch = this.epoch;
     const asked = this.serial;
     const since = this.time - this.readAt;
+    const when = this.time;
     this.readAt = this.time;
     const pending = Promise.all([this.solver.readBodies(), this.solver.readCounters()]);
     this.reading = pending;
@@ -421,6 +426,7 @@ export class Bodies {
       this.pos[3 * i] = x; this.pos[3 * i + 1] = y; this.pos[3 * i + 2] = z;
       this.rot[4 * i] = B[o + B_ROT]; this.rot[4 * i + 1] = B[o + B_ROT + 1]; this.rot[4 * i + 2] = B[o + B_ROT + 2]; this.rot[4 * i + 3] = B[o + B_ROT + 3];
       this.vel[3 * i] = vx; this.vel[3 * i + 1] = vy; this.vel[3 * i + 2] = vz;
+      this.seen[i] = when;
       const speed = Math.hypot(vx, vy, vz);
       const spin = Math.hypot(B[o + B_ANGVEL], B[o + B_ANGVEL + 1], B[o + B_ANGVEL + 2]);
       const lost = this.speedWas[i] - speed;
@@ -432,6 +438,16 @@ export class Bodies {
     // (bodies gone to nowhere: the solver has blown up. Stop stepping rather than hang the GPU.)
     if (bad > 20) this.bad = bad;
     return out;
+  }
+
+  /**
+   * Where loose piece `i` should be now: where the solver last had it, moved on as it was then
+   * moving and falling. The solver's answer is a twentieth of a second old or so, and a piece in
+   * flight covers a metre in that.
+   */
+  estimate(i: number): [number, number, number] {
+    const t = Math.max(0, Math.min(0.25, this.time - this.seen[i]));
+    return [this.pos[3 * i] + this.vel[3 * i] * t, this.pos[3 * i + 1] + this.vel[3 * i + 1] * t, Math.max(0.05, this.pos[3 * i + 2] + this.vel[3 * i + 2] * t - (G * t * t) / 2)];
   }
 
   /** The world-space box (lo, hi) that holds piece `i` where it lies. */

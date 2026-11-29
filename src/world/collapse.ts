@@ -22,7 +22,7 @@
 // Verdure's one-dimensional model of progressive collapse (2007); the numbers are tuned for the
 // look (a 20-storey block down in five to six seconds), not taken from it.
 
-import { cross, qnormalize, qrot } from './math.ts';
+import { cross, qconj, qnormalize, qrot } from './math.ts';
 import { G, type Quat, type Vec3 } from './types.ts';
 
 export const COLLAPSE = {
@@ -151,6 +151,13 @@ export class FallingBlock {
     const c = this.spec.com;
     const r = qrot(this.rot, [home[0] - c[0], home[1] - c[1], home[2] - c[2]]);
     return [this.pos[0] + r[0], this.pos[1] + r[1], this.pos[2] + r[2]];
+  }
+
+  /** Where the point now at `at` was when the block was made: the other way round from `place`. */
+  home(at: ArrayLike<number>): Vec3 {
+    const c = this.spec.com;
+    const r = qrot(qconj(this.rot), [at[0] - this.pos[0], at[1] - this.pos[1], at[2] - this.pos[2]]);
+    return [c[0] + r[0], c[1] + r[1], c[2] + r[2]];
   }
 
   /** The velocity of the block's material at world point `at`. */
