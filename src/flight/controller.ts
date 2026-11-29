@@ -11,6 +11,8 @@
 //   slam    into the ground from above faster than SLAM.speed: the ground shock, and she lands hard
 //   fall    X cuts the thrust and she drops; a thrust key relights it
 //   rubble  loose pieces in the air and falling blocks: she knocks them aside and they knock her
+//   beams   from her eyes along the line of sight, while held: they cut what they strike (the page
+//           fires them, as it fires the blast, because where they strike depends on the camera)
 //
 // Units and axes are the world's: metres, seconds, z up. Angles: yaw turns about z from +x
 // towards +y, pitch lifts the line of sight.
@@ -104,13 +106,23 @@ export const RUBBLE = {
   /** Tonnes she counts as when rubble takes momentum off her: herself, and the thrust behind her. */
   mass: 12,
   /**
-   * The speed rubble never takes her below, the way she was going: a little over the ram's
-   * threshold. Slower than that, a building full of loose rubble that she flew into through a
-   * hole would hold her: she could no longer punch her way out through its far wall.
+   * Rubble slows her, the way she was going, to this and no further: a little over the ram's
+   * threshold. Slower than that it does not slow her at all. Otherwise a building full of loose
+   * rubble that she flew into would hold her: she could no longer punch her way out through its
+   * far wall.
    */
   floor: 36,
   /** A knock of less than this (m/s) is not told to the page. */
   felt: 1.5,
+};
+
+export const LASER = {
+  /** How far the beams reach (m). */
+  reach: 600,
+  /** Seconds between the cuts they make while they are held, and how deep and how wide each cut is (m). */
+  every: 0.08,
+  depth: 2.2,
+  radius: 0.7,
 };
 
 export const SLAM = {
@@ -313,17 +325,19 @@ export function rams(kind: SweepHit['kind'], into: number, committed = false): b
 export const speedAfterRam = (speed: number, pieces: number, panes = 0): number => Math.min(speed, Math.max(RAM.floor, speed - RAM.loss - RAM.lossPerPiece * pieces - RAM.lossPerPane * panes));
 
 /**
- * Her velocity after rubble has taken `impulse` (tonne-metres a second) off her. It slows her
- * the way she was going, to no less than RUBBLE.floor if she was faster than that, and knocks
- * her whichever way the rubble was going, without limit: a slab coming down on her takes her with it.
+ * Her velocity after rubble has taken `impulse` (tonne-metres a second) off her. The way she
+ * was going it slows her to RUBBLE.floor and no further (already slower, she keeps what she has);
+ * across that it knocks her whichever way the rubble was going, without limit: a slab coming
+ * down on her takes her with it.
  */
 export function knocked(v: Vec3, impulse: Vec3): Vec3 {
   const speed = length(v);
   const next = sub(v, scale(impulse, 1 / RUBBLE.mass));
-  if (speed < RUBBLE.floor) return next;
+  if (speed < 1e-6) return next;
   const dir = scale(v, 1 / speed);
   const along = dot(next, dir);
-  return along >= RUBBLE.floor ? next : add(next, scale(dir, RUBBLE.floor - along));
+  const least = Math.min(speed, RUBBLE.floor);
+  return along >= least ? next : add(next, scale(dir, least - along));
 }
 
 /** Is a touch on the ground at `into` m/s downwards a slam? */
@@ -357,17 +371,32 @@ export function animationFor(s: Pick<FlightState, 'mode' | 'landing' | 'vel' | '
   return { set: 'flight', fly: smoothstep(FLIGHT.hoverSpeed * 0.8, FLIGHT.hoverSpeed * 2, length(s.vel)), play: 'loop' };
 }
 
+/** The first thing on the line of sight along `forward` from the camera at `eye`, past the pilot (nothing between the camera and her counts), within `reach`. */
+export function sight(world: Pick<WorldPort, 'sweep'>, eye: Vec3, forward: Vec3, pilot: Vec3, reach: number): SweepHit | null {
+  const from = add(eye, scale(forward, Math.max(0, dot(sub(pilot, eye), forward))));
+  return world.sweep(from, add(from, scale(forward, reach)), 0.05);
+}
+
 /**
  * Where a blast fired along `forward` from the camera at `eye` lands: the first thing on the
  * line of sight past the pilot, 3 m into it (so it bursts inside a wall, not on its face), or
  * on the ground where it touches. Null when the line of sight meets nothing within `reach`.
  */
 export function blastPoint(world: Pick<WorldPort, 'sweep'>, eye: Vec3, forward: Vec3, pilot: Vec3, reach = 900): { at: Vec3; hit: SweepHit } | null {
-  // (start level with her, so nothing between the camera and her is hit)
-  const from = add(eye, scale(forward, Math.max(0, dot(sub(pilot, eye), forward))));
-  const hit = world.sweep(from, add(from, scale(forward, reach)), 0.05);
+  const hit = sight(world, eye, forward, pilot, reach);
   if (!hit) return null;
   return { at: hit.kind === 'ground' ? hit.point : add(hit.point, scale(forward, 3)), hit };
+}
+
+/**
+ * Where the beams from her eyes end, and what they cut there: the first thing on the line of
+ * sight, cut LASER.depth deep (the ground is only scarred: a hand's depth), or nothing, the
+ * beams running out to LASER.reach in open sky.
+ */
+export function beamEnd(world: Pick<WorldPort, 'sweep'>, eye: Vec3, forward: Vec3, pilot: Vec3): { end: Vec3; cut: { at: Vec3; depth: number } | null } {
+  const hit = sight(world, eye, forward, pilot, LASER.reach);
+  if (!hit) return { end: add(eye, scale(forward, LASER.reach)), cut: null };
+  return { end: hit.point, cut: { at: hit.point, depth: hit.kind === 'ground' ? 0.1 : LASER.depth } };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -423,16 +452,22 @@ function advance(s: FlightState, input: FlightInput, dt: number, world: WorldPor
       land(s, 'soft');
       return;
     }
-    if (punched < 2 && rams(hit.kind, into, s.ramFor > 0)) {
+    if (rams(hit.kind, into, s.ramFor > 0)) {
+      // (two punches a step at most. A third thing in her way waits for the next step, and she keeps
+      // her speed for it: sliding here would take all of it, head on, and leave her stopped inside the building)
+      if (punched >= 2) return;
       // through it: a tube from just behind her to as far as she goes this step and a little on
       const report = world.tube(sub(s.pos, dir), add(s.pos, scale(dir, speed * left + RAM.lead)), RAM.radius, speed);
-      const after = speedAfterRam(speed, report.pieces, report.glass);
-      s.vel = scale(dir, after);
-      if (s.boost.phase === 'dash') s.boost.scale *= after / speed;
-      s.ramFor = RAM.commit;
       punched++;
-      events.push({ type: 'ram', at: [s.pos[0], s.pos[1], s.pos[2]], speed, pieces: report.pieces, glass: report.glass, building: hit.building });
-      continue;
+      if (report.pieces + report.glass > 0) {
+        const after = speedAfterRam(speed, report.pieces, report.glass);
+        s.vel = scale(dir, after);
+        if (s.boost.phase === 'dash') s.boost.scale *= after / speed;
+        s.ramFor = RAM.commit;
+        events.push({ type: 'ram', at: [s.pos[0], s.pos[1], s.pos[2]], speed, pieces: report.pieces, glass: report.glass, building: hit.building });
+        continue;
+      }
+      // (nothing gave: whatever she touched is not coming out of her way, and she slides along it)
     }
     // too slow, or a glancing touch: she slides along it
     if (into > 0) {

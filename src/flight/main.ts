@@ -9,12 +9,14 @@
 //      send theirs, so a real mouse passing over the window in the middle of a run changes nothing)
 //      &film=1 (fixed steps, driven by tools/fly.mjs)
 // Keys: W A S D move, Space up, C or Ctrl down, Shift boost, X cut thrust, R reset the district,
-//       H hide the readout. Mouse looks; click fires a blast at what the crosshair is on.
+//       H hide the readout. Mouse looks; click fires a blast at what the crosshair is on; F or the
+//       right button, held, fires the beams from her eyes at it.
 
 import * as THREE from 'three/webgpu';
 import { createWorld, type Vec3, type World } from '../world/api.ts';
+import { Beams } from './beams.ts';
 import { type ChaseView, newChase, shake, slamLook, slamView, stepChase } from './chase.ts';
-import { blastPoint, BOOST, FLIGHT, type FlightEvent, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
+import { beamEnd, blastPoint, BOOST, FLIGHT, type FlightEvent, LASER, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
 import { codeOf, GAME_KEYS, inputFrom, KEYS, SENSITIVITY, turnLook } from './input.ts';
 import { Pilot } from './pilot.ts';
 
@@ -33,6 +35,8 @@ const opt = {
 
 /** The blast a click fires: its radius and power, seconds between shots, and how long its flash is drawn. */
 const BLAST = { radius: 8, power: 1, every: 0.3, flash: 0.14 };
+/** The jets on the ground: under this height (m) they raise dust, a puff every so many seconds. */
+const WASH = { under: 9, every: 0.06 };
 const DT = 1 / 60;
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
@@ -45,6 +49,7 @@ type Loose = any;
 async function start(): Promise<void> {
   const world: World = await createWorld({ canvas, seed: opt.seed, dust: opt.dust });
   const pilot = await Pilot.load(world.scene, import.meta.env.BASE_URL);
+  const beams = new Beams(world.scene, pilot.glowMap);
   const errors: string[] = [];
   ((world.renderer.backend as Loose).device as GPUDevice | undefined)?.addEventListener('uncapturederror', (e) => {
     if (errors.length < 20) errors.push(String((e as GPUUncapturedErrorEvent).error?.message ?? e).slice(0, 400));
@@ -86,7 +91,7 @@ async function start(): Promise<void> {
   };
 
   // --- what has happened, for the readout and the tools
-  const tally = { takeoffs: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, buildingsDown: [] as string[], log: [] as string[] };
+  const tally = { takeoffs: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] as string[], log: [] as string[] };
   const note = (text: string) => {
     tally.log.push(`${state.time.toFixed(2)} ${text}`);
     if (tally.log.length > 80) tally.log.shift();
@@ -94,6 +99,12 @@ async function start(): Promise<void> {
   world.on('buildingDown', (e) => {
     tally.buildingsDown.push(e.number);
     note(`building ${e.number} down`);
+  });
+  world.on('carExploded', (e) => {
+    tally.cars++;
+    note(`a car goes up${e.chain ? ' (set off by the one beside it)' : ''}`);
+    // (felt from close by, seen from far off)
+    shake(chase, Math.max(0, 0.75 * (1 - Math.hypot(e.at[0] - state.pos[0], e.at[1] - state.pos[1], e.at[2] - state.pos[2]) / 70)));
   });
   let lastRam = -9;
   let lastRubble = -9;
@@ -128,6 +139,7 @@ async function start(): Promise<void> {
         note(`boost ${e.phase}`);
       } else if (e.type === 'wave') tally.waveGlass += e.glass;
       else if (e.type === 'bump') {
+        if (e.speed >= 15) note(`bump: ${e.speed.toFixed(0)} m/s into something she did not go through`);
         tally.bumps++;
         shake(chase, Math.min(0.35, e.speed / 70));
       } else if (e.type === 'rubble') {
@@ -146,11 +158,16 @@ async function start(): Promise<void> {
   const looking = () => !opt.lock || locked();
   let wantFire = false;
   let fireIn = 0;
+  /** The beams: the right button is down, seconds until their next cut, and where they end now (null: off). */
+  let beamButton = false;
+  let cutIn = 0;
+  let beamTo: Vec3 | null = null;
+  let washIn = 0;
   /** Why the browser would not lock the pointer, each time it would not (for the tools). */
   const lockRefused: string[] = [];
   const reset = () => {
     world.reset();
-    Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, buildingsDown: [] });
+    Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] });
     note('district reset');
   };
   addEventListener('keydown', (e) => {
@@ -166,7 +183,12 @@ async function start(): Promise<void> {
   addEventListener('blur', () => held.clear());
   const mine = (e: MouseEvent) => !opt.marked || (e.altKey && e.metaKey);
   let lastMarked: { x: number; y: number } | null = null;
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  addEventListener('mouseup', (e) => {
+    if (e.button === 2) beamButton = false;
+  });
   canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 2 && mine(e) && looking()) beamButton = true;
     if (e.button !== 0 || !mine(e)) return;
     if (opt.lock && !locked()) {
       // (raw mouse movement where the browser has it, plain pointer lock where it has not; a window
@@ -198,7 +220,10 @@ async function start(): Promise<void> {
     turnLook(look, e.movementX, e.movementY, opt.sens);
   });
   document.addEventListener('pointerlockchange', () => {
-    if (!locked()) held.clear();
+    if (!locked()) {
+      held.clear();
+      beamButton = false;
+    }
     el('hint').style.display = locked() ? 'none' : '';
   });
   // (Ctrl+W would close the tab mid-flight: ask first, while she is being flown)
@@ -226,6 +251,29 @@ async function start(): Promise<void> {
     fireIn -= dt;
     if (wantFire && fireIn <= 0) fire();
     wantFire = false;
+    // the beams, while they are held: they end on what the crosshair is on, and cut it a dozen times a second
+    cutIn -= dt;
+    beamTo = null;
+    if (beamButton || KEYS.laser.some((k) => held.has(k))) {
+      const f = lookDirection(look.yaw, look.pitch);
+      const b = beamEnd(world, view.eye, f, state.pos);
+      beamTo = b.end;
+      if (b.cut && cutIn <= 0) {
+        const r = world.beam(b.cut.at, f, b.cut.depth, LASER.radius);
+        tally.cut += r.pieces;
+        cutIn = LASER.every;
+      }
+    }
+    // the jets near the ground raise its dust, where they point
+    washIn -= dt;
+    const height = state.pos[2] - FLIGHT.radius;
+    if (washIn <= 0 && state.mode === 'flying' && height < WASH.under) {
+      const speed = length(state.vel);
+      // (hovering they point down; at speed they point back along the way she came)
+      const back = Math.min(1, speed / (2 * FLIGHT.hoverSpeed)) * height;
+      world.wash(speed > 1 ? [state.pos[0] - (state.vel[0] / speed) * back, state.pos[1] - (state.vel[1] / speed) * back, 0] : [state.pos[0], state.pos[1], 0], 1 - height / WASH.under);
+      washIn = WASH.every;
+    }
     slamLook(chase, look, dt);
     view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r), state.boost.phase !== 'ready');
   };
@@ -237,6 +285,7 @@ async function start(): Promise<void> {
     const thrust = state.mode === 'falling' ? 0 : state.mode === 'landed' ? 0.05 : b.phase === 'dash' ? 2 : b.phase === 'windup' ? 1.4 : 0.3 + 0.7 * Math.min(1, speed / FLIGHT.cruiseSpeed);
     pilot.update(dt, state, look.yaw, thrust);
     pilot.setVisible(view.distance > 1.1 * Math.min(1, opt.zoom));
+    beams.update(dt, pilot.eyes(), beamTo);
     flashFor -= dt;
     (flash.material as THREE.MeshBasicMaterial).opacity = Math.max(0, flashFor / BLAST.flash);
     const f = lookDirection(view.yaw, view.pitch);

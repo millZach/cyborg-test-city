@@ -11,12 +11,12 @@ export const SENSITIVITY = 0.0022;
 export const KEYS = {
   forward: ['KeyW'], back: ['KeyS'], right: ['KeyD'], left: ['KeyA'],
   up: ['Space'], down: ['KeyC', 'ControlLeft', 'ControlRight'],
-  boost: ['ShiftLeft', 'ShiftRight'], cut: ['KeyX'], reset: ['KeyR'], hide: ['KeyH'],
+  boost: ['ShiftLeft', 'ShiftRight'], cut: ['KeyX'], laser: ['KeyF'], reset: ['KeyR'], hide: ['KeyH'],
 };
 export const GAME_KEYS = new Set(Object.values(KEYS).flat());
 
 /** The code for a key event that carries none (some synthetic events), from its `key`. */
-const BY_KEY: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', c: 'KeyC', x: 'KeyX', r: 'KeyR', h: 'KeyH', ' ': 'Space', shift: 'ShiftLeft', control: 'ControlLeft' };
+const BY_KEY: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', c: 'KeyC', x: 'KeyX', f: 'KeyF', r: 'KeyR', h: 'KeyH', ' ': 'Space', shift: 'ShiftLeft', control: 'ControlLeft' };
 export const codeOf = (e: { code: string; key: string }): string => e.code || BY_KEY[e.key.toLowerCase()] || e.key;
 
 export interface Look {
