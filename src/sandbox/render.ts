@@ -32,6 +32,7 @@ import {
   uniform,
   varying,
   vec3,
+  vec4,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import type { DeformableHeightfield } from '../physics/heightfield.ts';
@@ -58,6 +59,12 @@ export interface SandboxAdapterInfo {
 /** Sun direction (unit vector pointing toward the sun in Z-up world coordinates). */
 const SUN_DIR = new THREE.Vector3(-0.68, -0.42, 0.60).normalize();
 const HORIZON_COLOR = new THREE.Color(0.84, 0.68, 0.50);
+
+/** Convert an sRGB hex color into a TSL linear-RGB vec3 matching Three.js color management. */
+function hexVec3(hex: string): N {
+  const c = new THREE.Color(hex);
+  return vec3(c.r, c.g, c.b);
+}
 
 /** Rotate vector v by unit quaternion q = (x, y, z, w). */
 function rotateByQuat(q: N, v: N): N {
@@ -202,7 +209,7 @@ export class SandboxRenderer {
     (this.renderer.backend as N).parameters.requiredLimits = {
       maxStorageBufferBindingSize: Math.min(wantBytes, adapter.limits.maxStorageBufferBindingSize),
       maxBufferSize: Math.min(wantBytes, adapter.limits.maxBufferSize),
-      maxStorageBuffersPerShaderStage: Math.min(12, adapter.limits.maxStorageBuffersPerShaderStage),
+      maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage),
     };
 
     await this.renderer.init();
@@ -235,25 +242,25 @@ export class SandboxRenderer {
 
   private setupLighting(): void {
     const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.84, 0.64), 3.3);
-    sun.position.copy(SUN_DIR).multiplyScalar(140);
-    sun.target.position.set(0, 0, 0);
+    sun.position.copy(SUN_DIR).multiplyScalar(170).add(new THREE.Vector3(0, 0, 18));
+    sun.target.position.set(0, 0, 18);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
     Object.assign(sun.shadow.camera, {
-      left: -48,
-      right: 48,
-      top: 48,
-      bottom: -48,
-      near: 20,
-      far: 280,
+      left: -68,
+      right: 68,
+      top: 68,
+      bottom: -68,
+      near: 10,
+      far: 360,
     });
-    sun.shadow.bias = -0.0005;
-    sun.shadow.normalBias = 0.04;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.05;
 
     const hemi = new THREE.HemisphereLight(
       new THREE.Color(0.55, 0.72, 0.98),
       new THREE.Color(0.48, 0.35, 0.23),
-      0.72,
+      0.75,
     );
     hemi.position.set(0, 0, 1);
 
@@ -336,45 +343,75 @@ export class SandboxRenderer {
     const worldNormal: N = varying(rotateByQuat(quat, localNormal));
 
     const sleepingF: N = select(flagsU.bitAnd(uint(BodyFlag.Sleeping)).notEqual(uint(0)), float(1), float(0));
-    const asphaltF: N = select(flagsU.bitAnd(uint(BodyFlag.Asphalt)).notEqual(uint(0)), float(1), float(0));
     const staticF: N = select(flagsU.bitAnd(uint(BodyFlag.Static)).notEqual(uint(0)), float(1), float(0));
+
+    // Classify architectural material directly from GPU BodyFlag bits (zero-copy):
+    // 0 = default M1 rubble, 1 = Asphalt, 2 = Concrete, 3 = Core, 4 = Steel, 5 = Facade, 6 = Partition
+    let matCode: N = float(0);
+    matCode = select(flagsU.bitAnd(uint(BodyFlag.Concrete)).notEqual(uint(0)), float(2), matCode);
+    matCode = select(flagsU.bitAnd(uint(BodyFlag.Core)).notEqual(uint(0)), float(3), matCode);
+    matCode = select(flagsU.bitAnd(uint(BodyFlag.Facade)).notEqual(uint(0)), float(5), matCode);
+    matCode = select(flagsU.bitAnd(uint(BodyFlag.Partition)).notEqual(uint(0)), float(6), matCode);
+    matCode = select(flagsU.bitAnd(uint(BodyFlag.Steel)).notEqual(uint(0)), float(4), matCode);
+    matCode = select(flagsU.bitAnd(uint(BodyFlag.Asphalt)).notEqual(uint(0)), float(1), matCode);
 
     const instF: N = float(instanceIndex);
     const shadeHash: N = fract(sin(instF.mul(12.9898).add(78.233)).mul(43758.5453));
 
-    const vState: N = varying(vec3(sleepingF, asphaltF, staticF));
-    const vHash: N = varying(shadeHash);
+    const vState: N = varying(vec4(sleepingF, staticF, matCode, shadeHash));
     const vLocal: N = varying(localScaled);
 
     const material = new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(match, worldPos, vec3(0, 0, -5000));
     material.normalNode = transformNormalToView(normalize(worldNormal));
 
-    // Procedural concrete aggregate & weathering in local chunk space so texture rolls with the body.
+    const isSleeping = vState.x.greaterThan(0.5);
+    const isStatic = vState.y.greaterThan(0.5);
+    const mCode = vState.z;
+    const vHash = vState.w;
+
+    const isAsphalt = abs(mCode.sub(1.0)).lessThan(0.3);
+    const isConcrete = abs(mCode.sub(2.0)).lessThan(0.3);
+    const isCore = abs(mCode.sub(3.0)).lessThan(0.3);
+    const isSteel = abs(mCode.sub(4.0)).lessThan(0.3);
+    const isFacade = abs(mCode.sub(5.0)).lessThan(0.3);
+    const isPartition = abs(mCode.sub(6.0)).lessThan(0.3);
+
+    // Procedural aggregate & weathering in local chunk space so texture rolls with the body.
     const grit = mx_noise_float(vLocal.mul(6.0).add(vHash.mul(17.0))).mul(0.5).add(0.5);
     const cloud = mx_fractal_noise_float(vLocal.mul(1.7).add(vHash.mul(9.0)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
     const grain = cloud.mul(0.24).add(0.84).mul(grit.mul(0.14).add(0.92));
+    const fineGrain = cloud.mul(0.14).add(0.91).mul(grit.mul(0.10).add(0.95));
 
-    const isSleeping = vState.x.greaterThan(0.5);
-    const isAsphalt = vState.y.greaterThan(0.5);
-    const isStatic = vState.z.greaterThan(0.5);
+    // Milestone 1 default rubble / static fallback palette (flags without M2 material bits).
+    const rubbleA = vec3(0.44, 0.41, 0.37);
+    const rubbleB = vec3(0.64, 0.58, 0.49);
+    const rubbleWarm = vec3(0.55, 0.44, 0.35);
+    const rubbleBase = mix(mix(rubbleA, rubbleB, vHash), rubbleWarm, smoothstep(0.65, 0.95, vHash));
+    const staticGrey = vec3(0.36, 0.37, 0.40).mul(grain);
 
-    // Realistic concrete / rubble / asphalt palette.
-    const concreteA = vec3(0.44, 0.41, 0.37);
-    const concreteB = vec3(0.64, 0.58, 0.49);
-    const concreteWarm = vec3(0.55, 0.44, 0.35);
-    const concreteBase = mix(mix(concreteA, concreteB, vHash), concreteWarm, smoothstep(0.65, 0.95, vHash));
-    const staticCol = vec3(0.36, 0.37, 0.40).mul(grain);
-    const asphaltCol = vec3(0.068, 0.070, 0.076).mul(grit.mul(0.42).add(0.76));
+    // Milestone 2 architectural palette (read straight from BodyFlag bits):
+    const steelCol = mix(hexVec3('#3a434d'), hexVec3('#495461'), vHash.mul(0.6)).mul(grit.mul(0.14).add(0.93));
+    const coreCol = hexVec3('#7d776e').mul(grain);
+    const concreteSlabCol = mix(hexVec3('#a7a095'), hexVec3('#999287'), vHash.mul(0.45)).mul(fineGrain);
+    const facadeCol = mix(hexVec3('#b89e7c'), hexVec3('#9c6f52'), smoothstep(0.15, 0.85, vHash)).mul(fineGrain);
+    const partitionCol = hexVec3('#e2ddd3').mul(grit.mul(0.08).add(0.96));
+    const asphaltCol = hexVec3('#2c2d30').mul(grit.mul(0.42).add(0.76));
 
-    let naturalCol: N = concreteBase.mul(grain);
-    naturalCol = select(isStatic, staticCol, naturalCol);
+    let naturalCol: N = select(isStatic, staticGrey, rubbleBase.mul(grain));
+    naturalCol = select(isConcrete, concreteSlabCol, naturalCol);
+    naturalCol = select(isCore, coreCol, naturalCol);
+    naturalCol = select(isFacade, facadeCol, naturalCol);
+    naturalCol = select(isPartition, partitionCol, naturalCol);
+    naturalCol = select(isSteel, steelCol, naturalCol);
     naturalCol = select(isAsphalt, asphaltCol, naturalCol);
 
-    // Sleep-state visualization palette (T key / ?sleepTint=1):
-    // awake = warm terracotta/concrete, sleeping = cool blue-grey, asphalt = dark charcoal.
+    // Sleep / Stress-State overlay palette (T or 8 key / ?sleepTint=1):
+    // standing static = calm architectural grey, awake/detached dynamic = warm terracotta,
+    // sleeping settled rubble = cool blue-grey, asphalt = dark charcoal.
     const awakeTint = mix(vec3(0.76, 0.34, 0.16), vec3(0.88, 0.49, 0.24), vHash).mul(grain);
     const sleepTint = mix(vec3(0.21, 0.34, 0.48), vec3(0.32, 0.46, 0.60), vHash).mul(grain);
+    const standingOverlayCol = mix(staticGrey, naturalCol, float(0.18));
     const asphaltTint = select(
       isSleeping,
       vec3(0.055, 0.062, 0.078),
@@ -382,12 +419,25 @@ export class SandboxRenderer {
     ).mul(grit.mul(0.4).add(0.78));
 
     let stateCol: N = select(isSleeping, sleepTint, awakeTint);
-    stateCol = select(isStatic, staticCol, stateCol);
+    stateCol = select(isStatic, standingOverlayCol, stateCol);
     stateCol = select(isAsphalt, asphaltTint, stateCol);
 
+    let rough: N = float(0.92);
+    rough = select(isConcrete, float(0.88), rough);
+    rough = select(isCore, float(0.90), rough);
+    rough = select(isFacade, float(0.82), rough);
+    rough = select(isPartition, float(0.94), rough);
+    rough = select(isAsphalt, float(0.82), rough);
+    rough = select(isSteel, mix(float(0.36), float(0.72), this.uSleepTint), rough);
+
+    let metal: N = float(0.02);
+    metal = select(isFacade, float(0.03), metal);
+    metal = select(isPartition, float(0.0), metal);
+    metal = select(isSteel, mix(float(0.48), float(0.10), this.uSleepTint), metal);
+
     material.colorNode = mix(naturalCol, stateCol, this.uSleepTint);
-    material.roughnessNode = select(isAsphalt, float(0.82), float(0.92));
-    material.metalnessNode = float(0.02);
+    material.roughnessNode = rough;
+    material.metalnessNode = metal;
     return material;
   }
 

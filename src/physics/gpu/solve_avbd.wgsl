@@ -10,8 +10,13 @@ const FLAG_STATIC: u32 = 1u;
 const FLAG_SLEEPING: u32 = 2u;
 const FLAG_KINEMATIC: u32 = 16u;
 
+const BOND_FLAG_ACTIVE: u32 = 1u;
+const BOND_FLAG_BROKEN: u32 = 2u;
+const BOND_FLAG_DUCTILE: u32 = 4u;
+
 const GROUND_BODY: u32 = 0xFFFFFFFFu;
 const MAX_BODY_CONTACTS: u32 = 20u;
+const MAX_BODY_BONDS: u32 = 12u;
 const AUX_HEADER_SIZE: u32 = 16u;
 
 const MAX_LIN_SPEED: f32 = 120.0;
@@ -53,7 +58,7 @@ struct SimParams {
   hullIndicesOff: u32,
   hullCount: u32,
   substepIndex: u32,
-  iterIndex: u32,
+  bondCount: u32,
 
   penSlop: f32,
   betaInit: f32,
@@ -85,13 +90,27 @@ struct Contact {
   dual: vec4<f32>,
 };
 
+struct Bond {
+  info: vec4<u32>,
+  anchorA_kPos: vec4<f32>,
+  anchorB_kAng: vec4<f32>,
+  relQuat: vec4<f32>,
+  lamPos_maxF: vec4<f32>,
+  lamAng_maxM: vec4<f32>,
+  plastic_util: vec4<f32>,
+  axis_comp: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read_write> bodies: array<Body>;
-@group(0) @binding(2) var<storage, read_write> poseRead: array<Pose>;
-@group(0) @binding(3) var<storage, read_write> inertialTargets: array<Pose>;
-@group(0) @binding(4) var<storage, read_write> contacts: array<Contact>;
-@group(0) @binding(5) var<storage, read> bodyContactList: array<u32>;
-@group(0) @binding(6) var<storage, read> contactAux: array<u32>;
+// poseState layout: [0 .. maxBodies - 1] = poseRead, [maxBodies .. 2 * maxBodies - 1] = inertialTargets
+@group(0) @binding(2) var<storage, read_write> poseState: array<Pose>;
+@group(0) @binding(3) var<storage, read_write> contacts: array<Contact>;
+@group(0) @binding(4) var<storage, read> bodyContactList: array<u32>;
+@group(0) @binding(5) var<storage, read> contactAux: array<u32>;
+@group(0) @binding(6) var<storage, read> bonds: array<Bond>;
+// bondIncidence layout: [0 .. maxBodies - 1] = bodyBondCount[i], [maxBodies ..] = bodyBondList[i * MAX_BODY_BONDS + slot]
+@group(0) @binding(7) var<storage, read> bondIncidence: array<u32>;
 @group(1) @binding(0) var<storage, read_write> indirectArgs: array<u32>;
 
 // ---------------------------------------------------------------------------
@@ -106,6 +125,31 @@ fn isBodyStatic(b: Body) -> bool {
 fn isBodySleeping(b: Body) -> bool {
   let flags = bitcast<u32>(b.ang_flags.w);
   return (flags & FLAG_SLEEPING) != 0u;
+}
+
+// Returns true if bodyA and bodyB currently share an active, unbroken structural bond.
+// Used to suppress speculative pair contacts between welded neighbors so contacts don't fight bonds.
+fn hasActiveBondBetween(bodyA: u32, bCountA: u32, bodyB: u32) -> bool {
+  if (bCountA == 0u || params.bondCount == 0u) {
+    return false;
+  }
+  let bondListBase = params.maxBodies + bodyA * MAX_BODY_BONDS;
+  for (var bi = 0u; bi < bCountA; bi = bi + 1u) {
+    let entry = bondIncidence[bondListBase + bi];
+    let bIdx = entry >> 1u;
+    if (bIdx >= params.bondCount) {
+      continue;
+    }
+    let bondInfo = bonds[bIdx].info;
+    let bFlags = bondInfo.z;
+    if ((bFlags & BOND_FLAG_ACTIVE) != 0u && (bFlags & BOND_FLAG_BROKEN) == 0u) {
+      let other = select(bondInfo.y, bondInfo.x, (entry & 1u) != 0u);
+      if (other == bodyB) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 fn quatNormalize(q: vec4<f32>) -> vec4<f32> {
@@ -278,8 +322,9 @@ fn integrate_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
   let quat = quatNormalize(b.quat);
 
   if (isBodyStatic(b) || isBodySleeping(b)) {
-    poseRead[i] = Pose(vec4<f32>(pos, invMass), quat);
-    inertialTargets[i] = Pose(vec4<f32>(pos, invMass), quat);
+    let staticPose = Pose(vec4<f32>(pos, invMass), quat);
+    poseState[i] = staticPose;
+    poseState[params.maxBodies + i] = staticPose;
     return;
   }
 
@@ -310,8 +355,8 @@ fn integrate_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
   bodies[i] = b;
 
   let targetPose = Pose(vec4<f32>(xTilde, invMass), qTilde);
-  poseRead[i] = targetPose;
-  inertialTargets[i] = targetPose;
+  poseState[i] = targetPose;
+  poseState[params.maxBodies + i] = targetPose;
 }
 
 // ---------------------------------------------------------------------------
@@ -331,14 +376,18 @@ fn solve_primal(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let cCount = min(contactAux[AUX_HEADER_SIZE + i], MAX_BODY_CONTACTS);
-  if (cCount == 0u) {
+  var bCount = 0u;
+  if (params.bondCount > 0u) {
+    bCount = min(bondIncidence[i], MAX_BODY_BONDS);
+  }
+  if (cCount == 0u && bCount == 0u) {
     return;
   }
 
-  let poseI = poseRead[i];
+  let poseI = poseState[i];
   let posI = poseI.pos_invMass.xyz;
   let quatI = poseI.quat;
-  let targetI = inertialTargets[i];
+  let targetI = poseState[params.maxBodies + i];
   let xTilde = targetI.pos_invMass.xyz;
   let qTilde = targetI.quat;
 
@@ -407,15 +456,21 @@ fn solve_primal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idxA = c.info.x;
     let idxB = c.info.y;
     let isGround = (idxB == GROUND_BODY);
+    if (!isGround && bCount > 0u) {
+      let partnerIdx = select(idxB, idxA, isB);
+      if (hasActiveBondBetween(i, bCount, partnerIdx)) {
+        continue;
+      }
+    }
     let isDynDyn = (c.info.z & 2u) != 0u;
 
-    let poseA = poseRead[idxA];
+    let poseA = poseState[idxA];
     let pA = poseA.pos_invMass.xyz + quatRotate(poseA.quat, c.rA_fric.xyz);
 
     var pB = c.rB_rest.xyz;
     var pB_prev = c.rB_rest.xyz;
     if (!isGround) {
-      let poseB = poseRead[idxB];
+      let poseB = poseState[idxB];
       pB = poseB.pos_invMass.xyz + quatRotate(poseB.quat, c.rB_rest.xyz);
       let bB_prevPos = bodies[idxB].prevPos_rest.xyz;
       let bB_prevQuat = bodies[idxB].prevQuat;
@@ -504,6 +559,128 @@ fn solve_primal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
+  // Accumulate incident 6-DOF breakable/plastic structural bonds (skipped when bondCount == 0)
+  if (bCount > 0u) {
+    let bondListBase = params.maxBodies + i * MAX_BODY_BONDS;
+    for (var bi = 0u; bi < bCount; bi = bi + 1u) {
+      let entry = bondIncidence[bondListBase + bi];
+      let bIdx = entry >> 1u;
+      let isB = (entry & 1u) != 0u;
+      if (bIdx >= params.bondCount) {
+        continue;
+      }
+
+      let bond = bonds[bIdx];
+      let bFlags = bond.info.z;
+      if ((bFlags & BOND_FLAG_ACTIVE) == 0u || (bFlags & BOND_FLAG_BROKEN) != 0u) {
+        continue;
+      }
+
+      let idxA = bond.info.x;
+      let idxB = bond.info.y;
+      if (idxA >= params.bodyCount || idxB >= params.bodyCount) {
+        continue;
+      }
+
+      let otherIdx = select(idxB, idxA, isB);
+      let otherBody = bodies[otherIdx];
+      let otherImm = isBodyStatic(otherBody) || isBodySleeping(otherBody);
+      // 2x dynamic-dynamic majorization guarantees monotone Block-Jacobi AVBD convergence
+      let hWeight = select(2.0, 1.0, otherImm);
+
+      let poseA = poseState[idxA];
+      let poseB = poseState[idxB];
+      let qA = quatNormalize(poseA.quat);
+      let qB = quatNormalize(poseB.quat);
+
+      let pA = poseA.pos_invMass.xyz + quatRotate(qA, bond.anchorA_kPos.xyz);
+      let pB = poseB.pos_invMass.xyz + quatRotate(qB, bond.anchorB_kAng.xyz);
+      let ePos = pA - pB;
+
+      let qRestB = quatNormalize(quatMul(qA, quatNormalize(bond.relQuat)));
+      let eAng = quatErrorVec(qB, qRestB);
+
+      let kPos = max(bond.anchorA_kPos.w, 1.0);
+      let kAng = max(bond.anchorB_kAng.w, 1.0);
+      let comp = max(bond.axis_comp.w, 0.0);
+      let posDenom = 1.0 + comp * kPos;
+      let angDenom = 1.0 + comp * kAng;
+
+      // Gradient contributions (units: fPos in kN, fAng in kN*m)
+      var fPos = (bond.lamPos_maxF.xyz + kPos * ePos) / posDenom;
+      var fAng = (bond.lamAng_maxM.xyz + kAng * eAng) / angDenom;
+
+      // Physical strength cap: a bond can never exert more than maxForce / maxMoment before snapping,
+      // preventing unphysical slingshot impulses on the iteration right before update_bond_dual fractures it.
+      var posScale = 1.0;
+      let maxF = max(bond.lamPos_maxF.w, 1e-3);
+      let fPosMag = length(fPos);
+      if (fPosMag > maxF && fPosMag > 1e-6) {
+        posScale = maxF / fPosMag;
+        fPos = fPos * posScale;
+      }
+
+      // Angular strength / ductile plastic yield cone projection (rotational analogue of Coulomb friction):
+      // Caps resisting moment at plateauM (ductile) or maxMoment (brittle) and softens tangent Hessian by angScale.
+      var angScale = 1.0;
+      let maxM = max(bond.lamAng_maxM.w, 1e-3);
+      var capM = maxM;
+      if ((bFlags & BOND_FLAG_DUCTILE) != 0u) {
+        let yieldM = clamp(bond.plastic_util.x, 0.1, 1.0) * maxM;
+        let hardFrac = clamp(bond.plastic_util.z / max(bond.plastic_util.y, 0.01), 0.0, 1.0);
+        capM = mix(yieldM, maxM, hardFrac);
+      }
+      let fAngMag = length(fAng);
+      if (fAngMag > capM && fAngMag > 1e-6) {
+        angScale = capM / fAngMag;
+        fAng = fAng * angScale;
+      }
+
+      let sgnPos = select(1.0, -1.0, isB);
+      let sgnAng = select(-1.0, 1.0, isB);
+      let rI = select(pA - posI, pB - posI, isB);
+
+      let fPosSgn = fPos * sgnPos;
+      let tauPos = cross(rI, fPosSgn);
+      let fAngSgn = fAng * sgnAng;
+
+      g[0] = g[0] + fPosSgn.x;
+      g[1] = g[1] + fPosSgn.y;
+      g[2] = g[2] + fPosSgn.z;
+      g[3] = g[3] + tauPos.x + fAngSgn.x;
+      g[4] = g[4] + tauPos.y + fAngSgn.y;
+      g[5] = g[5] + tauPos.z + fAngSgn.z;
+
+      // Exact closed-form 6x6 lower-triangle Hessian for 3-DOF positional + 3-DOF angular weld
+      let hkPos = hWeight * (kPos / posDenom) * posScale;
+      let hkAng = hWeight * (kAng / angDenom) * angScale;
+
+      // Linear-linear diagonal block: hkPos * I_3
+      H[0u] = H[0u] + hkPos;
+      H[7u] = H[7u] + hkPos;
+      H[14u] = H[14u] + hkPos;
+
+      // Angular-linear coupling block (rows 3..5, cols 0..2): hkPos * [rI]_x
+      H[19u] = H[19u] - hkPos * rI.z;
+      H[20u] = H[20u] + hkPos * rI.y;
+      H[24u] = H[24u] + hkPos * rI.z;
+      H[26u] = H[26u] - hkPos * rI.x;
+      H[30u] = H[30u] - hkPos * rI.y;
+      H[31u] = H[31u] + hkPos * rI.x;
+
+      // Angular-angular lower triangle: hkPos * (||rI||^2 I_3 - rI rI^T) + hkAng * I_3
+      let rx2 = rI.x * rI.x;
+      let ry2 = rI.y * rI.y;
+      let rz2 = rI.z * rI.z;
+      H[21u] = H[21u] + hkPos * (ry2 + rz2) + hkAng;
+      H[27u] = H[27u] - hkPos * (rI.x * rI.y);
+      H[28u] = H[28u] + hkPos * (rx2 + rz2) + hkAng;
+      H[33u] = H[33u] - hkPos * (rI.x * rI.z);
+      H[34u] = H[34u] - hkPos * (rI.y * rI.z);
+      H[35u] = H[35u] + hkPos * (rx2 + ry2) + hkAng;
+    }
+  }
+
   // Solve H * du = -g in-place
   for (var r = 0u; r < 6u; r = r + 1u) {
     g[r] = -g[r];
@@ -546,7 +723,7 @@ fn sync_poses(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let b = bodies[i];
-  poseRead[i] = Pose(b.pos_invMass, b.quat);
+  poseState[i] = Pose(b.pos_invMass, b.quat);
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +742,16 @@ fn update_dual(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idxA = c.info.x;
   let idxB = c.info.y;
   let isGround = (idxB == GROUND_BODY);
+
+  // Suppress contact dual accumulation between bodies currently welded by an active unbroken bond
+  if (!isGround && params.bondCount > 0u) {
+    let bCountA = min(bondIncidence[idxA], MAX_BODY_BONDS);
+    if (hasActiveBondBetween(idxA, bCountA, idxB)) {
+      c.dual = vec4<f32>(0.0, 0.0, 0.0, c.dual.w);
+      contacts[cIdx] = c;
+      return;
+    }
+  }
 
   let bA = bodies[idxA];
   let pA = bA.pos_invMass.xyz + quatRotate(bA.quat, c.rA_fric.xyz);
@@ -667,6 +854,7 @@ fn derive_velocities(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Stabilization damping on contacting bodies: suppresses 240 Hz resting-contact micro-jitter
   // so multi-layer stacks sleep crisply while fast impacts and free-fall stay energetic
   let cCount = contactAux[AUX_HEADER_SIZE + i];
+  let hasBonds = (params.bondCount > 0u) && (bondIncidence[i] > 0u);
   if (cCount > 0u) {
     vNew = vNew * params.damping;
     wNew = wNew * (params.damping * 0.965);
@@ -678,6 +866,19 @@ fn derive_velocities(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (rawLin < 0.18 && rawAng < 0.40) {
         vNew = vNew * 0.65;
         wNew = wNew * 0.55;
+      }
+    }
+  } else if (hasBonds) {
+    vNew = vNew * 0.998;
+    wNew = wNew * 0.992;
+    let rawLin = length(vNew);
+    let rawAng = length(wNew);
+    if (rawLin < 0.85 && rawAng < 2.0) {
+      vNew = vNew * 0.88;
+      wNew = wNew * 0.82;
+      if (rawLin < 0.25 && rawAng < 0.55) {
+        vNew = vNew * 0.70;
+        wNew = wNew * 0.62;
       }
     }
   } else {

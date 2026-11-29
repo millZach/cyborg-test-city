@@ -6,6 +6,8 @@
 import {
   BODY_STRIDE_BYTES,
   BODY_STRIDE_FLOATS,
+  BOND_STRIDE_BYTES,
+  BOND_STRIDE_FLOATS,
   B_ANG_X,
   B_ANG_Y,
   B_ANG_Z,
@@ -39,10 +41,14 @@ import {
   B_VEL_Y,
   B_VEL_Z,
   BodyFlag,
+  BondFlag,
   GRAVITY_Z,
+  MAX_BODY_BONDS,
   SHAPE_OBB,
   type BlastImpulse,
   type BodySpawn,
+  type BondSpawn,
+  type DynamicBodyPatch,
   type HeightfieldConfig,
   type PackedHullLibrary,
   type SolverConfig,
@@ -57,6 +63,7 @@ import broadphaseWgsl from './broadphase.wgsl?raw';
 import narrowphaseWgsl from './narrowphase.wgsl?raw';
 import solveAvbdWgsl from './solve_avbd.wgsl?raw';
 import sleepWgsl from './sleep.wgsl?raw';
+import bondsWgsl from './bonds.wgsl?raw';
 
 export const HASH_TABLE_SIZE = 65536;
 export const MAX_CELL_BODIES = 24;
@@ -64,6 +71,48 @@ export const MAX_BODY_CONTACTS = 20;
 export const CONTACT_STRIDE_BYTES = 80; // 5 x vec4
 export const AUX_HEADER_SIZE = 16;
 export const SIM_PARAMS_STRIDE_BYTES = 256; // WebGPU minUniformBufferOffsetAlignment
+export const STATS_BUFFER_BYTES = 128; // 32 x u32
+
+// Float offsets within one 128-byte (32-float, 8 x vec4) Bond record matching bonds.wgsl & solve_avbd.wgsl
+export const BOND_BODY_A = 0; // bitcast u32
+export const BOND_BODY_B = 1; // bitcast u32
+export const BOND_FLAGS = 2; // bitcast u32 (BondFlag)
+export const BOND_MATERIAL = 3; // bitcast u32 (StructuralMaterialId)
+
+export const BOND_ANCHOR_A_X = 4;
+export const BOND_ANCHOR_A_Y = 5;
+export const BOND_ANCHOR_A_Z = 6;
+export const BOND_K_POS = 7;
+
+export const BOND_ANCHOR_B_X = 8;
+export const BOND_ANCHOR_B_Y = 9;
+export const BOND_ANCHOR_B_Z = 10;
+export const BOND_K_ANG = 11;
+
+export const BOND_REL_QUAT_X = 12;
+export const BOND_REL_QUAT_Y = 13;
+export const BOND_REL_QUAT_Z = 14;
+export const BOND_REL_QUAT_W = 15;
+
+export const BOND_LAM_POS_X = 16;
+export const BOND_LAM_POS_Y = 17;
+export const BOND_LAM_POS_Z = 18;
+export const BOND_MAX_FORCE = 19;
+
+export const BOND_LAM_ANG_X = 20;
+export const BOND_LAM_ANG_Y = 21;
+export const BOND_LAM_ANG_Z = 22;
+export const BOND_MAX_MOMENT = 23;
+
+export const BOND_YIELD_RATIO = 24;
+export const BOND_MAX_PLASTIC_ANGLE = 25;
+export const BOND_PLASTIC_ANGLE = 26;
+export const BOND_UTILIZATION = 27;
+
+export const BOND_AXIS_X = 28;
+export const BOND_AXIS_Y = 29;
+export const BOND_AXIS_Z = 30;
+export const BOND_COMPLIANCE = 31;
 
 // Scratch 4-byte view for exact f32 <-> u32 bitcasting on CPU
 const _bitBuf = new ArrayBuffer(4);
@@ -194,6 +243,174 @@ export function unpackBodyShapeId(buf: Float32Array, offsetFloats: number): numb
   return f32ToU32Bits(buf[offsetFloats + B_SHAPE_ID]);
 }
 
+/**
+ * Packs a single BondSpawn into a 32-float (128-byte, 8 x vec4) slice matching types.ts & WGSL `struct Bond`.
+ * Units: force in kN (tonne*m/s^2), moment in kN*m, stiffnessPos in kN/m, stiffnessAng in kN*m/rad.
+ */
+export function packBond(spawn: BondSpawn, out: Float32Array, offsetFloats: number): void {
+  const bodyA = spawn.bodyA >>> 0;
+  const bodyB = spawn.bodyB >>> 0;
+  const validPair = bodyA !== bodyB;
+
+  let flags = validPair ? BondFlag.Active : BondFlag.Broken;
+  if (spawn.ductile) {
+    flags = (flags | BondFlag.Ductile) >>> 0;
+  }
+
+  let qx = spawn.relQuat ? spawn.relQuat[0] : 0;
+  let qy = spawn.relQuat ? spawn.relQuat[1] : 0;
+  let qz = spawn.relQuat ? spawn.relQuat[2] : 0;
+  let qw = spawn.relQuat ? spawn.relQuat[3] : 1;
+  const qLen = Math.hypot(qx, qy, qz, qw);
+  if (qLen > 1e-8) {
+    qx /= qLen;
+    qy /= qLen;
+    qz /= qLen;
+    qw /= qLen;
+  } else {
+    qx = 0;
+    qy = 0;
+    qz = 0;
+    qw = 1;
+  }
+
+  let ax = spawn.axisLocal ? spawn.axisLocal[0] : 1;
+  let ay = spawn.axisLocal ? spawn.axisLocal[1] : 0;
+  let az = spawn.axisLocal ? spawn.axisLocal[2] : 0;
+  const aLen = Math.hypot(ax, ay, az);
+  if (aLen > 1e-8) {
+    ax /= aLen;
+    ay /= aLen;
+    az /= aLen;
+  } else {
+    ax = 1;
+    ay = 0;
+    az = 0;
+  }
+
+  const maxForce = Math.max(1e-3, spawn.maxForce);
+  const maxMoment = Math.max(1e-3, spawn.maxMoment);
+  const kPos =
+    spawn.stiffnessPos !== undefined && spawn.stiffnessPos > 0
+      ? spawn.stiffnessPos
+      : Math.max(25000, maxForce * 50);
+  const kAng =
+    spawn.stiffnessAng !== undefined && spawn.stiffnessAng > 0
+      ? spawn.stiffnessAng
+      : Math.max(20000, maxMoment * 50);
+
+  const yieldRatio = Math.max(0.1, Math.min(1.0, spawn.yieldRatio ?? (spawn.ductile ? 0.65 : 1.0)));
+  const maxPlasticAngle = Math.max(0.01, spawn.maxPlasticAngle ?? (spawn.ductile ? 0.38 : 0.05));
+  const compliance = Math.max(0, spawn.compliance ?? 0);
+
+  // vec4 0: info (u32 bitcast)
+  out[offsetFloats + BOND_BODY_A] = u32ToF32Bits(bodyA);
+  out[offsetFloats + BOND_BODY_B] = u32ToF32Bits(bodyB);
+  out[offsetFloats + BOND_FLAGS] = u32ToF32Bits(flags);
+  out[offsetFloats + BOND_MATERIAL] = u32ToF32Bits(spawn.material >>> 0);
+
+  // vec4 1: anchorA_kPos
+  out[offsetFloats + BOND_ANCHOR_A_X] = spawn.anchorA[0];
+  out[offsetFloats + BOND_ANCHOR_A_Y] = spawn.anchorA[1];
+  out[offsetFloats + BOND_ANCHOR_A_Z] = spawn.anchorA[2];
+  out[offsetFloats + BOND_K_POS] = kPos;
+
+  // vec4 2: anchorB_kAng
+  out[offsetFloats + BOND_ANCHOR_B_X] = spawn.anchorB[0];
+  out[offsetFloats + BOND_ANCHOR_B_Y] = spawn.anchorB[1];
+  out[offsetFloats + BOND_ANCHOR_B_Z] = spawn.anchorB[2];
+  out[offsetFloats + BOND_K_ANG] = kAng;
+
+  // vec4 3: relQuat
+  out[offsetFloats + BOND_REL_QUAT_X] = qx;
+  out[offsetFloats + BOND_REL_QUAT_Y] = qy;
+  out[offsetFloats + BOND_REL_QUAT_Z] = qz;
+  out[offsetFloats + BOND_REL_QUAT_W] = qw;
+
+  // vec4 4: lamPos_maxF
+  out[offsetFloats + BOND_LAM_POS_X] = 0;
+  out[offsetFloats + BOND_LAM_POS_Y] = 0;
+  out[offsetFloats + BOND_LAM_POS_Z] = 0;
+  out[offsetFloats + BOND_MAX_FORCE] = maxForce;
+
+  // vec4 5: lamAng_maxM
+  out[offsetFloats + BOND_LAM_ANG_X] = 0;
+  out[offsetFloats + BOND_LAM_ANG_Y] = 0;
+  out[offsetFloats + BOND_LAM_ANG_Z] = 0;
+  out[offsetFloats + BOND_MAX_MOMENT] = maxMoment;
+
+  // vec4 6: plastic_util
+  out[offsetFloats + BOND_YIELD_RATIO] = yieldRatio;
+  out[offsetFloats + BOND_MAX_PLASTIC_ANGLE] = maxPlasticAngle;
+  out[offsetFloats + BOND_PLASTIC_ANGLE] = 0;
+  out[offsetFloats + BOND_UTILIZATION] = 0;
+
+  // vec4 7: axis_comp
+  out[offsetFloats + BOND_AXIS_X] = ax;
+  out[offsetFloats + BOND_AXIS_Y] = ay;
+  out[offsetFloats + BOND_AXIS_Z] = az;
+  out[offsetFloats + BOND_COMPLIANCE] = compliance;
+}
+
+export function unpackBondInfo(
+  buf: Float32Array,
+  offsetFloats: number,
+): { bodyA: number; bodyB: number; flags: number; material: number } {
+  return {
+    bodyA: f32ToU32Bits(buf[offsetFloats + BOND_BODY_A]),
+    bodyB: f32ToU32Bits(buf[offsetFloats + BOND_BODY_B]),
+    flags: f32ToU32Bits(buf[offsetFloats + BOND_FLAGS]),
+    material: f32ToU32Bits(buf[offsetFloats + BOND_MATERIAL]),
+  };
+}
+
+export interface PackedBondIncidence {
+  /** Flat u32 buffer: [0..maxBodies-1] = bodyBondCount, [maxBodies..] = bodyBondList (entry = (bondIdx << 1) | isB). */
+  data: Uint32Array;
+  /** View of per-body incident bond counts (clamped to MAX_BODY_BONDS). */
+  counts: Uint32Array;
+  /** Number of bond endpoints dropped because a body exceeded MAX_BODY_BONDS. */
+  overflowCount: number;
+}
+
+/**
+ * Builds the flat GPU bondIncidence lookup table on CPU (uploaded once on setBonds/addBonds).
+ */
+export function buildBondIncidence(
+  bonds: readonly Pick<BondSpawn, 'bodyA' | 'bodyB'>[],
+  maxBodies: number,
+): PackedBondIncidence {
+  const data = new Uint32Array(maxBodies * (1 + MAX_BODY_BONDS));
+  const counts = data.subarray(0, maxBodies);
+  let overflowCount = 0;
+
+  for (let bIdx = 0; bIdx < bonds.length; bIdx++) {
+    const a = bonds[bIdx].bodyA;
+    const b = bonds[bIdx].bodyB;
+    if (a < 0 || b < 0 || a >= maxBodies || b >= maxBodies || a === b) {
+      continue;
+    }
+
+    const cA = counts[a];
+    if (cA < MAX_BODY_BONDS) {
+      data[maxBodies + a * MAX_BODY_BONDS + cA] = ((bIdx << 1) | 0) >>> 0;
+      counts[a] = cA + 1;
+    } else {
+      overflowCount++;
+    }
+
+    const cB = counts[b];
+    if (cB < MAX_BODY_BONDS) {
+      data[maxBodies + b * MAX_BODY_BONDS + cB] = ((bIdx << 1) | 1) >>> 0;
+      counts[b] = cB + 1;
+    } else {
+      overflowCount++;
+    }
+  }
+
+  return { data, counts, overflowCount };
+}
+
 export interface PackedHullBlob {
   data: Uint32Array;
   headersOff: number;
@@ -256,6 +473,8 @@ export const WGSL_SOURCES = {
   sleep: sleepWgsl,
 } as const;
 
+export const BONDS_WGSL_SOURCE = bondsWgsl;
+
 export interface GpuAvbdSolverOptions {
   device: GPUDevice;
   bodyBuffer?: GPUBuffer;
@@ -268,7 +487,9 @@ export class GpuAvbdSolver {
   readonly device: GPUDevice;
   readonly bodyBuffer: GPUBuffer;
   readonly maxBodies: number;
+  readonly maxBonds: number;
   bodyCount = 0;
+  bondCount = 0;
 
   private readonly ownsBodyBuffer: boolean;
   private readonly hulls: PackedHullLibrary;
@@ -282,6 +503,12 @@ export class GpuAvbdSolver {
   private readonly sleepTime: number;
   private hfConfig: HeightfieldConfig;
 
+  // CPU mirror caches for fast targeted patching without GPU readback
+  private readonly bodyFlagsCache: Uint32Array;
+  private readonly bodyFrictionCache: Float32Array;
+  private readonly bondFlagsCache: Uint32Array;
+  private readonly bondIncidenceData: Uint32Array;
+
   // GPU Buffers
   private readonly simParamsBuf: GPUBuffer;
   private readonly simParamsData: ArrayBuffer;
@@ -293,8 +520,9 @@ export class GpuAvbdSolver {
   private readonly contactsBuf: GPUBuffer;
   private readonly bodyContactListBuf: GPUBuffer;
   private readonly contactAuxBuf: GPUBuffer;
-  private readonly poseReadBuf: GPUBuffer;
-  private readonly inertialTargetsBuf: GPUBuffer;
+  private readonly poseStateBuf: GPUBuffer;
+  private readonly bondsBuf: GPUBuffer;
+  private readonly bondIncidenceBuf: GPUBuffer;
   private readonly indirectArgsBuf: GPUBuffer;
   private readonly statsBuf: GPUBuffer;
   private readonly statsReadBuf: GPUBuffer;
@@ -319,9 +547,12 @@ export class GpuAvbdSolver {
   private readonly solvePrimalPipeline: GPUComputePipeline;
   private readonly syncPosesPipeline: GPUComputePipeline;
   private readonly updateDualPipeline: GPUComputePipeline;
+  private readonly prepareBondSubstepPipeline: GPUComputePipeline;
+  private readonly updateBondDualPipeline: GPUComputePipeline;
   private readonly deriveVelPipeline: GPUComputePipeline;
   private readonly wakeBoxPipeline: GPUComputePipeline;
   private readonly applyBlastPipeline: GPUComputePipeline;
+  private readonly propagateBondWakePipeline: GPUComputePipeline;
   private readonly updateSleepPipeline: GPUComputePipeline;
   private readonly clearStatsPipeline: GPUComputePipeline;
   private readonly computeStatsPipeline: GPUComputePipeline;
@@ -330,6 +561,7 @@ export class GpuAvbdSolver {
   private readonly broadphaseBG: GPUBindGroup;
   private readonly narrowphaseBG: GPUBindGroup;
   private readonly solveBG: GPUBindGroup;
+  private readonly bondsBG: GPUBindGroup;
   private readonly indirectBG: GPUBindGroup;
   private readonly sleepBG: GPUBindGroup;
 
@@ -344,14 +576,20 @@ export class GpuAvbdSolver {
     gpuPhysicsMs: 0,
     cpuStepMs: 0,
     stepCount: 0,
+    bondCount: 0,
+    activeBondCount: 0,
+    brokenBondCount: 0,
+    yieldedBondCount: 0,
   });
   private bodyReadChain: Promise<void> = Promise.resolve();
+  private bondReadChain: Promise<void> = Promise.resolve();
   private destroyed = false;
 
   constructor(opts: GpuAvbdSolverOptions) {
     this.device = opts.device;
     this.hulls = opts.hulls;
     this.maxBodies = Math.max(1, opts.config.maxBodies);
+    this.maxBonds = Math.max(1, opts.config.maxBonds ?? Math.max(8192, this.maxBodies * 4));
     this.substeps = Math.max(1, Math.min(8, opts.config.substeps ?? 4));
     this.iterations = Math.max(1, Math.min(16, opts.config.iterations ?? 4));
     this.cellSize = opts.config.cellSize ?? 1.15;
@@ -360,6 +598,12 @@ export class GpuAvbdSolver {
     this.sleepTime = opts.config.sleepTime ?? 0.55;
     this.hfConfig = { ...opts.heightfield.config };
     this.maxContacts = Math.min(262144, Math.max(32768, this.maxBodies * 16));
+
+    this.bodyFlagsCache = new Uint32Array(this.maxBodies);
+    this.bodyFrictionCache = new Float32Array(this.maxBodies);
+    this.bodyFrictionCache.fill(0.65);
+    this.bondFlagsCache = new Uint32Array(this.maxBonds);
+    this.bondIncidenceData = new Uint32Array(this.maxBodies * (1 + MAX_BODY_BONDS));
 
     // Zero-copy body buffer: use caller-provided GPUBuffer (e.g. Three.js StorageInstancedBufferAttribute) if given
     if (opts.bodyBuffer) {
@@ -436,15 +680,21 @@ export class GpuAvbdSolver {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    // Solver pose snapshot, inertial targets, and indirect dispatch buffer
-    this.poseReadBuf = this.device.createBuffer({
-      label: 'avbd-pose-read',
-      size: this.maxBodies * 32,
+    // Combined solver pose snapshot ([0..maxBodies-1]) + inertial targets ([maxBodies..2*maxBodies-1])
+    this.poseStateBuf = this.device.createBuffer({
+      label: 'avbd-pose-state',
+      size: this.maxBodies * 2 * 32,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    this.inertialTargetsBuf = this.device.createBuffer({
-      label: 'avbd-inertial-targets',
-      size: this.maxBodies * 32,
+    // Live breakable/plastic-yield 6-DOF structural bonds & per-body incident lookup table
+    this.bondsBuf = this.device.createBuffer({
+      label: 'avbd-bonds',
+      size: this.maxBonds * BOND_STRIDE_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.bondIncidenceBuf = this.device.createBuffer({
+      label: 'avbd-bond-incidence',
+      size: this.bondIncidenceData.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.indirectArgsBuf = this.device.createBuffer({
@@ -453,15 +703,15 @@ export class GpuAvbdSolver {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
     });
 
-    // Tiny 64-byte stats reduction & readback buffers
+    // 128-byte stats reduction & readback buffers (body + contact + bond counters)
     this.statsBuf = this.device.createBuffer({
       label: 'avbd-stats',
-      size: 64,
+      size: STATS_BUFFER_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.statsReadBuf = this.device.createBuffer({
       label: 'avbd-stats-read',
-      size: 64,
+      size: STATS_BUFFER_BYTES,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
 
@@ -489,6 +739,7 @@ export class GpuAvbdSolver {
     const broadphaseMod = this.device.createShaderModule({ label: 'broadphase.wgsl', code: broadphaseWgsl });
     const narrowphaseMod = this.device.createShaderModule({ label: 'narrowphase.wgsl', code: narrowphaseWgsl });
     const solveMod = this.device.createShaderModule({ label: 'solve_avbd.wgsl', code: solveAvbdWgsl });
+    const bondsMod = this.device.createShaderModule({ label: 'bonds.wgsl', code: bondsWgsl });
     const sleepMod = this.device.createShaderModule({ label: 'sleep.wgsl', code: sleepWgsl });
 
     // Explicit Bind Group Layouts (allows sharing one bind group across all entry points per module)
@@ -523,9 +774,20 @@ export class GpuAvbdSolver {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+    const bondsBGL = this.device.createBindGroupLayout({
+      label: 'avbd-bonds-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
     const indirectBGL = this.device.createBindGroupLayout({
@@ -546,12 +808,14 @@ export class GpuAvbdSolver {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
 
     const broadphasePL = this.device.createPipelineLayout({ bindGroupLayouts: [broadphaseBGL] });
     const narrowphasePL = this.device.createPipelineLayout({ bindGroupLayouts: [narrowphaseBGL] });
     const solvePL = this.device.createPipelineLayout({ bindGroupLayouts: [solveBGL] });
+    const bondsPL = this.device.createPipelineLayout({ bindGroupLayouts: [bondsBGL] });
     const prepareIndirectPL = this.device.createPipelineLayout({ bindGroupLayouts: [solveBGL, indirectBGL] });
     const sleepPL = this.device.createPipelineLayout({ bindGroupLayouts: [sleepBGL] });
 
@@ -603,6 +867,16 @@ export class GpuAvbdSolver {
       layout: solvePL,
       compute: { module: solveMod, entryPoint: 'update_dual' },
     });
+    this.prepareBondSubstepPipeline = this.device.createComputePipeline({
+      label: 'prepare_bond_substep',
+      layout: bondsPL,
+      compute: { module: bondsMod, entryPoint: 'prepare_bond_substep' },
+    });
+    this.updateBondDualPipeline = this.device.createComputePipeline({
+      label: 'update_bond_dual',
+      layout: bondsPL,
+      compute: { module: bondsMod, entryPoint: 'update_bond_dual' },
+    });
     this.deriveVelPipeline = this.device.createComputePipeline({
       label: 'derive_velocities',
       layout: solvePL,
@@ -618,6 +892,11 @@ export class GpuAvbdSolver {
       label: 'apply_blast',
       layout: sleepPL,
       compute: { module: sleepMod, entryPoint: 'apply_blast' },
+    });
+    this.propagateBondWakePipeline = this.device.createComputePipeline({
+      label: 'propagate_bond_wake',
+      layout: sleepPL,
+      compute: { module: sleepMod, entryPoint: 'propagate_bond_wake' },
     });
     this.updateSleepPipeline = this.device.createComputePipeline({
       label: 'update_sleep',
@@ -669,11 +948,23 @@ export class GpuAvbdSolver {
       entries: [
         { binding: 0, resource: simSlice },
         { binding: 1, resource: { buffer: this.bodyBuffer } },
-        { binding: 2, resource: { buffer: this.poseReadBuf } },
-        { binding: 3, resource: { buffer: this.inertialTargetsBuf } },
-        { binding: 4, resource: { buffer: this.contactsBuf } },
-        { binding: 5, resource: { buffer: this.bodyContactListBuf } },
-        { binding: 6, resource: { buffer: this.contactAuxBuf } },
+        { binding: 2, resource: { buffer: this.poseStateBuf } },
+        { binding: 3, resource: { buffer: this.contactsBuf } },
+        { binding: 4, resource: { buffer: this.bodyContactListBuf } },
+        { binding: 5, resource: { buffer: this.contactAuxBuf } },
+        { binding: 6, resource: { buffer: this.bondsBuf } },
+        { binding: 7, resource: { buffer: this.bondIncidenceBuf } },
+      ],
+    });
+    this.bondsBG = this.device.createBindGroup({
+      label: 'avbd-bonds-bg',
+      layout: bondsBGL,
+      entries: [
+        { binding: 0, resource: simSlice },
+        { binding: 1, resource: { buffer: this.bodyBuffer } },
+        { binding: 2, resource: { buffer: this.poseStateBuf } },
+        { binding: 3, resource: { buffer: this.bondsBuf } },
+        { binding: 4, resource: { buffer: this.contactAuxBuf } },
       ],
     });
     this.indirectBG = this.device.createBindGroup({
@@ -696,6 +987,7 @@ export class GpuAvbdSolver {
         { binding: 6, resource: { buffer: this.heightfieldBuf } },
         { binding: 7, resource: { buffer: this.contactAuxBuf } },
         { binding: 8, resource: { buffer: this.statsBuf } },
+        { binding: 9, resource: { buffer: this.bondsBuf } },
       ],
     });
 
@@ -750,7 +1042,7 @@ export class GpuAvbdSolver {
       u32[24] = this.hullBlob.indicesOff >>> 0;
       u32[25] = this.hullBlob.hullCount >>> 0;
       u32[26] = s >>> 0;
-      u32[27] = 0;
+      u32[27] = this.bondCount >>> 0;
 
       f32[28] = 0.005; // penSlop
       f32[29] = 2.5;   // betaInit
@@ -777,7 +1069,10 @@ export class GpuAvbdSolver {
 
     const staging = new Float32Array(count * BODY_STRIDE_FLOATS);
     for (let i = 0; i < count; i++) {
-      packBody(spawns[i], staging, i * BODY_STRIDE_FLOATS, this.hulls);
+      const off = i * BODY_STRIDE_FLOATS;
+      packBody(spawns[i], staging, off, this.hulls);
+      this.bodyFlagsCache[startIdx + i] = f32ToU32Bits(staging[off + B_FLAGS]);
+      this.bodyFrictionCache[startIdx + i] = staging[off + B_FRICTION];
     }
 
     this.device.queue.writeBuffer(
@@ -791,18 +1086,184 @@ export class GpuAvbdSolver {
   }
 
   /**
-   * Clears existing bodies (zeroing old slots so zero-copy instanced renderers hide unused instances)
+   * Replaces all live structural bonds on the GPU, rebuilding the incident bodyBondList once on CPU.
+   */
+  setBonds(bonds: BondSpawn[]): void {
+    if (this.destroyed) return;
+    const count = Math.min(bonds.length, this.maxBonds);
+    this.bondCount = count;
+    this.bondIncidenceData.fill(0);
+
+    if (count > 0) {
+      const staging = new Float32Array(count * BOND_STRIDE_FLOATS);
+      const slice = bonds.length === count ? bonds : bonds.slice(0, count);
+      for (let i = 0; i < count; i++) {
+        const off = i * BOND_STRIDE_FLOATS;
+        packBond(slice[i], staging, off);
+        this.bondFlagsCache[i] = f32ToU32Bits(staging[off + BOND_FLAGS]);
+      }
+      const incidence = buildBondIncidence(slice, this.maxBodies);
+      this.bondIncidenceData.set(incidence.data);
+
+      this.device.queue.writeBuffer(this.bondsBuf, 0, staging as BufferSource);
+      this.device.queue.writeBuffer(this.bondIncidenceBuf, 0, this.bondIncidenceData as BufferSource);
+    }
+
+    this.writeSimParams(1 / 60);
+  }
+
+  /**
+   * Appends additional structural bonds to the GPU bond buffer and updates the incident lookup table.
+   */
+  addBonds(bonds: BondSpawn[]): number {
+    if (this.destroyed || bonds.length === 0) {
+      return this.bondCount;
+    }
+    const startIdx = this.bondCount;
+    const avail = this.maxBonds - startIdx;
+    const count = Math.min(bonds.length, avail);
+    if (count <= 0) {
+      return startIdx;
+    }
+
+    const staging = new Float32Array(count * BOND_STRIDE_FLOATS);
+    const counts = this.bondIncidenceData.subarray(0, this.maxBodies);
+
+    for (let i = 0; i < count; i++) {
+      const bIdx = startIdx + i;
+      const off = i * BOND_STRIDE_FLOATS;
+      const sp = bonds[i];
+      packBond(sp, staging, off);
+      this.bondFlagsCache[bIdx] = f32ToU32Bits(staging[off + BOND_FLAGS]);
+
+      const a = sp.bodyA;
+      const b = sp.bodyB;
+      if (a >= 0 && b >= 0 && a < this.maxBodies && b < this.maxBodies && a !== b) {
+        const cA = counts[a];
+        if (cA < MAX_BODY_BONDS) {
+          this.bondIncidenceData[this.maxBodies + a * MAX_BODY_BONDS + cA] = ((bIdx << 1) | 0) >>> 0;
+          counts[a] = cA + 1;
+        }
+        const cB = counts[b];
+        if (cB < MAX_BODY_BONDS) {
+          this.bondIncidenceData[this.maxBodies + b * MAX_BODY_BONDS + cB] = ((bIdx << 1) | 1) >>> 0;
+          counts[b] = cB + 1;
+        }
+      }
+    }
+
+    this.device.queue.writeBuffer(
+      this.bondsBuf,
+      startIdx * BOND_STRIDE_BYTES,
+      staging as BufferSource,
+    );
+    this.device.queue.writeBuffer(this.bondIncidenceBuf, 0, this.bondIncidenceData as BufferSource);
+    this.bondCount = startIdx + count;
+    this.writeSimParams(1 / 60);
+    return startIdx;
+  }
+
+  /**
+   * Immediately marks the specified bonds Broken (clearing Active and zeroing dual forces/moments) on GPU.
+   */
+  breakBonds(bondIds: number[]): void {
+    if (this.destroyed || bondIds.length === 0 || this.bondCount === 0) return;
+
+    const flagWord = new Uint32Array(1);
+    const zeroDual = new Float32Array(3);
+
+    for (let i = 0; i < bondIds.length; i++) {
+      const bIdx = bondIds[i];
+      if (bIdx < 0 || bIdx >= this.bondCount) continue;
+
+      const nextFlags = ((this.bondFlagsCache[bIdx] & ~BondFlag.Active) | BondFlag.Broken) >>> 0;
+      this.bondFlagsCache[bIdx] = nextFlags;
+      flagWord[0] = nextFlags;
+
+      const baseBytes = bIdx * BOND_STRIDE_BYTES;
+      // info.z (flags) at +8 bytes
+      this.device.queue.writeBuffer(this.bondsBuf, baseBytes + BOND_FLAGS * 4, flagWord as BufferSource);
+      // Zero lamPos.xyz (+64 bytes, 12B) and lamAng.xyz (+80 bytes, 12B) while preserving maxForce/maxMoment
+      this.device.queue.writeBuffer(this.bondsBuf, baseBytes + BOND_LAM_POS_X * 4, zeroDual as BufferSource);
+      this.device.queue.writeBuffer(this.bondsBuf, baseBytes + BOND_LAM_ANG_X * 4, zeroDual as BufferSource);
+    }
+  }
+
+  /**
+   * Transitions static standing bodies to live dynamic rigid bodies without resetting other bodies
+   * or altering their standing poses (pos/quat/prevPos/prevQuat/halfExtents/shapeId remain intact).
+   */
+  setBodiesDynamic(patches: DynamicBodyPatch[]): void {
+    if (this.destroyed || patches.length === 0 || this.bodyCount === 0) return;
+
+    const invMassStaging = new Float32Array(patches.length);
+    const blockStaging = new Float32Array(patches.length * 12); // vel_sleep(4) + ang_flags(4) + invI_fric(4)
+    const clearMask = ~(BodyFlag.Static | BodyFlag.Sleeping | BodyFlag.WakePending | BodyFlag.Kinematic);
+
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      if (p.index < 0 || p.index >= this.bodyCount || p.mass <= 0) continue;
+
+      const invMass = 1 / p.mass;
+      const invI = computeBodyInvInertia(p.halfExtents, p.mass, p.shapeId, this.hulls);
+      const baseFlags = p.flags !== undefined ? p.flags : this.bodyFlagsCache[p.index];
+      const nextFlags = (baseFlags & clearMask) >>> 0;
+      this.bodyFlagsCache[p.index] = nextFlags;
+
+      const vx = p.vel ? p.vel[0] : 0;
+      const vy = p.vel ? p.vel[1] : 0;
+      const vz = p.vel ? p.vel[2] : 0;
+      const wx = p.angVel ? p.angVel[0] : 0;
+      const wy = p.angVel ? p.angVel[1] : 0;
+      const wz = p.angVel ? p.angVel[2] : 0;
+      const friction = this.bodyFrictionCache[p.index];
+
+      invMassStaging[i] = invMass;
+      const bOff = i * 12;
+      blockStaging[bOff + 0] = vx;
+      blockStaging[bOff + 1] = vy;
+      blockStaging[bOff + 2] = vz;
+      blockStaging[bOff + 3] = -0.6; // sleepTimer grace period so newly detached bodies move immediately
+      blockStaging[bOff + 4] = wx;
+      blockStaging[bOff + 5] = wy;
+      blockStaging[bOff + 6] = wz;
+      blockStaging[bOff + 7] = u32ToF32Bits(nextFlags);
+      blockStaging[bOff + 8] = invI[0];
+      blockStaging[bOff + 9] = invI[1];
+      blockStaging[bOff + 10] = invI[2];
+      blockStaging[bOff + 11] = friction;
+
+      const bodyBase = p.index * BODY_STRIDE_BYTES;
+      this.device.queue.writeBuffer(
+        this.bodyBuffer,
+        bodyBase + B_INV_MASS * 4,
+        invMassStaging.subarray(i, i + 1) as BufferSource,
+      );
+      this.device.queue.writeBuffer(
+        this.bodyBuffer,
+        bodyBase + B_VEL_X * 4,
+        blockStaging.subarray(bOff, bOff + 12) as BufferSource,
+      );
+    }
+  }
+
+  /**
+   * Clears existing bodies & bonds (zeroing old slots so zero-copy instanced renderers hide unused instances)
    * and optionally spawns a fresh batch.
    */
   reset(spawns?: BodySpawn[]): void {
     if (this.destroyed) return;
     const prevCount = this.bodyCount;
     this.bodyCount = 0;
+    this.bondCount = 0;
     this.stepCount = 0;
+    this.bondIncidenceData.fill(0);
 
     if (prevCount > 0) {
       const zeros = new Float32Array(prevCount * BODY_STRIDE_FLOATS);
       this.device.queue.writeBuffer(this.bodyBuffer, 0, zeros as BufferSource);
+      this.bodyFlagsCache.fill(0, 0, prevCount);
+      this.bodyFrictionCache.fill(0.65, 0, prevCount);
     }
 
     // Clear global contact counters
@@ -893,6 +1354,7 @@ export class GpuAvbdSolver {
     this.writeSimParams(clampedDt);
 
     const bodyGroups = Math.ceil(this.bodyCount / 64);
+    const bondGroups = this.bondCount > 0 ? Math.ceil(this.bondCount / 64) : 0;
     const clearGroups = Math.ceil(HASH_TABLE_SIZE / 256);
 
     const encoder = this.device.createCommandEncoder({ label: 'avbd-step' });
@@ -961,6 +1423,12 @@ export class GpuAvbdSolver {
       passB.setBindGroup(0, this.solveBG, dynOff);
       passB.dispatchWorkgroups(bodyGroups);
 
+      if (bondGroups > 0) {
+        passB.setPipeline(this.prepareBondSubstepPipeline);
+        passB.setBindGroup(0, this.bondsBG, dynOff);
+        passB.dispatchWorkgroups(bondGroups);
+      }
+
       for (let it = 0; it < this.iterations; it++) {
         passB.setPipeline(this.solvePrimalPipeline);
         passB.setBindGroup(0, this.solveBG, dynOff);
@@ -973,11 +1441,23 @@ export class GpuAvbdSolver {
         passB.setPipeline(this.updateDualPipeline);
         passB.setBindGroup(0, this.solveBG, dynOff);
         passB.dispatchWorkgroupsIndirect(this.indirectArgsBuf, 0);
+
+        if (bondGroups > 0) {
+          passB.setPipeline(this.updateBondDualPipeline);
+          passB.setBindGroup(0, this.bondsBG, dynOff);
+          passB.dispatchWorkgroups(bondGroups);
+        }
       }
 
       passB.setPipeline(this.deriveVelPipeline);
       passB.setBindGroup(0, this.solveBG, dynOff);
       passB.dispatchWorkgroups(bodyGroups);
+    }
+
+    if (bondGroups > 0) {
+      passB.setPipeline(this.propagateBondWakePipeline);
+      passB.setBindGroup(0, this.sleepBG, [0]);
+      passB.dispatchWorkgroups(bondGroups);
     }
 
     passB.setPipeline(this.updateSleepPipeline);
@@ -1024,7 +1504,7 @@ export class GpuAvbdSolver {
   }
 
   /**
-   * Runs a tiny 64-byte GPU stats reduction and returns live body/contact/NaN/timing counters.
+   * Runs a tiny 128-byte GPU stats reduction and returns live body/contact/bond/NaN/timing counters.
    */
   readStats(): Promise<SolverStats> {
     const run = async (): Promise<SolverStats> => {
@@ -1039,9 +1519,14 @@ export class GpuAvbdSolver {
           gpuPhysicsMs: this.lastGpuPhysicsMs,
           cpuStepMs: this.lastCpuStepMs,
           stepCount: this.stepCount,
+          bondCount: this.bondCount,
+          activeBondCount: 0,
+          brokenBondCount: 0,
+          yieldedBondCount: 0,
         };
       }
 
+      const statGroups = Math.ceil(Math.max(this.bodyCount, this.bondCount) / 64);
       const encoder = this.device.createCommandEncoder({ label: 'avbd-read-stats' });
       const pass = encoder.beginComputePass();
       pass.setPipeline(this.clearStatsPipeline);
@@ -1050,10 +1535,10 @@ export class GpuAvbdSolver {
 
       pass.setPipeline(this.computeStatsPipeline);
       pass.setBindGroup(0, this.sleepBG, [0]);
-      pass.dispatchWorkgroups(Math.ceil(this.bodyCount / 64));
+      pass.dispatchWorkgroups(statGroups);
       pass.end();
 
-      encoder.copyBufferToBuffer(this.statsBuf, 0, this.statsReadBuf, 0, 64);
+      encoder.copyBufferToBuffer(this.statsBuf, 0, this.statsReadBuf, 0, STATS_BUFFER_BYTES);
       this.device.queue.submit([encoder.finish()]);
 
       await this.statsReadBuf.mapAsync(GPUMapMode.READ);
@@ -1073,6 +1558,10 @@ export class GpuAvbdSolver {
           gpuPhysicsMs: this.lastGpuPhysicsMs,
           cpuStepMs: this.lastCpuStepMs,
           stepCount: this.stepCount,
+          bondCount: this.bondCount,
+          activeBondCount: 0,
+          brokenBondCount: 0,
+          yieldedBondCount: 0,
         };
       }
 
@@ -1082,6 +1571,9 @@ export class GpuAvbdSolver {
       const staticCount = data[2];
       const nanCount = data[3];
       const contactCount = data[4];
+      const activeBondCount = data[5];
+      const brokenBondCount = data[6];
+      const yieldedBondCount = data[7];
       this.statsReadBuf.unmap();
 
       return {
@@ -1094,6 +1586,10 @@ export class GpuAvbdSolver {
         gpuPhysicsMs: this.lastGpuPhysicsMs,
         cpuStepMs: this.lastCpuStepMs,
         stepCount: this.stepCount,
+        bondCount: this.bondCount,
+        activeBondCount,
+        brokenBondCount,
+        yieldedBondCount,
       };
     };
 
@@ -1144,6 +1640,48 @@ export class GpuAvbdSolver {
     return next.then(() => result);
   }
 
+  /**
+   * Reads back `count` (defaults to `this.bondCount`) bond records as a flat Float32Array
+   * (32 floats per bond matching types.ts & bonds.wgsl layout) for debugging and verification.
+   */
+  readBonds(count?: number): Promise<Float32Array> {
+    let result = new Float32Array(0);
+    const next = this.bondReadChain.then(async () => {
+      if (this.destroyed) {
+        result = new Float32Array(0);
+        return;
+      }
+      const n = Math.max(0, Math.min(count ?? this.bondCount, this.maxBonds));
+      if (n === 0) {
+        result = new Float32Array(0);
+        return;
+      }
+
+      const byteSize = n * BOND_STRIDE_BYTES;
+      const staging = this.device.createBuffer({
+        label: 'avbd-read-bonds-staging',
+        size: byteSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+
+      try {
+        const encoder = this.device.createCommandEncoder({ label: 'avbd-read-bonds' });
+        encoder.copyBufferToBuffer(this.bondsBuf, 0, staging, 0, byteSize);
+        this.device.queue.submit([encoder.finish()]);
+
+        await staging.mapAsync(GPUMapMode.READ);
+        const mapped = new Float32Array(staging.getMappedRange());
+        result = new Float32Array(mapped.length);
+        result.set(mapped);
+        staging.unmap();
+      } finally {
+        staging.destroy();
+      }
+    });
+    this.bondReadChain = next.catch(() => {});
+    return next.then(() => result);
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
@@ -1160,8 +1698,9 @@ export class GpuAvbdSolver {
     this.contactsBuf.destroy();
     this.bodyContactListBuf.destroy();
     this.contactAuxBuf.destroy();
-    this.poseReadBuf.destroy();
-    this.inertialTargetsBuf.destroy();
+    this.poseStateBuf.destroy();
+    this.bondsBuf.destroy();
+    this.bondIncidenceBuf.destroy();
     this.indirectArgsBuf.destroy();
     this.statsBuf.destroy();
     this.statsReadBuf.destroy();

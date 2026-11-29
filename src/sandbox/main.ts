@@ -1,7 +1,13 @@
-// Milestone 1 WebGPU AVBD Physics Sandbox — entry point, camera controls, scene spawner,
-// HUD readout, and automated verification hook (window.__sandbox).
+// Milestone 1 + Milestone 2 WebGPU AVBD Physics Sandbox — entry point, camera controls,
+// scene spawners (M1 piles/crater + M2 15-Storey Hero Building), HUD readout, and
+// automated verification hook (window.__sandbox).
 
 import * as THREE from 'three/webgpu';
+import {
+  buildHeroBuilding,
+  HeroBuildingSim,
+  type HeroDamageResult,
+} from '../destruction/hero-building.ts';
 import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { DEFAULT_HEIGHTFIELD, DeformableHeightfield } from '../physics/heightfield.ts';
 import { buildHullLibrary } from '../physics/shapes.ts';
@@ -37,6 +43,7 @@ import {
 import { type SandboxAdapterInfo, SandboxRenderer } from './render.ts';
 
 const MAX_BODIES = 12_288;
+const MAX_BONDS = 16_384;
 const FIXED_DT = 1 / 60;
 const FRAME_HISTORY_LIMIT = 600;
 const CONCRETE_DENSITY = 2.4; // tonnes / m^3
@@ -52,6 +59,34 @@ export interface FloatingAuditResult {
   maxBodyZ: number;
   maxBodyDist: number;
   inCraterCount: number;
+  floatingStandingPieces: number;
+}
+
+export interface HeroLoadResult {
+  bodyCount: number;
+  bondCount: number;
+  storeys: number;
+  totalMass: number;
+  standingStable: boolean;
+  maxInitialUtil: number;
+}
+
+export interface HeroBlastSummary {
+  removedCount: number;
+  stressSolveMs: number;
+  failedElementsCount: number;
+  yieldingElementsCount: number;
+  detachedCount: number;
+  brokenBondsCount: number;
+}
+
+export interface HeroStateResult {
+  standingCount: number;
+  dynamicCount: number;
+  activeBonds: number;
+  brokenBonds: number;
+  yieldedBonds: number;
+  floatingStandingPieces: number;
 }
 
 export interface SandboxApi {
@@ -68,6 +103,9 @@ export interface SandboxApi {
     depth?: number,
   ): { minZ: number; slabCount: number; dirtyBounds: [number, number, number, number] };
   blast(x: number, y: number, z: number, radius: number, strength: number): void;
+  loadHeroBuilding(): Promise<HeroLoadResult>;
+  blastHero(x: number, y: number, z: number, radius: number, strength?: number): HeroBlastSummary;
+  getHeroState(): Promise<HeroStateResult>;
   setCamera(eye: [number, number, number], target: [number, number, number]): void;
   setSleepTint(on: boolean): void;
   getStats(): Promise<SolverStats & { fps: number; frameMsHistory: number[] }>;
@@ -288,16 +326,53 @@ function computeBodyWorldBounds(
   return { minX, maxX, minY, maxY, minZ, maxZ, lowX, lowY };
 }
 
-/** Z-up orbit + pan camera controller. */
+/** Slab ray-AABB intersection; returns hit distance t >= 0 or Infinity if missed. */
+function intersectRayAabb(
+  ox: number,
+  oy: number,
+  oz: number,
+  invDx: number,
+  invDy: number,
+  invDz: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): number {
+  const tx1 = (minX - ox) * invDx;
+  const tx2 = (maxX - ox) * invDx;
+  let tmin = Math.min(tx1, tx2);
+  let tmax = Math.max(tx1, tx2);
+
+  const ty1 = (minY - oy) * invDy;
+  const ty2 = (maxY - oy) * invDy;
+  tmin = Math.max(tmin, Math.min(ty1, ty2));
+  tmax = Math.min(tmax, Math.max(ty1, ty2));
+
+  const tz1 = (minZ - oz) * invDz;
+  const tz2 = (maxZ - oz) * invDz;
+  tmin = Math.max(tmin, Math.min(tz1, tz2));
+  tmax = Math.min(tmax, Math.max(tz1, tz2));
+
+  if (tmax < Math.max(tmin, 0)) return Infinity;
+  return tmin >= 0 ? tmin : tmax;
+}
+
+/** Z-up orbit + pan camera controller with click-vs-drag detection. */
 class OrbitCameraController {
   readonly camera: THREE.PerspectiveCamera;
   readonly target = new THREE.Vector3(0, 0, 2);
   yaw = -Math.PI * 0.28;
   pitch = 0.44;
   distance = 34;
+  onClick: ((clientX: number, clientY: number) => void) | null = null;
 
   private readonly keys = new Set<string>();
   private dragging = false;
+  private downButton = -1;
+  private movedDist = 0;
   private lastX = 0;
   private lastY = 0;
 
@@ -309,6 +384,8 @@ class OrbitCameraController {
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 && e.button !== 2) return;
       this.dragging = true;
+      this.downButton = e.button;
+      this.movedDist = 0;
       this.lastX = e.clientX;
       this.lastY = e.clientY;
       canvas.classList.add('dragging');
@@ -320,28 +397,34 @@ class OrbitCameraController {
       const dy = e.clientY - this.lastY;
       this.lastX = e.clientX;
       this.lastY = e.clientY;
+      this.movedDist += Math.hypot(dx, dy);
       this.yaw -= dx * 0.0055;
       this.pitch = Math.max(0.06, Math.min(Math.PI * 0.48, this.pitch + dy * 0.0055));
       this.syncCamera();
     });
-    const endDrag = (e: PointerEvent) => {
+    const endDrag = (e: PointerEvent, allowClick: boolean) => {
       if (!this.dragging) return;
+      const wasPrimaryClick = allowClick && this.downButton === 0 && this.movedDist < 5;
       this.dragging = false;
+      this.downButton = -1;
       canvas.classList.remove('dragging');
       try {
         canvas.releasePointerCapture(e.pointerId);
       } catch {
         // Ignore if pointer already released
       }
+      if (wasPrimaryClick && this.onClick) {
+        this.onClick(e.clientX, e.clientY);
+      }
     };
-    canvas.addEventListener('pointerup', endDrag);
-    canvas.addEventListener('pointercancel', endDrag);
+    canvas.addEventListener('pointerup', (e) => endDrag(e, true));
+    canvas.addEventListener('pointercancel', (e) => endDrag(e, false));
     canvas.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
         const factor = Math.exp(e.deltaY * 0.0012);
-        this.distance = Math.max(5, Math.min(180, this.distance * factor));
+        this.distance = Math.max(5, Math.min(260, this.distance * factor));
         this.syncCamera();
       },
       { passive: false },
@@ -407,7 +490,7 @@ class OrbitCameraController {
       this.target.y += (my / len) * speed;
     }
     if (mz !== 0) {
-      this.target.z = Math.max(-10, Math.min(80, this.target.z + mz * speed * 0.7));
+      this.target.z = Math.max(-10, Math.min(120, this.target.z + mz * speed * 0.7));
     }
     this.syncCamera();
   }
@@ -439,11 +522,15 @@ const hudFps = document.getElementById('h-fps') as HTMLElement;
 const hudGpu = document.getElementById('h-gpu') as HTMLElement;
 const hudBodies = document.getElementById('h-bodies') as HTMLElement;
 const hudContacts = document.getElementById('h-contacts') as HTMLElement;
+const hudBonds = document.getElementById('h-bonds') as HTMLElement;
+const hudStress = document.getElementById('h-stress') as HTMLElement;
 const hudNan = document.getElementById('h-nan') as HTMLElement;
 const hudTint = document.getElementById('h-tint') as HTMLElement;
 const hudStatus = document.getElementById('h-status') as HTMLElement;
 const hudAdapter = document.getElementById('h-adapter') as HTMLElement;
 const btnTint = document.getElementById('btn-tint') as HTMLButtonElement;
+const btnState = document.getElementById('btn-state') as HTMLButtonElement | null;
+const btnHero = document.getElementById('btn-hero') as HTMLButtonElement | null;
 
 const errors: string[] = [];
 function pushError(msg: string): void {
@@ -477,8 +564,12 @@ async function boot(): Promise<void> {
 
   // Expose early stub so automated test harnesses can await window.__sandbox.ready immediately.
   let solver!: GpuAvbdSolver;
+  let heroSim: HeroBuildingSim | null = null;
+  let currentMode: 'pile' | 'hero' = 'pile';
   let currentSceneCount = 2000;
   let statusText = 'Initializing...';
+  let lastStressText = '--';
+  let autoBlastTimer: number | null = null;
   let autoLoopRunning = true;
   let manualStepping = false;
   let lastFrameTime = performance.now();
@@ -494,9 +585,23 @@ async function boot(): Promise<void> {
     gpuPhysicsMs: 0,
     cpuStepMs: 0,
     stepCount: 0,
+    bondCount: 0,
+    activeBondCount: 0,
+    brokenBondCount: 0,
+    yieldedBondCount: 0,
   };
   let statsInFlight = false;
   let lastHudStatsPoll = 0;
+
+  const raycaster = new THREE.Raycaster();
+  const clickNdc = new THREE.Vector2();
+
+  const clearAutoBlastTimer = () => {
+    if (autoBlastTimer !== null) {
+      window.clearTimeout(autoBlastTimer);
+      autoBlastTimer = null;
+    }
+  };
 
   const setStatus = (text: string) => {
     statusText = text;
@@ -507,10 +612,35 @@ async function boot(): Promise<void> {
     hudTint.textContent = on ? 'ON (awake=warm / sleep=blue)' : 'OFF';
     hudTint.className = on ? 'val warn' : 'val';
     btnTint.classList.toggle('active', on);
+    btnState?.classList.toggle('active', on);
+  };
+
+  const updateHudDom = () => {
+    const lastMs = frameMsHistory.length > 0 ? frameMsHistory[frameMsHistory.length - 1] : 16.67;
+    hudFps.textContent = `${smoothedFps.toFixed(1)} fps (${lastMs.toFixed(1)} ms)`;
+    hudFps.className = smoothedFps >= 55 ? 'val ok' : smoothedFps >= 35 ? 'val warn' : 'val bad';
+
+    hudGpu.textContent = `${cachedStats.gpuPhysicsMs.toFixed(2)} ms (cpu ${cachedStats.cpuStepMs.toFixed(2)} ms)`;
+    hudBodies.textContent = `${cachedStats.bodyCount} / ${cachedStats.activeCount} / ${cachedStats.sleepingCount} / ${cachedStats.staticCount}`;
+    hudContacts.textContent = cachedStats.contactCount.toLocaleString();
+    const actB = cachedStats.activeBondCount ?? 0;
+    const brkB = cachedStats.brokenBondCount ?? 0;
+    const yldB = cachedStats.yieldedBondCount ?? 0;
+    hudBonds.textContent = `${actB.toLocaleString()} / ${brkB.toLocaleString()} / ${yldB.toLocaleString()}`;
+    hudStress.textContent = lastStressText;
+    hudNan.textContent = String(cachedStats.nanCount);
+    hudNan.className = cachedStats.nanCount === 0 ? 'val ok' : 'val bad';
+    hudStatus.textContent = statusText;
   };
 
   const spawnPile = (count: number) => {
+    clearAutoBlastTimer();
+    heroSim = null;
+    currentMode = 'pile';
     currentSceneCount = count;
+    lastStressText = '--';
+    btnHero?.classList.remove('active');
+
     heightfield.reset();
     solver.uploadHeightfield(heightfield);
     sandboxRenderer.syncHeightfield(heightfield);
@@ -525,6 +655,118 @@ async function boot(): Promise<void> {
       camCtrl.setPose([20, -24, 15], [0, 0, 1.5]);
     }
     setStatus(`Spawned ${solver.bodyCount.toLocaleString()} mixed OBB + Voronoi chunks`);
+    updateHudDom();
+  };
+
+  const loadHeroBuilding = async (): Promise<HeroLoadResult> => {
+    clearAutoBlastTimer();
+    currentMode = 'hero';
+    btnHero?.classList.add('active');
+
+    heightfield.reset();
+    solver.uploadHeightfield(heightfield);
+    sandboxRenderer.syncHeightfield(heightfield);
+
+    const data = buildHeroBuilding();
+    heroSim = new HeroBuildingSim(data);
+
+    solver.reset(data.bodies);
+    solver.setBonds(data.bonds);
+    sandboxRenderer.setBodyCount(solver.bodyCount);
+
+    camCtrl.setPose([62, -68, 40], [0, 0, 27]);
+    sandboxRenderer.render(camCtrl.camera);
+
+    const initSolveMs = heroSim.initialStress.solveMs;
+    const maxInitialUtil = Number(heroSim.maxInitialUtil.toFixed(4));
+    const standingStable = heroSim.standingStable;
+    lastStressText = `${initSolveMs.toFixed(1)} ms (util ${(maxInitialUtil * 100).toFixed(0)}%)`;
+
+    cachedStats = await solver.readStats();
+    setStatus(
+      `Hero ${data.storeys}F loaded: ${data.bodies.length.toLocaleString()} pcs · ${data.bonds.length.toLocaleString()} bonds · ${data.totalMass.toFixed(0)}t`,
+    );
+    updateHudDom();
+
+    return {
+      bodyCount: data.bodies.length,
+      bondCount: data.bonds.length,
+      storeys: data.storeys,
+      totalMass: Number(data.totalMass.toFixed(2)),
+      standingStable,
+      maxInitialUtil,
+    };
+  };
+
+  const blastHero = (x: number, y: number, z: number, radius: number, strength = 22): HeroBlastSummary => {
+    if (!heroSim) {
+      return {
+        removedCount: 0,
+        stressSolveMs: 0,
+        failedElementsCount: 0,
+        yieldingElementsCount: 0,
+        detachedCount: 0,
+        brokenBondsCount: 0,
+      };
+    }
+
+    // Apply radial blast impulse to any already-dynamic debris first (static pieces are ignored by GPU shader).
+    solver.applyBlast({
+      center: [x, y, z],
+      radius,
+      strength,
+      upwardBias: 0.35,
+    });
+
+    const res: HeroDamageResult = heroSim.applyBlast([x, y, z], radius, strength);
+    if (res.brokenBondIds.length > 0) {
+      solver.breakBonds(res.brokenBondIds);
+    }
+    if (res.dynamicPatches.length > 0) {
+      solver.setBodiesDynamic(res.dynamicPatches);
+    }
+    solver.wakeBox(res.wakeVolume);
+
+    const stressSolveMs = Number(res.stressSolveMs.toFixed(2));
+    lastStressText = `${stressSolveMs.toFixed(1)} ms (${res.failedElementsCount} fail / ${res.detachedCount} det)`;
+    setStatus(
+      `Hero blast (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)}) r=${radius}m · ${res.removedCount} blast, ${res.failedElementsCount} fail, ${res.detachedCount} detached, ${res.brokenBondIds.length} bonds (${stressSolveMs.toFixed(1)} ms)`,
+    );
+    updateHudDom();
+
+    return {
+      removedCount: res.removedCount,
+      stressSolveMs,
+      failedElementsCount: res.failedElementsCount,
+      yieldingElementsCount: res.yieldingElementsCount,
+      detachedCount: res.detachedCount,
+      brokenBondsCount: res.brokenBondIds.length,
+    };
+  };
+
+  const getHeroState = async (): Promise<HeroStateResult> => {
+    const stats = await solver.readStats();
+    cachedStats = stats;
+    updateHudDom();
+    if (heroSim) {
+      const audit = heroSim.auditStandingSupport();
+      return {
+        standingCount: audit.standingCount,
+        dynamicCount: Math.max(0, stats.bodyCount - stats.staticCount),
+        activeBonds: stats.activeBondCount ?? 0,
+        brokenBonds: stats.brokenBondCount ?? 0,
+        yieldedBonds: stats.yieldedBondCount ?? 0,
+        floatingStandingPieces: audit.floatingStandingPieces,
+      };
+    }
+    return {
+      standingCount: stats.staticCount,
+      dynamicCount: Math.max(0, stats.bodyCount - stats.staticCount),
+      activeBonds: stats.activeBondCount ?? 0,
+      brokenBonds: stats.brokenBondCount ?? 0,
+      yieldedBonds: stats.yieldedBondCount ?? 0,
+      floatingStandingPieces: 0,
+    };
   };
 
   const carveCrater = (x = 0, y = 0, radius = 10, depth = 4.5) => {
@@ -573,6 +815,18 @@ async function boot(): Promise<void> {
     };
   };
 
+  const triggerCornerBlast = async () => {
+    if (!heroSim) await loadHeroBuilding();
+    blastHero(9, 9, 4.5, 8.5, 22);
+    // Subtle ground crater beneath the blasted corner so the toppling wing drops into broken tarmac.
+    carveCrater(9, 9, 5.2, 1.3);
+  };
+
+  const triggerMidBlast = async () => {
+    if (!heroSim) await loadHeroBuilding();
+    blastHero(0, 0, 25, 12, 26);
+  };
+
   const blast = (x: number, y: number, z: number, radius: number, strength: number) => {
     solver.applyBlast({
       center: [x, y, z],
@@ -581,6 +835,68 @@ async function boot(): Promise<void> {
       upwardBias: 0.45,
     });
     setStatus(`Blast at (${x}, ${y}, ${z}) r=${radius}m strength=${strength}`);
+  };
+
+  // Click-to-blast raycast against standing Hero Building pieces (or ground pad when Hero is active).
+  camCtrl.onClick = (clientX: number, clientY: number) => {
+    if (!heroSim) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    clickNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    clickNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(clickNdc, camCtrl.camera);
+
+    const orig = raycaster.ray.origin;
+    const dir = raycaster.ray.direction;
+    const invDx = Math.abs(dir.x) > 1e-8 ? 1 / dir.x : 1e8;
+    const invDy = Math.abs(dir.y) > 1e-8 ? 1 / dir.y : 1e8;
+    const invDz = Math.abs(dir.z) > 1e-8 ? 1 / dir.z : 1e8;
+
+    let bestT = Infinity;
+    const { pieces } = heroSim.data;
+    const { standing } = heroSim;
+
+    for (let i = 0; i < pieces.length; i++) {
+      if (standing[i] !== 1) continue;
+      const p = pieces[i];
+      const t = intersectRayAabb(
+        orig.x,
+        orig.y,
+        orig.z,
+        invDx,
+        invDy,
+        invDz,
+        p.pos[0] - p.halfExtents[0],
+        p.pos[1] - p.halfExtents[1],
+        p.pos[2] - p.halfExtents[2],
+        p.pos[0] + p.halfExtents[0],
+        p.pos[1] + p.halfExtents[1],
+        p.pos[2] + p.halfExtents[2],
+      );
+      if (t < bestT) bestT = t;
+    }
+
+    if (Number.isFinite(bestT)) {
+      const hx = orig.x + dir.x * bestT;
+      const hy = orig.y + dir.y * bestT;
+      const hz = orig.z + dir.z * bestT;
+      blastHero(hx, hy, hz, 8.5, 22);
+      return;
+    }
+
+    // Fallback: click on asphalt test pad / ground around the building
+    if (dir.z < -1e-4) {
+      const tGround = -orig.z / dir.z;
+      if (tGround > 0 && tGround < 400) {
+        const gx = orig.x + dir.x * tGround;
+        const gy = orig.y + dir.y * tGround;
+        if (Math.abs(gx) <= 28 && Math.abs(gy) <= 28) {
+          const gz = Math.max(0.5, heightfield.sampleHeight(gx, gy) + 0.5);
+          blastHero(gx, gy, gz, 8.5, 22);
+        }
+      }
+    }
   };
 
   const stepAndRender = (dt: number) => {
@@ -599,19 +915,6 @@ async function boot(): Promise<void> {
       const instFps = 1000 / ms;
       smoothedFps = smoothedFps * 0.9 + instFps * 0.1;
     }
-  };
-
-  const updateHudDom = () => {
-    const lastMs = frameMsHistory.length > 0 ? frameMsHistory[frameMsHistory.length - 1] : 16.67;
-    hudFps.textContent = `${smoothedFps.toFixed(1)} fps (${lastMs.toFixed(1)} ms)`;
-    hudFps.className = smoothedFps >= 55 ? 'val ok' : smoothedFps >= 35 ? 'val warn' : 'val bad';
-
-    hudGpu.textContent = `${cachedStats.gpuPhysicsMs.toFixed(2)} ms (cpu ${cachedStats.cpuStepMs.toFixed(2)} ms)`;
-    hudBodies.textContent = `${cachedStats.bodyCount} / ${cachedStats.activeCount} / ${cachedStats.sleepingCount} / ${cachedStats.staticCount}`;
-    hudContacts.textContent = cachedStats.contactCount.toLocaleString();
-    hudNan.textContent = String(cachedStats.nanCount);
-    hudNan.className = cachedStats.nanCount === 0 ? 'val ok' : 'val bad';
-    hudStatus.textContent = statusText;
   };
 
   const auditFloating = async (): Promise<FloatingAuditResult> => {
@@ -838,6 +1141,8 @@ async function boot(): Promise<void> {
       if (bestGap > worstFloatGap) worstFloatGap = bestGap;
     }
 
+    const floatingStandingPieces = heroSim ? heroSim.auditStandingSupport().floatingStandingPieces : 0;
+
     return {
       totalDynamic,
       sleeping,
@@ -849,6 +1154,7 @@ async function boot(): Promise<void> {
       maxBodyZ: Number.isFinite(maxBodyZ) ? Number(maxBodyZ.toFixed(3)) : 0,
       maxBodyDist: Number(maxBodyDist.toFixed(3)),
       inCraterCount,
+      floatingStandingPieces,
     };
   };
 
@@ -889,6 +1195,9 @@ async function boot(): Promise<void> {
     spawnPile,
     carveCrater,
     blast,
+    loadHeroBuilding,
+    blastHero,
+    getHeroState,
     setCamera: (eye, target) => {
       camCtrl.setPose(eye, target);
       sandboxRenderer.render(camCtrl.camera);
@@ -959,6 +1268,7 @@ async function boot(): Promise<void> {
       heightfield,
       config: {
         maxBodies: MAX_BODIES,
+        maxBonds: MAX_BONDS,
         heightfield: DEFAULT_HEIGHTFIELD,
       },
     });
@@ -982,15 +1292,29 @@ async function boot(): Promise<void> {
         case '4':
           blast(0, 0, 2, 16, 22);
           break;
+        case '5':
+          void loadHeroBuilding();
+          break;
+        case '6':
+          void triggerCornerBlast();
+          break;
+        case '7':
+          void triggerMidBlast();
+          break;
+        case '8':
         case 't': {
           const next = !sandboxRenderer.getSleepTint();
           sandboxRenderer.setSleepTint(next);
           updateTintUi(next);
-          setStatus(`Sleep tint ${next ? 'ENABLED' : 'DISABLED'}`);
+          setStatus(`State/Sleep overlay ${next ? 'ENABLED' : 'DISABLED'}`);
           break;
         }
         case 'r':
-          spawnPile(currentSceneCount);
+          if (currentMode === 'hero') {
+            void loadHeroBuilding();
+          } else {
+            spawnPile(currentSceneCount);
+          }
           break;
       }
     };
@@ -998,7 +1322,18 @@ async function boot(): Promise<void> {
     window.addEventListener('keydown', (e) => {
       if (e.repeat) return;
       const k = e.key.toLowerCase();
-      if (k === '1' || k === '2' || k === '3' || k === '4' || k === 't' || k === 'r') {
+      if (
+        k === '1' ||
+        k === '2' ||
+        k === '3' ||
+        k === '4' ||
+        k === '5' ||
+        k === '6' ||
+        k === '7' ||
+        k === '8' ||
+        k === 't' ||
+        k === 'r'
+      ) {
         triggerAction(k);
       }
     });
@@ -1010,12 +1345,26 @@ async function boot(): Promise<void> {
       });
     }
 
-    // Launch initial scene from URL query (?scene=drop2k | drop10k | crater).
+    // Launch initial scene from URL query (?scene=drop2k|drop10k|crater|hero|hero-corner|hero-mid).
     if (initialScene === 'drop10k') {
       spawnPile(10_000);
     } else if (initialScene === 'crater') {
       spawnPile(2000);
       carveCrater(0, 0, 10, 4.5);
+    } else if (initialScene === 'hero') {
+      await loadHeroBuilding();
+    } else if (initialScene === 'hero-corner') {
+      await loadHeroBuilding();
+      autoBlastTimer = window.setTimeout(() => {
+        autoBlastTimer = null;
+        void triggerCornerBlast();
+      }, 1000);
+    } else if (initialScene === 'hero-mid') {
+      await loadHeroBuilding();
+      autoBlastTimer = window.setTimeout(() => {
+        autoBlastTimer = null;
+        void triggerMidBlast();
+      }, 1000);
     } else {
       spawnPile(2000);
     }

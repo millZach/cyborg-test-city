@@ -11,6 +11,10 @@ const FLAG_SLEEPING: u32 = 2u;
 const FLAG_WAKE_PENDING: u32 = 4u;
 const FLAG_KINEMATIC: u32 = 16u;
 
+const BOND_FLAG_ACTIVE: u32 = 1u;
+const BOND_FLAG_BROKEN: u32 = 2u;
+const BOND_FLAG_YIELDED: u32 = 8u;
+
 const MAX_CELL_BODIES: u32 = 24u;
 const AABB_MARGIN: f32 = 0.06;
 const AUX_HEADER_SIZE: u32 = 16u;
@@ -49,7 +53,7 @@ struct SimParams {
   hullIndicesOff: u32,
   hullCount: u32,
   substepIndex: u32,
-  iterIndex: u32,
+  bondCount: u32,
 
   penSlop: f32,
   betaInit: f32,
@@ -80,6 +84,17 @@ struct BodyAabb {
   maxP: vec4<f32>,
 };
 
+struct Bond {
+  info: vec4<u32>,
+  anchorA_kPos: vec4<f32>,
+  anchorB_kAng: vec4<f32>,
+  relQuat: vec4<f32>,
+  lamPos_maxF: vec4<f32>,
+  lamAng_maxM: vec4<f32>,
+  plastic_util: vec4<f32>,
+  axis_comp: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<uniform> action: ActionParams;
 @group(0) @binding(2) var<storage, read_write> bodies: array<Body>;
@@ -89,6 +104,7 @@ struct BodyAabb {
 @group(0) @binding(6) var<storage, read> heightfield: array<f32>;
 @group(0) @binding(7) var<storage, read_write> contactAux: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> statsBuf: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read> bonds: array<Bond>;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -324,13 +340,16 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
   let wakeSig = atomicLoad(&contactAux[AUX_HEADER_SIZE + params.maxBodies + i]);
   var sleepTimer = b.vel_sleep.w;
 
-  // Immediate wake if flagged by narrowphase contact, pending flag, or negative grace timer
+  // Immediate wake if flagged by narrowphase contact, bond wake/fracture, pending flag, or negative grace timer
   if (sleeping && (wakeSig != 0u || sleepTimer < 0.0 || (flags & FLAG_WAKE_PENDING) != 0u)) {
     flags = flags & (~(FLAG_SLEEPING | FLAG_WAKE_PENDING));
     b.ang_flags.w = bitcast<f32>(flags);
     b.vel_sleep.w = min(sleepTimer, -0.45);
     bodies[i] = b;
     return;
+  }
+  if (!sleeping && wakeSig != 0u) {
+    sleepTimer = min(sleepTimer, -0.45);
   }
 
   let clearance = computeGroundClearance(b);
@@ -456,12 +475,60 @@ fn update_sleep(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------
-// Entry Point 4 & 5: Tiny 64-byte Stats Reduction (dispatched only on readStats)
+// Entry Point 3b: Wake Propagation Across Live Structural Bonds
 // ---------------------------------------------------------------------------
 
-@compute @workgroup_size(16)
+@compute @workgroup_size(64)
+fn propagate_bond_wake(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let bIdx = gid.x;
+  if (bIdx >= params.bondCount) {
+    return;
+  }
+
+  let bond = bonds[bIdx];
+  let bFlags = bond.info.z;
+  if ((bFlags & BOND_FLAG_ACTIVE) == 0u || (bFlags & BOND_FLAG_BROKEN) != 0u) {
+    return;
+  }
+
+  let idxA = bond.info.x;
+  let idxB = bond.info.y;
+  if (idxA >= params.bodyCount || idxB >= params.bodyCount || idxA == idxB) {
+    return;
+  }
+
+  let bA = bodies[idxA];
+  let bB = bodies[idxB];
+  let staticA = isBodyStatic(bA);
+  let staticB = isBodyStatic(bB);
+  let sleepA = isBodySleeping(bA);
+  let sleepB = isBodySleeping(bB);
+
+  if (!staticA && !sleepA && !staticB && sleepB) {
+    let linA = length(bA.vel_sleep.xyz);
+    let angA = length(bA.ang_flags.xyz);
+    if (linA > 0.75 || angA > 1.40 || bA.vel_sleep.z < -0.50) {
+      atomicStore(&contactAux[AUX_HEADER_SIZE + params.maxBodies + idxB], 1u);
+    }
+  } else if (!staticB && !sleepB && !staticA && sleepA) {
+    let linB = length(bB.vel_sleep.xyz);
+    let angB = length(bB.ang_flags.xyz);
+    if (linB > 0.75 || angB > 1.40 || bB.vel_sleep.z < -0.50) {
+      atomicStore(&contactAux[AUX_HEADER_SIZE + params.maxBodies + idxA], 1u);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 4 & 5: 128-byte Stats Reduction (dispatched only on readStats)
+// Layout of statsBuf (u32):
+//   [0] activeCount, [1] sleepingCount, [2] staticCount, [3] nanCount, [4] contactCount
+//   [5] activeBondCount, [6] brokenBondCount, [7] yieldedBondCount
+// ---------------------------------------------------------------------------
+
+@compute @workgroup_size(32)
 fn clear_stats(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x < 16u) {
+  if (gid.x < 32u) {
     atomicStore(&statsBuf[gid.x], 0u);
   }
 }
@@ -473,19 +540,30 @@ fn compute_stats(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cc = min(atomicLoad(&contactAux[0u]), params.maxContacts);
     atomicStore(&statsBuf[4u], cc);
   }
-  if (i >= params.bodyCount) {
-    return;
+
+  if (i < params.bodyCount) {
+    let b = bodies[i];
+    if (hasNaNBody(b)) {
+      atomicAdd(&statsBuf[3u], 1u);
+    }
+    if (isBodyStatic(b)) {
+      atomicAdd(&statsBuf[2u], 1u);
+    } else if (isBodySleeping(b)) {
+      atomicAdd(&statsBuf[1u], 1u);
+    } else {
+      atomicAdd(&statsBuf[0u], 1u);
+    }
   }
 
-  let b = bodies[i];
-  if (hasNaNBody(b)) {
-    atomicAdd(&statsBuf[3u], 1u);
-  }
-  if (isBodyStatic(b)) {
-    atomicAdd(&statsBuf[2u], 1u);
-  } else if (isBodySleeping(b)) {
-    atomicAdd(&statsBuf[1u], 1u);
-  } else {
-    atomicAdd(&statsBuf[0u], 1u);
+  if (i < params.bondCount) {
+    let bFlags = bonds[i].info.z;
+    if ((bFlags & BOND_FLAG_BROKEN) != 0u) {
+      atomicAdd(&statsBuf[6u], 1u);
+    } else if ((bFlags & BOND_FLAG_ACTIVE) != 0u) {
+      atomicAdd(&statsBuf[5u], 1u);
+    }
+    if ((bFlags & BOND_FLAG_YIELDED) != 0u) {
+      atomicAdd(&statsBuf[7u], 1u);
+    }
   }
 }

@@ -63,6 +63,13 @@ export const BodyFlag = {
   WakePending: 1 << 2,
   Asphalt: 1 << 3,
   Kinematic: 1 << 4,
+  // Material / structural role bits (M2+) read directly by zero-copy renderer:
+  Steel: 1 << 5,
+  Concrete: 1 << 6,
+  Facade: 1 << 7,
+  Partition: 1 << 8,
+  Core: 1 << 9,
+  Rebar: 1 << 10,
 } as const;
 
 export const SHAPE_OBB = 0;
@@ -185,10 +192,16 @@ export interface SolverStats {
   gpuPhysicsMs: number;
   cpuStepMs: number;
   stepCount: number;
+  // Milestone 2 live breakable-bond counters (0 when no bonds exist):
+  bondCount?: number;
+  activeBondCount?: number;
+  brokenBondCount?: number;
+  yieldedBondCount?: number;
 }
 
 export interface SolverConfig {
   maxBodies: number;
+  maxBonds?: number;
   substeps?: number;
   iterations?: number;
   cellSize?: number;
@@ -196,4 +209,209 @@ export interface SolverConfig {
   sleepAngularThreshold?: number;
   sleepTime?: number;
   heightfield?: HeightfieldConfig;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 2: Live Breakable & Plastic-Yield Bond GPU Layout (128B = 8 vec4)
+// ---------------------------------------------------------------------------
+export const BOND_STRIDE_FLOATS = 32;
+export const BOND_STRIDE_BYTES = BOND_STRIDE_FLOATS * 4;
+export const MAX_BODY_BONDS = 12;
+
+export const BondFlag = {
+  None: 0,
+  Active: 1 << 0,
+  Broken: 1 << 1,
+  Ductile: 1 << 2, // steel: yields plastically (rotates relQuat) before snapping
+  Yielded: 1 << 3, // has accumulated plastic bend
+} as const;
+
+export const StructuralMaterialId = {
+  Concrete: 0,
+  Steel: 1,
+  Brick: 2,
+  Drywall: 3,
+} as const;
+export type StructuralMaterialId = (typeof StructuralMaterialId)[keyof typeof StructuralMaterialId];
+
+export interface BondSpawn {
+  bodyA: number;
+  bodyB: number;
+  /** Local anchor on bodyA (metres, bodyA local frame). */
+  anchorA: Vec3;
+  /** Local anchor on bodyB (metres, bodyB local frame). */
+  anchorB: Vec3;
+  /** Rest relative rotation qB_rest = qA * relQuat (default identity). */
+  relQuat?: Quat;
+  /** Unit bond direction in bodyA local frame (axial axis). */
+  axisLocal?: Vec3;
+  material: StructuralMaterialId;
+  /** Max force (kN, i.e. tonne * m/s^2) before fracture. */
+  maxForce: number;
+  /** Max bending/torsion moment (kN*m) before fracture. */
+  maxMoment: number;
+  /** Ductile steel yields plastically at yieldRatio * maxMoment (0..1). */
+  ductile?: boolean;
+  yieldRatio?: number;
+  /** Maximum plastic bend angle (radians) before ductile rupture. */
+  maxPlasticAngle?: number;
+  /** Initial AVBD penalty stiffness for position / angular constraints. */
+  stiffnessPos?: number;
+  stiffnessAng?: number;
+  /** Soft compliance (0 = rigid weld). */
+  compliance?: number;
+}
+
+export interface DynamicBodyPatch {
+  index: number;
+  mass: number;
+  halfExtents: Vec3;
+  shapeId: number;
+  vel?: Vec3;
+  angVel?: Vec3;
+  flags?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 2: Pure CPU 6-DOF Structural Frame/Plate Stress Solver Contracts
+// ---------------------------------------------------------------------------
+export interface MaterialProps {
+  id: StructuralMaterialId;
+  /** Young's modulus E (kPa = kN/m^2). */
+  E: number;
+  /** Shear modulus G (kPa). */
+  G: number;
+  /** Tensile yield/failure stress (kPa). */
+  tensileLimit: number;
+  /** Compressive failure stress (kPa). */
+  compressiveLimit: number;
+  /** Shear failure stress (kPa). */
+  shearLimit: number;
+  /** True for structural steel (yields plastically before fracture). */
+  ductile: boolean;
+  /** Yield stress fraction before ultimate failure (e.g. 0.65 for steel). */
+  yieldRatio: number;
+}
+
+export interface StructuralNode {
+  id: number;
+  pos: Vec3;
+  /** Grounded (fixed 6-DOF support at foundation z <= 0.1). */
+  fixed: boolean;
+  /** Nodal dead-load mass (tonnes) applied as gravity along -Z. */
+  mass: number;
+  /** Associated rigid body indices attached to this structural node. */
+  bodies: number[];
+}
+
+export interface StructuralElement {
+  id: number;
+  nodeA: number;
+  nodeB: number;
+  material: StructuralMaterialId;
+  /** Cross-sectional area A (m^2). */
+  area: number;
+  /** Second moments of area Iy, Iz (m^4) and torsional constant J (m^4). */
+  Iy: number;
+  Iz: number;
+  J: number;
+  /** Section moduli Wy, Wz (m^3) for bending stress sigma = M / W. */
+  Wy: number;
+  Wz: number;
+  /** Associated GPU body index (or -1 if virtual connection) and GPU bond indices. */
+  bodyId: number;
+  bondIds: number[];
+  /** Element kind for failure prioritization & visualization. */
+  kind: HeroElementKind;
+  storey: number;
+  /** True while intact and participating in the standing 6-DOF stiffness matrix. */
+  alive: boolean;
+}
+
+export interface ElementStress {
+  elementId: number;
+  /** Axial force (kN, +tension / -compression). */
+  axial: number;
+  /** Shear force magnitude (kN). */
+  shear: number;
+  /** Max bending moment magnitude (kN*m). */
+  moment: number;
+  /** Torsion moment (kN*m). */
+  torsion: number;
+  /** Peak stress utilization ratio (0 = unstressed, >= 1.0 = fails). */
+  utilization: number;
+  /** Dominant failure mode when utilization >= 1.0. */
+  mode: 'none' | 'tension' | 'compression' | 'bending' | 'shear';
+  /** True if ductile steel is in plastic yield (yieldRatio <= util < 1.0). */
+  yielding: boolean;
+}
+
+export interface StressSolveResult {
+  converged: boolean;
+  iterations: number;
+  solveMs: number;
+  /** Max displacement magnitude across standing nodes (m). */
+  maxDisp: number;
+  /** Element IDs exceeding utilization >= 1.0 (sorted worst first). */
+  failedElements: number[];
+  /** Ductile steel element IDs in plastic yield zone. */
+  yieldingElements: number[];
+  /** Disconnected node islands with no path to any fixed ground node. */
+  detachedIslands: number[][];
+  /** Per-element stress map (indexed by elementId). */
+  stresses: ElementStress[];
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 2: 15-Storey Hero Building Anatomy Contracts
+// ---------------------------------------------------------------------------
+export type HeroElementKind =
+  | 'steel-column'
+  | 'steel-girder'
+  | 'core-wall'
+  | 'core-stair'
+  | 'slab'
+  | 'facade'
+  | 'partition'
+  | 'roof-unit';
+
+export interface HeroPieceMeta {
+  bodyId: number;
+  kind: HeroElementKind;
+  material: StructuralMaterialId;
+  storey: number;
+  /** True if this piece is part of the primary load-bearing skeleton. */
+  structural: boolean;
+  /** Mass when released into dynamic GPU simulation (tonnes). */
+  dynamicMass: number;
+  halfExtents: Vec3;
+  pos: Vec3;
+  shapeId: number;
+  flags: number;
+  /** Structural node IDs this piece attaches to (for stress & detachment sync). */
+  nodeIds: number[];
+  /** Structural element ID if this piece IS a primary structural element (-1 otherwise). */
+  elementId: number;
+  /** Embedded rebar cage metadata for reinforced concrete pieces (Milestone 3 ready). */
+  hasRebar: boolean;
+}
+
+export interface HeroBuildingData {
+  storeys: number;
+  storeyHeight: number;
+  footprint: [number, number]; // [widthX, depthY] in metres
+  center: [number, number];
+  /** Initial BodySpawn[] (all standing pieces start Static for 0 jelly sag). */
+  bodies: BodySpawn[];
+  /** Live GPU bonds connecting every touching/structural pair. */
+  bonds: BondSpawn[];
+  /** Per-body architectural metadata (1:1 with bodies). */
+  pieces: HeroPieceMeta[];
+  /** 6-DOF structural graph for the CPU stress solver. */
+  nodes: StructuralNode[];
+  elements: StructuralElement[];
+  /** Map from bodyId -> bondIds touching that body. */
+  bodyToBonds: number[][];
+  /** Total building mass (tonnes). */
+  totalMass: number;
 }
