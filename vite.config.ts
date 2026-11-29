@@ -10,7 +10,14 @@ export default defineConfig({
   server: { host: '127.0.0.1', port: 5340, strictPort: true },
   build: {
     target: 'esnext',
-    rollupOptions: { input: { index: resolve(import.meta.dirname, 'index.html'), debug: resolve(import.meta.dirname, 'debug.html'), fly: resolve(import.meta.dirname, 'fly.html') } },
+    rollupOptions: {
+      input: {
+        index: resolve(import.meta.dirname, 'index.html'),
+        debug: resolve(import.meta.dirname, 'debug.html'),
+        fly: resolve(import.meta.dirname, 'fly.html'),
+        sandbox: resolve(import.meta.dirname, 'sandbox.html'),
+      },
+    },
   },
   test: { include: ['tests/**/*.test.ts'], environment: 'node' },
 });
