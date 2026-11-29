@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-28T06:59:07.945Z",
+  "when": "2026-11-29T00:14:18.635Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -14,9 +14,9 @@
   "end": {
     "time": 24,
     "pos": [
-      59.68,
-      3.05,
-      11.28
+      61.51,
+      25.44,
+      37.33
     ],
     "vel": [
       0,
@@ -32,14 +32,14 @@
       "charge": 1
     },
     "look": {
-      "yaw": -4.7124,
-      "pitch": 0.365
+      "yaw": -4.587,
+      "pitch": -0.3098
     },
     "camera": {
       "eye": [
-        59.68,
-        -2.31,
-        10.73
+        62.08,
+        20.95,
+        40.25
       ],
       "distance": 5.39,
       "fov": 56
@@ -50,15 +50,15 @@
       "pieces": 16255,
       "bodies": 12363,
       "panes": 3892,
-      "fixed": 10210,
-      "loose": 1426,
-      "frozen": 378,
-      "carried": 134,
-      "gone": 215,
+      "fixed": 10213,
+      "loose": 1393,
+      "frozen": 429,
+      "carried": 75,
+      "gone": 253,
       "looseCap": 3000,
-      "peakLoose": 1502,
-      "glassBroken": 1170,
-      "damage": 8854696,
+      "peakLoose": 1509,
+      "glassBroken": 1928,
+      "damage": 10980312,
       "value": 39099952,
       "buildingsDown": 0,
       "blocks": 1,
@@ -66,25 +66,29 @@
     },
     "tally": {
       "takeoffs": 2,
-      "rams": 1,
-      "ramPieces": 4,
+      "rams": 2,
+      "ramPieces": 3,
       "slams": 1,
       "landings": 0,
       "boosts": 1,
-      "waveGlass": 2921,
-      "blasts": 4,
+      "waveGlass": 4769,
+      "blasts": 3,
       "bumps": 0,
+      "rubble": 44,
       "buildingsDown": [],
       "log": [
         "0.42 takeoff",
-        "4.78 boost windup",
-        "5.00 boost dash",
-        "6.50 boost end",
-        "10.38 ram at 90 m/s into building 27",
-        "14.02 slam at 76 m/s, shock radius 12.9 m",
-        "14.82 takeoff",
-        "15.72 blast at 60,48,30: 138 pieces, 67 panes",
-        "16.08 blast at 60,64,36: 178 pieces, 65 panes"
+        "1.62 boost windup",
+        "1.83 boost dash",
+        "3.33 boost end",
+        "11.63 slam at 55 m/s, shock radius 10.5 m",
+        "13.32 takeoff",
+        "14.22 blast at 51,48,31: 123 pieces, 112 panes",
+        "14.58 blast at 49,63,37: 137 pieces, 77 panes",
+        "16.43 rubble: 1 pieces knocked aside, 4 m/s off her",
+        "16.88 ram at 41 m/s into building 27",
+        "19.43 rubble: 2 pieces knocked aside, 13 m/s off her",
+        "19.45 ram at 56 m/s into building 27"
       ]
     },
     "errors": [],
@@ -96,40 +100,48 @@
       "take off"
     ],
     [
-      1,
-      "cruise down the west street"
+      1.6,
+      "boost down the west street"
     ],
     [
-      4,
-      "turn back"
+      3.35,
+      "a wide turn onto the east street"
     ],
     [
-      5,
-      "boost up the east street"
+      8.13,
+      "turn round in the crossroads"
     ],
     [
-      6.6,
-      "turn back"
+      8.8,
+      "climb over the parking lot"
     ],
     [
       10.4,
-      "ram through building 27"
-    ],
-    [
-      10.8,
-      "climb"
-    ],
-    [
-      12.3,
       "dive"
     ],
     [
-      14,
+      11.6,
       "slam in the parking lot"
     ],
     [
-      15.7,
+      14.2,
       "blast building 27"
+    ],
+    [
+      15,
+      "through the rubble and the tower"
+    ],
+    [
+      17.9,
+      "turn round"
+    ],
+    [
+      19.3,
+      "back through its top as it falls"
+    ],
+    [
+      20.4,
+      "watch it go"
     ]
   ]
 }
