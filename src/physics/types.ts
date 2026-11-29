@@ -726,3 +726,56 @@ export interface M4Stats {
   activeExplosionLights: number;
   occludedBlastsCount: number;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 5: Full 10-Building District v2 & Cyborg Coupling Contracts
+// ---------------------------------------------------------------------------
+export type BuildingArchetype = 'steel-frame' | 'rc-concrete';
+
+export interface DistrictBuildingV2Spec {
+  id: number;
+  number: string;
+  archetype: BuildingArchetype;
+  center: [number, number];
+  storeys: number;
+  bays: [number, number]; // e.g. [2,2], [2,3], [3,3]
+  facadeTone: number; // 0..5 (0..2 concrete tones, 3..5 brick tones)
+  seed: number;
+}
+
+export interface V2WorldStats {
+  engine: 'v2';
+  buildingsTotal: number;
+  buildingsDown: number;
+  bodyCount: number;
+  activeBodies: number;
+  sleepingBodies: number;
+  staticBodies: number;
+  bondCount: number;
+  activeBonds: number;
+  brokenBonds: number;
+  yieldedBonds: number;
+  fracturedPieces: number;
+  spawnedVoronoiChunks: number;
+  exposedRebarCount: number;
+  glassTotal: number;
+  glassIntact: number;
+  glassCracked: number;
+  glassPartial: number;
+  glassBroken: number;
+  carsTotal: number;
+  carsExploded: number;
+  carsCrushed: number;
+  lampPostsTotal: number;
+  lampPostsBent: number;
+  debrisActive: number;
+  fluidActivePuffs: number;
+  compactedChunks: number;
+  moundMaxZ: number;
+  craterMinZ: number;
+  gpuPhysicsMs: number;
+  gpuFluidMs: number;
+  gpuDebrisMs: number;
+  nanBodies: number;
+  floatingStandingPieces: number;
+}

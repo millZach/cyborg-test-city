@@ -6,6 +6,7 @@
 const FLAG_STATIC: u32 = 1u;
 const FLAG_SLEEPING: u32 = 2u;
 const FLAG_KINEMATIC: u32 = 16u;
+const FLAG_PARKED: u32 = 2048u;
 
 const GROUND_BODY: u32 = 0xFFFFFFFFu;
 const MAX_CELL_BODIES: u32 = 24u;
@@ -116,6 +117,16 @@ fn quatToMat3(q: vec4<f32>) -> mat3x3<f32> {
     vec3<f32>(xy - wz, 1.0 - (xx + zz), yz + wx),
     vec3<f32>(xz + wy, yz - wx, 1.0 - (xx + yy))
   );
+}
+
+fn isBodyParked(b: Body) -> bool {
+  let flags = bitcast<u32>(b.ang_flags.w);
+  return (flags & FLAG_PARKED) != 0u;
+}
+
+fn isBodyKinematic(b: Body) -> bool {
+  let flags = bitcast<u32>(b.ang_flags.w);
+  return ((flags & FLAG_KINEMATIC) != 0u) && ((flags & FLAG_PARKED) == 0u);
 }
 
 fn isBodyStatic(b: Body) -> bool {
@@ -254,7 +265,17 @@ fn emitContact(
   if (isGround) {
     cFlags = 1u; // ground contact
   } else {
-    rB_local = quatRotateInv(bB.quat, pB_world - bB.pos_invMass.xyz);
+    var pB_adj = pB_world;
+    if (isBodyKinematic(bB)) {
+      // Transfer kinematic approach velocity into AVBD positional depenetration so
+      // derive_velocities yields an immediate outward scatter impulse along normal (B -> A).
+      let vApproach = dot(bB.vel_sleep.xyz, normal);
+      if (vApproach > 0.25) {
+        let kinLead = min(0.06, vApproach * params.subDt);
+        pB_adj = pB_world + normal * kinLead;
+      }
+    }
+    rB_local = quatRotateInv(bB.quat, pB_adj - bB.pos_invMass.xyz);
     if (!isBodyStatic(bB) && !isBodySleeping(bB)) {
       invMassSum = invMassSum + bB.pos_invMass.w;
       cFlags = 2u; // dynamic-dynamic contact
@@ -945,7 +966,11 @@ fn narrowphase_pairs(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let bI = bodies[i];
+  if (isBodyParked(bI)) {
+    return;
+  }
   let staticI = isBodyStatic(bI);
+  let kinI = isBodyKinematic(bI);
   let asleepOrStaticI = staticI || isBodySleeping(bI);
 
   let aabbI = bodyAabbs[i];
@@ -973,11 +998,17 @@ fn narrowphase_pairs(@builtin(global_invocation_id) gid: vec3<u32>) {
           }
 
           let bJ = bodies[j];
+          if (isBodyParked(bJ)) {
+            continue;
+          }
           let staticJ = isBodyStatic(bJ);
+          let kinJ = isBodyKinematic(bJ);
           let asleepOrStaticJ = staticJ || isBodySleeping(bJ);
+          let kinDynPair = (kinI && !staticJ) || (kinJ && !staticI);
 
-          // Skip static-static, static-sleeping, and sleeping-sleeping pairs
-          if (asleepOrStaticI && asleepOrStaticJ) {
+          // Skip static-static, static-sleeping, and sleeping-sleeping pairs,
+          // EXCEPT allow active Kinematic vs Dynamic (awake or sleeping) so resting rubble wakes & scatters
+          if (asleepOrStaticI && asleepOrStaticJ && !kinDynPair) {
             continue;
           }
 
@@ -1004,17 +1035,28 @@ fn narrowphase_pairs(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
           }
 
-          // Ensure dynamic body is bodyA when paired with static/sleeping body
+          // Ensure dynamic body is bodyA when paired with static/kinematic/sleeping body
+          // (so contact normal points from kinematic/static B -> dynamic A)
           var hit = false;
-          if (!asleepOrStaticI) {
+          if (!staticI && (!isBodySleeping(bI) || kinJ)) {
             hit = collidePair(i, j, bI, bJ);
           } else {
             hit = collidePair(j, i, bJ, bI);
           }
 
-          // Propagate wake signal ONLY when an actively moving/falling awake body impacts a sleeping body
+          // Propagate wake signal when an active kinematic proxy or actively moving/falling awake body impacts a dynamic body
           if (hit) {
-            if (!asleepOrStaticI && !staticJ && isBodySleeping(bJ)) {
+            if (kinI && !staticJ) {
+              let vKin = bI.vel_sleep.xyz;
+              if (isBodySleeping(bJ) || dot(vKin, vKin) > 0.25) {
+                atomicOr(&contactAux[AUX_HEADER_SIZE + params.maxBodies + j], 1u);
+              }
+            } else if (kinJ && !staticI) {
+              let vKin = bJ.vel_sleep.xyz;
+              if (isBodySleeping(bI) || dot(vKin, vKin) > 0.25) {
+                atomicOr(&contactAux[AUX_HEADER_SIZE + params.maxBodies + i], 1u);
+              }
+            } else if (!asleepOrStaticI && !staticJ && isBodySleeping(bJ)) {
               let vI = bI.vel_sleep.xyz;
               let wI = bI.ang_flags.xyz;
               if (dot(vI, vI) > 0.64 || dot(wI, wI) > 2.25 || vI.z < -0.55) {

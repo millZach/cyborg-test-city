@@ -238,7 +238,7 @@ export type FlightEvent =
   | { type: 'fall' }
   | { type: 'boost'; phase: 'windup' | 'dash' | 'end' }
   | { type: 'wave'; glass: number }
-  | { type: 'ram'; at: Vec3; speed: number; pieces: number; glass: number; building: number }
+  | { type: 'ram'; at: Vec3; speed: number; pieces: number; glass: number; building: number; hitstop?: number; resistance?: number }
   | { type: 'bump'; speed: number }
   /** Rubble in the air: `pieces` of it knocked aside, and what that did to her speed (m/s). */
   | { type: 'rubble'; pieces: number; speed: number }
@@ -522,11 +522,29 @@ function punch(s: FlightState, world: WorldPort, events: FlightEvent[], hit: Swe
   // a tube from just behind her to as far as she goes this step and a little on
   const report = world.tube(sub(s.pos, dir), add(s.pos, scale(dir, speed * left + RAM.lead)), RAM.radius, speed);
   if (report.pieces + report.glass === 0) return false;
-  const after = speedAfterRam(speed, report.pieces, report.glass);
+  let after = speedAfterRam(speed, report.pieces, report.glass);
+  if (report.resistance !== undefined) {
+    // Material-dependent ram drag (glass/drywall ~0.02 glides cleanly; concrete/brick ~0.28 bites;
+    // steel girders & RC shear core ~0.55 feel heavy while staying above RAM.floor).
+    const drag = Math.max(0, Math.min(0.85, report.resistance));
+    const matLoss = RAM.loss * (0.25 + drag * 1.4) + speed * drag * 0.42;
+    const matAfter = Math.min(speed, Math.max(RAM.floor, speed - matLoss));
+    after = Math.min(speed, Math.max(RAM.floor, after * 0.35 + matAfter * 0.65));
+  }
   s.vel = scale(dir, after);
   if (s.boost.phase === 'dash') s.boost.scale *= after / speed;
   s.ramFor = RAM.commit;
-  events.push({ type: 'ram', at: [s.pos[0], s.pos[1], s.pos[2]], speed, pieces: report.pieces, glass: report.glass, building: hit.building });
+  const ev: Extract<FlightEvent, { type: 'ram' }> = {
+    type: 'ram',
+    at: [s.pos[0], s.pos[1], s.pos[2]],
+    speed,
+    pieces: report.pieces,
+    glass: report.glass,
+    building: hit.building,
+  };
+  if (report.hitstop !== undefined) ev.hitstop = report.hitstop;
+  if (report.resistance !== undefined) ev.resistance = report.resistance;
+  events.push(ev);
   return true;
 }
 
@@ -565,8 +583,12 @@ function walk(s: FlightState, dt: number, world: WorldPort, events: FlightEvent[
       break;
     }
     if (hit.kind === 'ground') {
-      // (she has sunk a hair into the ground: back onto it)
-      s.pos[2] = FLIGHT.radius + FLIGHT.skin;
+      // Follow deformable heightfield terrain (craters, mounds) or lift out of slight flat-ground sink
+      if (hit.distance <= 1e-6 && hit.normal[2] > 0.99 && Math.abs(hit.point[2] - FLIGHT.radius) < 0.25 && hit.point[2] < FLIGHT.radius) {
+        s.pos[2] = FLIGHT.radius + FLIGHT.skin;
+      } else {
+        s.pos = add(hit.point, scale(hit.normal, FLIGHT.skin));
+      }
       continue;
     }
     s.pos = add(hit.point, scale(hit.normal, FLIGHT.skin));
@@ -589,8 +611,13 @@ function walk(s: FlightState, dt: number, world: WorldPort, events: FlightEvent[
   }
   // the floor under her: followed down a step, or gone (an edge, or what she stood on has left)
   const under = world.sweep(s.pos, [s.pos[0], s.pos[1], s.pos[2] - FOOT.step - 0.05], FLIGHT.radius);
-  if (under && under.normal[2] > 0.7) s.pos = [under.point[0], under.point[1], under.kind === 'ground' ? FLIGHT.radius + FLIGHT.skin : under.point[2] + FLIGHT.skin];
-  else {
+  if (under && under.normal[2] > 0.7) {
+    const restZ =
+      under.kind === 'ground' && under.distance <= 1e-6 && under.normal[2] > 0.99 && Math.abs(under.point[2] - FLIGHT.radius) < 0.25 && under.point[2] < FLIGHT.radius
+        ? FLIGHT.radius + FLIGHT.skin
+        : under.point[2] + FLIGHT.skin;
+    s.pos = [under.point[0], under.point[1], restZ];
+  } else {
     s.mode = 'falling';
     s.landing = 'none';
     s.jump.charge = -1;
@@ -660,7 +687,9 @@ function advance(s: FlightState, input: FlightInput, dt: number, world: WorldPor
     }
     // to the touch, then a hair off the surface
     s.pos = add(hit.point, scale(hit.normal, FLIGHT.skin));
-    if (hit.kind === 'ground') s.pos[2] = FLIGHT.radius + FLIGHT.skin;
+    if (hit.kind === 'ground' && hit.distance <= 1e-6 && hit.normal[2] > 0.99 && Math.abs(hit.point[2] - FLIGHT.radius) < 0.25 && hit.point[2] < FLIGHT.radius) {
+      s.pos[2] = FLIGHT.radius + FLIGHT.skin;
+    }
     left *= 1 - Math.min(1, hit.distance / reach);
     const into = -dot(s.vel, hit.normal);
     const floor = hit.normal[2] > 0.7;

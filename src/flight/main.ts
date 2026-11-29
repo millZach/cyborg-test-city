@@ -17,7 +17,7 @@ import * as THREE from 'three/webgpu';
 import { createWorld, type Vec3, type World } from '../world/api.ts';
 import { Beams } from './beams.ts';
 import { type ChaseView, newChase, shake, slamLook, slamView, stepChase } from './chase.ts';
-import { beamEnd, blastPoint, BOOST, FLIGHT, type FlightEvent, FOOT, JUMP, LASER, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
+import { beamEnd, blastPoint, BOOST, FLIGHT, type FlightEvent, FOOT, JUMP, LASER, length, lookDirection, type Mode, startOf, startOnGround, stepFlight } from './controller.ts';
 import { codeOf, GAME_KEYS, inputFrom, KEYS, SENSITIVITY, turnLook } from './input.ts';
 import { Pilot } from './pilot.ts';
 
@@ -25,6 +25,7 @@ const q = new URLSearchParams(location.search);
 const num = (k: string, d: number) => (q.has(k) && q.get(k) !== '' && Number.isFinite(Number(q.get(k))) ? Number(q.get(k)) : d);
 const opt = {
   seed: num('seed', 7),
+  engine: (q.get('engine') === 'legacy' ? 'legacy' : 'v2') as 'v2' | 'legacy',
   dust: q.get('dust') !== '0',
   hud: q.get('hud') !== '0',
   lock: q.get('lock') !== '0',
@@ -48,7 +49,7 @@ const dollars = (v: number) => '$' + Math.round(v).toLocaleString('en-US');
 type Loose = any;
 
 async function start(): Promise<void> {
-  const world: World = await createWorld({ canvas, seed: opt.seed, dust: opt.dust });
+  const world: World = await createWorld({ canvas, seed: opt.seed, dust: opt.dust, engine: opt.engine });
   const pilot = await Pilot.load(world.scene, import.meta.env.BASE_URL);
   const beams = new Beams(world.scene, pilot.glowMap);
   const errors: string[] = [];
@@ -109,6 +110,7 @@ async function start(): Promise<void> {
   });
   let lastRam = -9;
   let lastRubble = -9;
+  let hitstopFor = 0;
   const happened = (events: FlightEvent[]) => {
     for (const e of events) {
       if (e.type === 'takeoff') {
@@ -127,7 +129,11 @@ async function start(): Promise<void> {
         }
         lastRam = state.time;
         tally.ramPieces += e.pieces;
-        shake(chase, 0.3 + Math.min(0.3, e.pieces * 0.03));
+        const resist = e.resistance ?? 0;
+        shake(chase, 0.3 + Math.min(0.32, e.pieces * 0.03) + resist * 0.38);
+        if (e.hitstop && e.hitstop > 0) {
+          hitstopFor = Math.max(hitstopFor, Math.min(0.06, e.hitstop));
+        }
       } else if (e.type === 'slam') {
         tally.slams++;
         note(`slam at ${e.speed.toFixed(0)} m/s, shock radius ${e.radius.toFixed(1)} m`);
@@ -164,8 +170,9 @@ async function start(): Promise<void> {
   const looking = () => !opt.lock || locked();
   let wantFire = false;
   let fireIn = 0;
-  /** The beams: the right button is down, seconds until their next cut, and where they end now (null: off). */
+  /** The beams: the right button is down, scripted override, seconds until their next cut, and where they end now (null: off). */
   let beamButton = false;
+  let beamForced = false;
   let cutIn = 0;
   let beamTo: Vec3 | null = null;
   let washIn = 0;
@@ -259,13 +266,14 @@ async function start(): Promise<void> {
   /** One step of the pilot and the camera. */
   const step = (dt: number) => {
     happened(stepFlight(state, inputFrom(held, look), dt, world));
+    world.setPlayerProxy?.(state.pos, state.vel, FLIGHT.radius, true);
     fireIn -= dt;
     if (wantFire && fireIn <= 0) fire();
     wantFire = false;
     // the beams, while they are held: they end on what the crosshair is on, and cut it a dozen times a second
     cutIn -= dt;
     beamTo = null;
-    if (beamButton || KEYS.laser.some((k) => held.has(k))) {
+    if (beamForced || beamButton || KEYS.laser.some((k) => held.has(k))) {
       const f = lookDirection(look.yaw, look.pitch);
       const b = beamEnd(world, view.eye, f, state.pos);
       beamTo = b.end;
@@ -353,11 +361,16 @@ async function start(): Promise<void> {
     if (++drawn === 30) api.load.flowingMs = Math.round(performance.now());
     const t0 = performance.now();
     const dt = Math.max(0, Math.min(0.05, dtMs / 1000));
-    world.update(dtMs / 1000);
+    let simDt = dt;
+    if (hitstopFor > 0) {
+      hitstopFor = Math.max(0, hitstopFor - dt);
+      simDt = dt * 0.16;
+    }
+    world.update(simDt);
     // (the pilot in steps of a sixtieth of a second or less, so a slow frame cannot carry her through a wall untested)
-    const n = Math.max(1, Math.ceil(dt / DT - 1e-6));
-    for (let k = 0; k < n; k++) step(dt / n);
-    present(dt);
+    const n = Math.max(1, Math.ceil(simDt / DT - 1e-6));
+    for (let k = 0; k < n; k++) step(simDt / n);
+    present(simDt);
     world.render(camera);
     if (opt.hud) readout(dt);
     frames.push(dtMs);
@@ -383,6 +396,36 @@ async function start(): Promise<void> {
   }
 
   const r2 = (x: number) => +x.toFixed(2);
+  const teleport = (pos: Vec3, vel: Vec3 = [0, 0, 0], yaw?: number, pitch?: number, mode?: Mode) => {
+    state.pos = [pos[0], pos[1], pos[2]];
+    state.vel = [vel[0], vel[1], vel[2]];
+    if (yaw !== undefined) {
+      look.yaw = yaw;
+      state.facing = yaw;
+    }
+    if (pitch !== undefined) look.pitch = pitch;
+    if (mode !== undefined) {
+      state.mode = mode;
+      state.landing = 'none';
+      state.landedFor = 0;
+    }
+    state.ramFor = 0;
+    state.brace = false;
+    state.jump.charge = -1;
+    state.boost.phase = 'ready';
+    state.boost.charge = 1;
+    hitstopFor = 0;
+    world.setPlayerProxy?.(state.pos, state.vel, FLIGHT.radius, true);
+    view = stepChase(chase, state, look, 0, (a, b, r) => world.sweep(a, b, r), false, state.mode === 'landed');
+    present(0);
+  };
+  const stepOnce = async (): Promise<void> => {
+    await world.stepOnce();
+    step(DT);
+    present(DT);
+    world.render(camera);
+    if (opt.hud) readout(DT);
+  };
   const api = {
     ready: true,
     error: null as string | null,
@@ -391,6 +434,18 @@ async function start(): Promise<void> {
     adapter: world.adapter,
     opt,
     world,
+    look,
+    /** Physics v2 live telemetry (null if running legacy engine). */
+    v2Stats: () => world.v2Stats?.() ?? null,
+    /** Scripted helpers for deterministic verification. */
+    stepOnce,
+    fireBlast: () => {
+      fire();
+    },
+    setBeam: (on: boolean) => {
+      beamForced = Boolean(on);
+    },
+    teleport,
     /** Where she is and what she is doing, for the tools. */
     state: () => ({
       time: r2(state.time), pos: state.pos.map(r2), vel: state.vel.map(r2), speed: r2(length(state.vel)), mode: state.mode, landing: state.landing, brace: state.brace, facing: r2(state.facing), jumpCharge: r2(state.jump.charge),

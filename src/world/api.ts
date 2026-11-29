@@ -31,15 +31,19 @@
 // and sets off the cars beside it in turn. Nothing else in the district burns.
 
 import type * as THREE from 'three/webgpu';
+import type { V2WorldStats } from '../physics/types.ts';
 import type { District, MaterialName, Vec3 } from './types.ts';
 
 export type { Building, District, MaterialName, Pane, Piece, Vec3 } from './types.ts';
+export type { V2WorldStats } from '../physics/types.ts';
 export { H as STOREY_HEIGHT } from './types.ts';
 
 export interface WorldOptions {
   canvas: HTMLCanvasElement;
   /** The same seed gives the same district. Default 7. */
   seed?: number;
+  /** Physics engine backend: 'v2' (WebGPU AVBD + 6-DOF + Voronoi + fluid, default) or 'legacy'. */
+  engine?: 'v2' | 'legacy';
   /** Most bodies loose in the solver at once. Default 3000 (measured: see README "Budgets"). */
   looseCap?: number;
   /** Dust on or off. Default on. */
@@ -62,6 +66,10 @@ export interface DamageReport {
   glass: number;
   /** Buildings whose structure was touched (indices into `district.buildings`). */
   buildings: number[];
+  /** Optional material ram drag in [0, 1] (~0.02 glass/drywall, ~0.28 concrete/brick, ~0.55 steel/core). */
+  resistance?: number;
+  /** Optional tactile impact hitstop duration in seconds (e.g. 0.035..0.05 on heavy steel/core ram). */
+  hitstop?: number;
 }
 
 /** What a `shove` met. */
@@ -236,10 +244,20 @@ export interface World {
 
   /** Dust on or off (off also clears it). */
   setDust(on: boolean): void;
+
+  /** Update the zero-lag kinematic GPU proxy for the player body (Physics v2). */
+  setPlayerProxy?(pos: Vec3, vel: Vec3, radius: number, active?: boolean): void;
+
+  /** Detailed Physics v2 telemetry (available when engine === 'v2'). */
+  v2Stats?(): V2WorldStats;
 }
 
 /** Make the world: generates the district, starts the renderer and the solver. Throws if the browser has no WebGPU. */
 export async function createWorld(options: WorldOptions): Promise<World> {
-  const { DistrictWorld } = await import('./district.ts');
-  return DistrictWorld.create(options);
+  if (options.engine === 'legacy') {
+    const { DistrictWorld } = await import('./district.ts');
+    return DistrictWorld.create(options);
+  }
+  const { WorldV2 } = await import('./world-v2.ts');
+  return WorldV2.create(options);
 }

@@ -71,10 +71,13 @@ import bondsWgsl from './bonds.wgsl?raw';
 export const HASH_TABLE_SIZE = 65536;
 export const MAX_CELL_BODIES = 24;
 export const MAX_BODY_CONTACTS = 20;
+export const MAX_CONTACTS_CAP = 262144;
+export const MAX_STORAGE_BUFFER_BINDING_SIZE = 128 * 1024 * 1024; // WebGPU default 128 MiB per-buffer limit
 export const CONTACT_STRIDE_BYTES = 80; // 5 x vec4
 export const AUX_HEADER_SIZE = 16;
 export const SIM_PARAMS_STRIDE_BYTES = 256; // WebGPU minUniformBufferOffsetAlignment
 export const STATS_BUFFER_BYTES = 128; // 32 x u32
+export const KINEMATIC_PARKED_POS: readonly [number, number, number] = [-40000, -40000, -5000];
 
 // Float offsets within one 128-byte (32-float, 8 x vec4) Bond record matching bonds.wgsl & solve_avbd.wgsl
 export const BOND_BODY_A = 0; // bitcast u32
@@ -244,6 +247,184 @@ export function unpackBodyFlags(buf: Float32Array, offsetFloats: number): number
 
 export function unpackBodyShapeId(buf: Float32Array, offsetFloats: number): number {
   return f32ToU32Bits(buf[offsetFloats + B_SHAPE_ID]);
+}
+
+/**
+ * Packs a zero-lag Kinematic player proxy (128-byte, 32-float `struct Body`) for GPU narrowphase
+ * collision against awake and sleeping dynamic rubble.
+ * - When `active === false`: parks at [-40000, -40000, -5000] with `Kinematic | Static | Parked` and 0.01m half-extents.
+ * - When `active === true`: writes `pos`, `vel`, `prevPos = pos - vel * dt`, `halfExtents = [r, r, r]`,
+ *   `shapeId = SHAPE_OBB`, `invMass = 0`, and `flags = BodyFlag.Kinematic` (not Parked, not Sleeping).
+ */
+export function packKinematicProxy(
+  pos: Vec3,
+  vel: Vec3,
+  radius: number,
+  active: boolean,
+  out: Float32Array,
+  offsetFloats = 0,
+  dt = 1 / 60,
+): void {
+  const friction = 0.35;
+  const restitution = 0.15;
+
+  if (!active) {
+    const px = KINEMATIC_PARKED_POS[0];
+    const py = KINEMATIC_PARKED_POS[1];
+    const pz = KINEMATIC_PARKED_POS[2];
+    const parkedFlags = (BodyFlag.Kinematic | BodyFlag.Static | BodyFlag.Parked) >>> 0;
+
+    out[offsetFloats + B_POS_X] = px;
+    out[offsetFloats + B_POS_Y] = py;
+    out[offsetFloats + B_POS_Z] = pz;
+    out[offsetFloats + B_INV_MASS] = 0;
+
+    out[offsetFloats + B_QUAT_X] = 0;
+    out[offsetFloats + B_QUAT_Y] = 0;
+    out[offsetFloats + B_QUAT_Z] = 0;
+    out[offsetFloats + B_QUAT_W] = 1;
+
+    out[offsetFloats + B_VEL_X] = 0;
+    out[offsetFloats + B_VEL_Y] = 0;
+    out[offsetFloats + B_VEL_Z] = 0;
+    out[offsetFloats + B_SLEEP_TIMER] = 0;
+
+    out[offsetFloats + B_ANG_X] = 0;
+    out[offsetFloats + B_ANG_Y] = 0;
+    out[offsetFloats + B_ANG_Z] = 0;
+    out[offsetFloats + B_FLAGS] = u32ToF32Bits(parkedFlags);
+
+    out[offsetFloats + B_INV_I_X] = 0;
+    out[offsetFloats + B_INV_I_Y] = 0;
+    out[offsetFloats + B_INV_I_Z] = 0;
+    out[offsetFloats + B_FRICTION] = friction;
+
+    out[offsetFloats + B_HALF_X] = 0.01;
+    out[offsetFloats + B_HALF_Y] = 0.01;
+    out[offsetFloats + B_HALF_Z] = 0.01;
+    out[offsetFloats + B_SHAPE_ID] = u32ToF32Bits(SHAPE_OBB);
+
+    out[offsetFloats + B_PREV_POS_X] = px;
+    out[offsetFloats + B_PREV_POS_Y] = py;
+    out[offsetFloats + B_PREV_POS_Z] = pz;
+    out[offsetFloats + B_RESTITUTION] = restitution;
+
+    out[offsetFloats + B_PREV_QUAT_X] = 0;
+    out[offsetFloats + B_PREV_QUAT_Y] = 0;
+    out[offsetFloats + B_PREV_QUAT_Z] = 0;
+    out[offsetFloats + B_PREV_QUAT_W] = 1;
+    return;
+  }
+
+  const px = Number.isFinite(pos[0]) ? pos[0] : 0;
+  const py = Number.isFinite(pos[1]) ? pos[1] : 0;
+  const pz = Number.isFinite(pos[2]) ? pos[2] : 0;
+  const vx = Number.isFinite(vel[0]) ? vel[0] : 0;
+  const vy = Number.isFinite(vel[1]) ? vel[1] : 0;
+  const vz = Number.isFinite(vel[2]) ? vel[2] : 0;
+  const r = Math.max(0.01, Number.isFinite(radius) ? radius : 0.5);
+  const stepDt = dt > 0 && Number.isFinite(dt) ? dt : 1 / 60;
+
+  out[offsetFloats + B_POS_X] = px;
+  out[offsetFloats + B_POS_Y] = py;
+  out[offsetFloats + B_POS_Z] = pz;
+  out[offsetFloats + B_INV_MASS] = 0;
+
+  out[offsetFloats + B_QUAT_X] = 0;
+  out[offsetFloats + B_QUAT_Y] = 0;
+  out[offsetFloats + B_QUAT_Z] = 0;
+  out[offsetFloats + B_QUAT_W] = 1;
+
+  out[offsetFloats + B_VEL_X] = vx;
+  out[offsetFloats + B_VEL_Y] = vy;
+  out[offsetFloats + B_VEL_Z] = vz;
+  out[offsetFloats + B_SLEEP_TIMER] = 0;
+
+  out[offsetFloats + B_ANG_X] = 0;
+  out[offsetFloats + B_ANG_Y] = 0;
+  out[offsetFloats + B_ANG_Z] = 0;
+  out[offsetFloats + B_FLAGS] = u32ToF32Bits(BodyFlag.Kinematic >>> 0);
+
+  out[offsetFloats + B_INV_I_X] = 0;
+  out[offsetFloats + B_INV_I_Y] = 0;
+  out[offsetFloats + B_INV_I_Z] = 0;
+  out[offsetFloats + B_FRICTION] = friction;
+
+  out[offsetFloats + B_HALF_X] = r;
+  out[offsetFloats + B_HALF_Y] = r;
+  out[offsetFloats + B_HALF_Z] = r;
+  out[offsetFloats + B_SHAPE_ID] = u32ToF32Bits(SHAPE_OBB);
+
+  out[offsetFloats + B_PREV_POS_X] = px - vx * stepDt;
+  out[offsetFloats + B_PREV_POS_Y] = py - vy * stepDt;
+  out[offsetFloats + B_PREV_POS_Z] = pz - vz * stepDt;
+  out[offsetFloats + B_RESTITUTION] = restitution;
+
+  out[offsetFloats + B_PREV_QUAT_X] = 0;
+  out[offsetFloats + B_PREV_QUAT_Y] = 0;
+  out[offsetFloats + B_PREV_QUAT_Z] = 0;
+  out[offsetFloats + B_PREV_QUAT_W] = 1;
+}
+
+export interface SolverBufferLayout {
+  maxBodies: number;
+  maxBonds: number;
+  maxContacts: number;
+  buffers: Record<string, number>;
+  maxSingleBufferBytes: number;
+  totalBytes: number;
+}
+
+/**
+ * Computes exact GPU buffer byte sizes for a given solver capacity so callers and tests can
+ * verify WebGPU `maxStorageBufferBindingSize` (128 MiB) and VRAM budget compliance.
+ */
+export function computeSolverBufferLayout(opts: {
+  maxBodies: number;
+  maxBonds?: number;
+  substeps?: number;
+  heightfieldBytes?: number;
+  hullDataBytes?: number;
+}): SolverBufferLayout {
+  const maxBodies = Math.max(1, opts.maxBodies);
+  const maxBonds = Math.max(1, opts.maxBonds ?? Math.max(8192, maxBodies * 4));
+  const substeps = Math.max(1, Math.min(8, opts.substeps ?? 4));
+  const maxContacts = Math.min(MAX_CONTACTS_CAP, Math.max(32768, maxBodies * 16));
+
+  const buffers: Record<string, number> = {
+    'avbd-bodies': maxBodies * BODY_STRIDE_BYTES,
+    'avbd-sim-params': substeps * SIM_PARAMS_STRIDE_BYTES,
+    'avbd-action-params': 32,
+    'avbd-body-aabbs': maxBodies * 32,
+    'avbd-hash-grid': HASH_TABLE_SIZE * (1 + MAX_CELL_BODIES) * 4,
+    'avbd-hull-data': Math.max(16, opts.hullDataBytes ?? 12288),
+    'avbd-heightfield': Math.max(16, opts.heightfieldBytes ?? 256 * 256 * 4),
+    'avbd-contacts': maxContacts * CONTACT_STRIDE_BYTES,
+    'avbd-body-contact-list': maxBodies * MAX_BODY_CONTACTS * 4,
+    'avbd-contact-aux': (AUX_HEADER_SIZE + maxBodies * 2) * 4,
+    'avbd-pose-state': maxBodies * 2 * 32,
+    'avbd-bonds': maxBonds * BOND_STRIDE_BYTES,
+    'avbd-bond-incidence': maxBodies * (1 + MAX_BODY_BONDS) * 4,
+    'avbd-indirect-args': 16,
+    'avbd-stats': STATS_BUFFER_BYTES,
+    'avbd-stats-read': STATS_BUFFER_BYTES,
+  };
+
+  let maxSingleBufferBytes = 0;
+  let totalBytes = 0;
+  for (const sz of Object.values(buffers)) {
+    if (sz > maxSingleBufferBytes) maxSingleBufferBytes = sz;
+    totalBytes += sz;
+  }
+
+  return {
+    maxBodies,
+    maxBonds,
+    maxContacts,
+    buffers,
+    maxSingleBufferBytes,
+    totalBytes,
+  };
 }
 
 /**
@@ -640,6 +821,10 @@ export class GpuAvbdSolver {
   private readonly bodyFrictionCache: Float32Array;
   private readonly bondFlagsCache: Uint32Array;
   private readonly bondIncidenceData: Uint32Array;
+  private readonly kinematicStaging = new Float32Array(BODY_STRIDE_FLOATS);
+  private readonly totalMemoryBytes: number;
+  private bodyReadStagingBuf: GPUBuffer | null = null;
+  private bodyReadStagingSize = 0;
 
   // GPU Buffers
   private readonly simParamsBuf: GPUBuffer;
@@ -729,7 +914,7 @@ export class GpuAvbdSolver {
     this.sleepAngThresh = opts.config.sleepAngularThreshold ?? 0.65;
     this.sleepTime = opts.config.sleepTime ?? 0.55;
     this.hfConfig = { ...opts.heightfield.config };
-    this.maxContacts = Math.min(262144, Math.max(32768, this.maxBodies * 16));
+    this.maxContacts = Math.min(MAX_CONTACTS_CAP, Math.max(32768, this.maxBodies * 16));
 
     this.bodyFlagsCache = new Uint32Array(this.maxBodies);
     this.bodyFrictionCache = new Float32Array(this.maxBodies);
@@ -866,6 +1051,15 @@ export class GpuAvbdSolver {
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
     }
+
+    const memLayout = computeSolverBufferLayout({
+      maxBodies: this.maxBodies,
+      maxBonds: this.maxBonds,
+      substeps: this.substeps,
+      heightfieldBytes: hfBytes,
+      hullDataBytes: this.hullBlob.data.byteLength,
+    });
+    this.totalMemoryBytes = memLayout.totalBytes + (this.hasTimestamps ? 32 : 0);
 
     // Compile WGSL Shader Modules
     const broadphaseMod = this.device.createShaderModule({ label: 'broadphase.wgsl', code: broadphaseWgsl });
@@ -1855,8 +2049,61 @@ export class GpuAvbdSolver {
   }
 
   /**
+   * Returns total GPU buffer memory footprint (in bytes) allocated for this solver instance
+   * (including the zero-copy body buffer).
+   */
+  getMemoryUsageBytes(): number {
+    return this.totalMemoryBytes;
+  }
+
+  /**
+   * Updates a Kinematic player proxy body in-place via a single 128-byte `queue.writeBuffer`
+   * with zero heap allocations:
+   * - `active === true`: sets `pos`, `vel`, `prevPos = pos - vel * dt`, `halfExtents = [radius, radius, radius]`,
+   *   `shapeId = SHAPE_OBB`, `invMass = 0`, and `flags = BodyFlag.Kinematic` (not Parked, not Sleeping).
+   * - `active === false`: parks at `[-40000, -40000, -5000]` with `Kinematic | Static | Parked` and 0.01m half-extents.
+   */
+  updateKinematicProxy(
+    index: number,
+    pos: Vec3,
+    vel: Vec3,
+    radius: number,
+    active: boolean,
+    dt = 1 / 60,
+  ): void {
+    if (this.destroyed || index < 0 || index >= this.bodyCount) return;
+
+    packKinematicProxy(pos, vel, radius, active, this.kinematicStaging, 0, dt);
+    this.bodyFlagsCache[index] = f32ToU32Bits(this.kinematicStaging[B_FLAGS]);
+    this.bodyFrictionCache[index] = this.kinematicStaging[B_FRICTION];
+
+    this.device.queue.writeBuffer(
+      this.bodyBuffer,
+      index * BODY_STRIDE_BYTES,
+      this.kinematicStaging as BufferSource,
+    );
+  }
+
+  /**
+   * Optional radial velocity scatter burst around a fast-moving kinematic proxy to disperse
+   * loose rubble chunks around high-speed flight wakes.
+   */
+  applyKinematicScatter(pos: Vec3, vel: Vec3, radius: number): void {
+    if (this.destroyed || this.bodyCount === 0) return;
+    const speed = Math.hypot(vel[0], vel[1], vel[2]);
+    if (speed <= 0.5) return;
+    this.applyBlast({
+      center: pos,
+      radius: Math.max(0.5, radius),
+      strength: Math.min(18, speed * 0.55),
+      upwardBias: 0.25,
+    });
+  }
+
+  /**
    * Reads back `count` (defaults to `this.bodyCount`) body records as a flat Float32Array
    * (32 floats per body matching types.ts layout) for verification and floating audits.
+   * Reuses an internal MAP_READ staging buffer to avoid GPU heap churn at full-city scale (28,672 bodies = 3.67 MB).
    */
   readBodies(count?: number): Promise<Float32Array> {
     let result = new Float32Array(0);
@@ -1872,28 +2119,50 @@ export class GpuAvbdSolver {
       }
 
       const byteSize = n * BODY_STRIDE_BYTES;
-      const staging = this.device.createBuffer({
-        label: 'avbd-read-bodies-staging',
-        size: byteSize,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
+      if (!this.bodyReadStagingBuf || this.bodyReadStagingSize < byteSize) {
+        if (this.bodyReadStagingBuf) {
+          this.bodyReadStagingBuf.destroy();
+        }
+        this.bodyReadStagingBuf = this.device.createBuffer({
+          label: 'avbd-read-bodies-staging',
+          size: byteSize,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        this.bodyReadStagingSize = byteSize;
+      }
 
+      const staging = this.bodyReadStagingBuf;
+      const encoder = this.device.createCommandEncoder({ label: 'avbd-read-bodies' });
+      encoder.copyBufferToBuffer(this.bodyBuffer, 0, staging, 0, byteSize);
+      this.device.queue.submit([encoder.finish()]);
+
+      await staging.mapAsync(GPUMapMode.READ);
       try {
-        const encoder = this.device.createCommandEncoder({ label: 'avbd-read-bodies' });
-        encoder.copyBufferToBuffer(this.bodyBuffer, 0, staging, 0, byteSize);
-        this.device.queue.submit([encoder.finish()]);
-
-        await staging.mapAsync(GPUMapMode.READ);
-        const mapped = new Float32Array(staging.getMappedRange());
+        if (this.destroyed) {
+          result = new Float32Array(0);
+          return;
+        }
+        const mapped = new Float32Array(staging.getMappedRange(0, byteSize));
         result = new Float32Array(mapped.length);
         result.set(mapped);
-        staging.unmap();
       } finally {
-        staging.destroy();
+        try {
+          staging.unmap();
+        } catch {
+          // ignore if destroyed mid-readback
+        }
       }
     });
     this.bodyReadChain = next.catch(() => {});
     return next.then(() => result);
+  }
+
+  /**
+   * Convenience alias for reading back body positions, velocities, flags, and extents
+   * for up to `maxCount` (default `this.bodyCount`) bodies at full-city scale.
+   */
+  readBodyVelocitiesAndPositions(maxCount?: number): Promise<Float32Array> {
+    return this.readBodies(maxCount);
   }
 
   /**
@@ -1961,6 +2230,11 @@ export class GpuAvbdSolver {
     this.statsBuf.destroy();
     this.statsReadBuf.destroy();
 
+    if (this.bodyReadStagingBuf) {
+      this.bodyReadStagingBuf.destroy();
+      this.bodyReadStagingBuf = null;
+      this.bodyReadStagingSize = 0;
+    }
     if (this.querySet) this.querySet.destroy();
     if (this.timestampResolveBuf) this.timestampResolveBuf.destroy();
     if (this.timestampReadBuf) this.timestampReadBuf.destroy();
