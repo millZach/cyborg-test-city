@@ -1,15 +1,21 @@
-// The flight controller: how the pilot moves, as plain numbers. No three.js and no page: it is
+// The pilot's controller: how she moves, in the air and on foot, as plain numbers. No three.js and no page: it is
 // given what the keys ask for and a port onto the world (the swept test and three of the damage
 // calls), and it moves a capsule. She is not a physics body: every step sweeps the capsule along
 // the way she is going and decides what a touch means.
 //
+//   on foot W A S D runs her the way the camera faces, Alt walks, Shift sprints (fast enough to go
+//           through a pane or a wall); she stands on the ground, on roofs and on floors, steps up
+//           kerbs and rubble, and falls off edges
+//   jump    Space on foot: a tap hops, holding it charges a leap of up to 80 m, let go on release
+//   light   Space in the air lights the thrusters: from here on she flies
 //   hover   up to 15 m/s any way, for looking and aiming
 //   cruise  W: thrust along the line of sight, up to 90 m/s; the heading swings to where she looks
 //   boost   Shift: a short wind-up, then a dash of about 400 m in a second and a half, which
 //           sends the glass-only pressure wave along the way it went
 //   ram     into a building faster than RAM.speed: a tube is punched along her path and she is slowed
 //   slam    into the ground from above faster than SLAM.speed: the ground shock, and she lands hard
-//   fall    X cuts the thrust and she drops; a thrust key relights it
+//   fall    X cuts the thrust and she drops; Space relights it. Coming down, she lands on her feet,
+//           or, fast onto the ground, slams
 //   rubble  loose pieces in the air and falling blocks: she knocks them aside and they knock her
 //   beams   from her eyes along the line of sight, while held: they cut what they strike (the page
 //           fires them, as it fires the blast, because where they strike depends on the camera)
@@ -52,15 +58,45 @@ export const FLIGHT = {
   cornerLow: 0.15,
   /** rad/s the dash's heading swings towards the line of sight. */
   boostTurnRate: 0.6,
-  /** She leaves the ground at this speed, and will not take off for this long after landing (a slam, a set-down). */
-  takeoff: 9,
+  /** Seconds after a slam in which she does not move: the landing. */
   lockHard: 0.7,
-  lockSoft: 0.3,
   /** Under this speed along the ground, with the descend key down, a touch on a floor is a landing. */
   landSpeed: 8,
-  /** With the thrust cut: m/s2 down (twice real, so a drop is quick), and the fastest she falls. */
-  gravity: 20,
+  /** Without thrust (a jump, a fall): m/s2 down (three times real, so a leap is quick and not a float), and the fastest she falls. */
+  gravity: 30,
   terminal: 90,
+};
+
+export const FOOT = {
+  /** m/s: walking (Alt held), running, and the sprint (Shift held), which is 101 km/h. */
+  walkSpeed: 1.6,
+  runSpeed: 6.5,
+  sprintSpeed: 28,
+  /** m/s2: up to a run and down from one; from a run up to the sprint (it takes a second); down from the sprint. */
+  accel: 55,
+  sprintAccel: 21.5,
+  sprintBrake: 45,
+  /** m/s2 she can push across the way she is running: faster than a run, her heading swings at this over her speed (2.4 rad/s at the full sprint). */
+  grip: 67,
+  /** rad/s she turns to face the way she is going. */
+  faceRate: 14,
+  /** Metres she steps up without a jump, and follows the floor down: a kerb, a lump of rubble, a roof's parapet. */
+  step: 0.7,
+  /** Speed into a wall or a pane (m/s) at which she goes through it, as a ram in flight does. Only the sprint reaches it. */
+  ramSpeed: 24,
+  /** In the air without thrust: m/s2 the keys can push her sideways. */
+  airAccel: 14,
+};
+
+export const JUMP = {
+  /** Seconds: Space let go within `tap` is a hop; held longer it charges, fully in `charge`. */
+  tap: 0.15,
+  charge: 1,
+  /** Metres: a hop, and a leap at full charge (the tallest tower's roof is 66.6 m up). */
+  hop: 1.5,
+  height: 80,
+  /** The height grows as this power of the charge, so half a charge is a third of the way up. */
+  curve: 1.6,
 };
 
 export const BOOST = {
@@ -136,6 +172,7 @@ export const SLAM = {
   brace: 0.35,
 };
 
+/** 'landed': on her feet on something. 'flying': thrusters lit. 'falling': in the air without them (a jump, a drop). */
 export type Mode = 'landed' | 'flying' | 'falling';
 
 export interface FlightState {
@@ -147,6 +184,14 @@ export interface FlightState {
   landing: 'hard' | 'soft' | 'none';
   /** Seconds on the ground since she landed. */
   landedFor: number;
+  /** The way she faces on foot (a yaw, as the line of sight's). In the air she faces where the camera looks. */
+  facing: number;
+  jump: {
+    /** Seconds Space has been held on foot for a jump (-1: it is not being held for one). */
+    charge: number;
+    /** Space was down last step (a jump starts, and the thrusters light, on the press). */
+    held: boolean;
+  };
   boost: {
     /** 0 to 1: a dash needs 1. */
     charge: number;
@@ -173,8 +218,10 @@ export interface FlightInput {
   forward: number;
   strafe: number;
   climb: number;
-  /** Shift is down. */
+  /** Shift is down: the dash in flight, the sprint on foot. */
   boost: boolean;
+  /** Alt is down: on foot she walks. */
+  walk: boolean;
   /** X is down: the thrust is cut. */
   cut: boolean;
   /** The line of sight (the camera's). */
@@ -183,7 +230,12 @@ export interface FlightInput {
 }
 
 export type FlightEvent =
+  /** The thrusters light, in the air. */
   | { type: 'takeoff' }
+  /** She leaves her feet: `height` is how high the jump will take her (m), `charge` 0 to 1. */
+  | { type: 'jump'; height: number; charge: number }
+  /** She ran off an edge. */
+  | { type: 'fall' }
   | { type: 'boost'; phase: 'windup' | 'dash' | 'end' }
   | { type: 'wave'; glass: number }
   | { type: 'ram'; at: Vec3; speed: number; pieces: number; glass: number; building: number }
@@ -193,17 +245,17 @@ export type FlightEvent =
   | { type: 'slam'; at: Vec3; speed: number; radius: number }
   | { type: 'land'; speed: number };
 
-export const NO_INPUT: FlightInput = { forward: 0, strafe: 0, climb: 0, boost: false, cut: false, yaw: 0, pitch: 0 };
+export const NO_INPUT: FlightInput = { forward: 0, strafe: 0, climb: 0, boost: false, walk: false, cut: false, yaw: 0, pitch: 0 };
 
 /** Where a run starts: standing at the north end of the west street, looking down it. */
 export function startOf(district: { streets: { xs: number[] }; extent: number }): { x: number; y: number; yaw: number; pitch: number } {
   return { x: district.streets.xs[0], y: district.extent + 34, yaw: -Math.PI / 2, pitch: 0 };
 }
 
-/** She stands on the ground at (x, y). */
-export function startOnGround(x: number, y: number): FlightState {
+/** She stands on the ground at (x, y), facing `facing`. */
+export function startOnGround(x: number, y: number, facing = 0): FlightState {
   return {
-    pos: [x, y, FLIGHT.radius + FLIGHT.skin], vel: [0, 0, 0], mode: 'landed', landing: 'none', landedFor: 0,
+    pos: [x, y, FLIGHT.radius + FLIGHT.skin], vel: [0, 0, 0], mode: 'landed', landing: 'none', landedFor: 0, facing, jump: { charge: -1, held: false },
     boost: { charge: 1, phase: 'ready', t: 0, dir: [1, 0, 0], mark: [x, y, 0], scale: 1, held: false },
     ramFor: 0, brace: false, time: 0,
   };
@@ -312,6 +364,45 @@ export function steer(v: Vec3, target: Vec3, dt: number): Vec3 {
   return l > most ? scale(next, most / l) : next;
 }
 
+/** How high a jump takes her (m) when Space was held `held` seconds: a hop for a tap, up to JUMP.height at full charge. */
+export function jumpHeight(held: number): number {
+  if (held <= JUMP.tap) return JUMP.hop;
+  const x = Math.min(1, (held - JUMP.tap) / (JUMP.charge - JUMP.tap));
+  return JUMP.hop + (JUMP.height - JUMP.hop) * x ** JUMP.curve;
+}
+
+/** The speed she leaves the ground at for that jump, m/s. */
+export const jumpSpeed = (held: number): number => Math.sqrt(2 * FLIGHT.gravity * jumpHeight(held));
+
+/** How fast the keys ask her to go on foot, m/s: a walk with Alt, the sprint with Shift, else a run. */
+export const gaitSpeed = (input: Pick<FlightInput, 'walk' | 'boost'>): number => (input.walk ? FOOT.walkSpeed : input.boost ? FOOT.sprintSpeed : FOOT.runSpeed);
+
+/** The way the keys point on the ground, relative to where the camera faces: a level unit vector, or nothing. */
+export function wishDirection(input: Pick<FlightInput, 'forward' | 'strafe' | 'yaw'>): Vec3 {
+  const r = rightOf(input.yaw);
+  const w: Vec3 = [Math.cos(input.yaw) * input.forward + r[0] * input.strafe, Math.sin(input.yaw) * input.forward + r[1] * input.strafe, 0];
+  const l = length(w);
+  return l > 1e-6 ? scale(w, 1 / l) : [0, 0, 0];
+}
+
+/** One step of her legs: the level velocity `v` on its way to `wish` (a unit vector, or nothing) at up to `top` m/s. */
+export function stride(v: Vec3, wish: Vec3, top: number, dt: number): Vec3 {
+  const speed = length(v);
+  const target = scale(wish, top);
+  const going = length(wish) > 0;
+  // up to a run she goes where she is told almost at once
+  if (speed <= FOOT.runSpeed + 1e-6) {
+    const next = moveTowards(v, going ? scale(wish, Math.min(top, FOOT.runSpeed)) : target, FOOT.accel * dt);
+    // (and from a run on into the sprint)
+    return top > FOOT.runSpeed && going && length(next) >= FOOT.runSpeed - 1e-6 && dot(next, wish) > 0.99 * FOOT.runSpeed ? scale(wish, Math.min(top, FOOT.runSpeed + FOOT.sprintAccel * dt)) : next;
+  }
+  // faster than a run she has weight: nothing asked, or asked to go back, she brakes in a straight line
+  if (!going || dot(v, wish) < 0) return moveTowards(v, [0, 0, 0], FOOT.sprintBrake * dt);
+  // her heading swings round, and her speed climbs to the sprint or falls back to what is asked
+  const dir = turnTowards(scale(v, 1 / speed), wish, (FOOT.grip / speed) * dt);
+  return scale(dir, top > speed ? Math.min(top, speed + FOOT.sprintAccel * dt) : Math.max(top, speed - FOOT.sprintBrake * dt));
+}
+
 /**
  * Does a touch on a building or a street thing go through it? `into` is her speed into the
  * surface; `committed` is true while a ram is under way.
@@ -349,26 +440,36 @@ export const slamShock = (into: number): { radius: number; power: number } => ({
   power: Math.max(0.8, Math.min(1.6, into / 60)),
 });
 
-export type Clip = 'Floating' | 'Flying' | 'Hard Landing' | 'Falling To Landing';
+export type Clip = 'Floating' | 'Flying' | 'Hard Landing' | 'Falling To Landing' | 'Idle' | 'Walking' | 'Running' | 'Sprint' | 'Jump' | 'Falling';
 
 export interface AnimationChoice {
-  /** 'flight' is `Floating` and `Flying` mixed by `fly`; the other two are the clips of those names. */
-  set: 'flight' | 'Hard Landing' | 'Falling To Landing';
+  /**
+   * 'flight' is `Floating` and `Flying` mixed by `fly`. 'foot' is `Idle`, `Walking`, `Running` and
+   * `Sprint` mixed by `speed`, with the crouch of `Jump` mixed in by `crouch`. 'air' is `Falling`.
+   * 'Hard Landing' is the clip of that name.
+   */
+  set: 'flight' | 'foot' | 'air' | 'Hard Landing';
   /** The share of `Flying` in the flight mix: 0 hovering, 1 at speed. */
   fly: number;
-  /** A landing clip is held at its first frame (in the air), run through once, or held at its last (standing). */
-  play: 'loop' | 'start' | 'run' | 'end';
+  /** On foot: how fast she is going (m/s), and how far down she is crouched for a jump (0 to 1). */
+  speed: number;
+  crouch: number;
+  /** The landing clip is held at its first frame (in the air) or run through once; the rest loop. */
+  play: 'loop' | 'start' | 'run';
 }
 
 /** Which animation she should be in. */
-export function animationFor(s: Pick<FlightState, 'mode' | 'landing' | 'vel' | 'brace'>): AnimationChoice {
+export function animationFor(s: Pick<FlightState, 'mode' | 'landing' | 'landedFor' | 'vel' | 'brace' | 'jump'>): AnimationChoice {
+  const none = { fly: 0, speed: 0, crouch: 0 };
   if (s.mode === 'landed') {
-    if (s.landing === 'hard') return { set: 'Hard Landing', fly: 0, play: 'run' };
-    return { set: 'Falling To Landing', fly: 0, play: s.landing === 'soft' ? 'run' : 'end' };
+    const speed = Math.hypot(s.vel[0], s.vel[1]);
+    // after a slam she is in the landing, and stays in it to its end unless she moves off or crouches
+    if (s.landing === 'hard' && (s.landedFor < FLIGHT.lockHard || (speed < 0.2 && s.jump.charge < 0))) return { ...none, set: 'Hard Landing', play: 'run' };
+    return { ...none, set: 'foot', speed, crouch: s.jump.charge < 0 ? 0 : Math.min(1, s.jump.charge / JUMP.charge) ** 0.5, play: 'loop' };
   }
-  if (s.mode === 'falling') return s.brace ? { set: 'Hard Landing', fly: 0, play: 'start' } : { set: 'Falling To Landing', fly: 0, play: 'start' };
-  if (s.brace) return { set: 'Hard Landing', fly: 0, play: 'start' };
-  return { set: 'flight', fly: smoothstep(FLIGHT.hoverSpeed * 0.8, FLIGHT.hoverSpeed * 2, length(s.vel)), play: 'loop' };
+  if (s.brace) return { ...none, set: 'Hard Landing', play: 'start' };
+  if (s.mode === 'falling') return { ...none, set: 'air', play: 'loop' };
+  return { ...none, set: 'flight', fly: smoothstep(FLIGHT.hoverSpeed * 0.8, FLIGHT.hoverSpeed * 2, length(s.vel)), play: 'loop' };
 }
 
 /** The first thing on the line of sight along `forward` from the camera at `eye`, past the pilot (nothing between the camera and her counts), within `reach`. */
@@ -403,13 +504,138 @@ export function beamEnd(world: Pick<WorldPort, 'sweep'>, eye: Vec3, forward: Vec
 // The step
 // ---------------------------------------------------------------------------------------------
 
+/** She is on her feet. After a slam she is stopped; set down or dropped, she keeps what speed she had along the floor, up to the sprint's. */
 function land(s: FlightState, how: 'hard' | 'soft'): void {
+  const along = Math.hypot(s.vel[0], s.vel[1]);
+  const keep = how === 'soft' && along > 1e-6 ? Math.min(1, FOOT.sprintSpeed / along) : 0;
   s.mode = 'landed';
   s.landing = how;
   s.landedFor = 0;
-  s.vel = [0, 0, 0];
+  s.vel = [s.vel[0] * keep, s.vel[1] * keep, 0];
   s.ramFor = 0;
   s.brace = false;
+  s.jump.charge = -1;
+}
+
+/** A ram: a tube punched along `dir` from where she is. False if nothing gave (whatever she touched is not coming out of her way). */
+function punch(s: FlightState, world: WorldPort, events: FlightEvent[], hit: SweepHit, dir: Vec3, speed: number, left: number): boolean {
+  // a tube from just behind her to as far as she goes this step and a little on
+  const report = world.tube(sub(s.pos, dir), add(s.pos, scale(dir, speed * left + RAM.lead)), RAM.radius, speed);
+  if (report.pieces + report.glass === 0) return false;
+  const after = speedAfterRam(speed, report.pieces, report.glass);
+  s.vel = scale(dir, after);
+  if (s.boost.phase === 'dash') s.boost.scale *= after / speed;
+  s.ramFor = RAM.commit;
+  events.push({ type: 'ram', at: [s.pos[0], s.pos[1], s.pos[2]], speed, pieces: report.pieces, glass: report.glass, building: hit.building });
+  return true;
+}
+
+/** She has met something upright on foot: is it low enough to step up onto? If so she is on it. */
+function stepUp(s: FlightState, world: WorldPort, dir: Vec3, reach: number): boolean {
+  const up = world.sweep(s.pos, [s.pos[0], s.pos[1], s.pos[2] + FOOT.step], FLIGHT.radius);
+  const lift = up ? up.distance - FLIGHT.skin : FOOT.step;
+  if (lift < 0.05) return false;
+  const raised: Vec3 = [s.pos[0], s.pos[1], s.pos[2] + lift];
+  const ahead = add(raised, scale(dir, Math.max(reach, 0.05)));
+  const block = world.sweep(raised, ahead, FLIGHT.radius);
+  // (still in her way that much higher: a wall, not a step)
+  if (block && block.distance < 0.04) return false;
+  const over = block ? add(block.point, scale(block.normal, FLIGHT.skin)) : ahead;
+  const down = world.sweep(over, [over[0], over[1], over[2] - lift - 0.01], FLIGHT.radius);
+  s.pos = down ? [down.point[0], down.point[1], down.point[2] + FLIGHT.skin] : over;
+  return true;
+}
+
+/** On foot: move her `dt` seconds along the floor, deciding what each touch means, and keep her on the floor or let her fall. */
+function walk(s: FlightState, dt: number, world: WorldPort, events: FlightEvent[]): void {
+  let left = dt;
+  let punched = 0;
+  for (let k = 0; k < 4 && left > 1e-6; k++) {
+    const speed = Math.hypot(s.vel[0], s.vel[1]);
+    const reach = speed * left;
+    if (reach < 1e-6) break;
+    const dir: Vec3 = [s.vel[0] / speed, s.vel[1] / speed, 0];
+    const to = add(s.pos, scale(dir, reach));
+    // (looked for a hair further than she goes: she is kept that hair off a wall, and must not step into it and be put back, over and over)
+    const hit = world.sweep(s.pos, add(to, scale(dir, FLIGHT.skin)), FLIGHT.radius);
+    const short = hit ? FLIGHT.skin / Math.max(0.05, -dot(dir, hit.normal)) : 0;
+    // nothing in the way; or she is inside something (rubble that came to rest around her): let her out
+    if (!hit || hit.distance - short > reach || (hit.kind !== 'ground' && hit.distance <= 1e-6 && dot(hit.normal, dir) < -0.999)) {
+      s.pos = to;
+      break;
+    }
+    if (hit.kind === 'ground') {
+      // (she has sunk a hair into the ground: back onto it)
+      s.pos[2] = FLIGHT.radius + FLIGHT.skin;
+      continue;
+    }
+    s.pos = add(hit.point, scale(hit.normal, FLIGHT.skin));
+    left *= 1 - Math.min(1, Math.max(0, hit.distance - short) / reach);
+    const into = -dot(s.vel, hit.normal);
+    // at the sprint she goes through it, as a ram in flight does
+    if (into >= (s.ramFor > 0 ? RAM.commitSpeed : FOOT.ramSpeed)) {
+      if (punched >= 2) break;
+      punched++;
+      if (punch(s, world, events, hit, dir, speed, left)) continue;
+    }
+    // a kerb, a lump of rubble, a parapet: up onto it
+    if (stepUp(s, world, dir, speed * left)) break;
+    // a wall: she slides along it
+    if (into > 0) {
+      s.vel = add(s.vel, scale(hit.normal, into));
+      s.vel[2] = 0;
+      if (into > 6) events.push({ type: 'bump', speed: into });
+    }
+  }
+  // the floor under her: followed down a step, or gone (an edge, or what she stood on has left)
+  const under = world.sweep(s.pos, [s.pos[0], s.pos[1], s.pos[2] - FOOT.step - 0.05], FLIGHT.radius);
+  if (under && under.normal[2] > 0.7) s.pos = [under.point[0], under.point[1], under.kind === 'ground' ? FLIGHT.radius + FLIGHT.skin : under.point[2] + FLIGHT.skin];
+  else {
+    s.mode = 'falling';
+    s.landing = 'none';
+    s.jump.charge = -1;
+    events.push({ type: 'fall' });
+  }
+}
+
+/** One step on foot: the jump (Space), her legs (W A S D, Alt, Shift), and the floor. */
+function stepFoot(s: FlightState, input: FlightInput, dt: number, world: WorldPort, events: FlightEvent[], pressed: boolean): void {
+  s.landedFor += dt;
+  const j = s.jump;
+  // (in the moment after a slam she does nothing: she is landing)
+  const locked = s.landing === 'hard' && s.landedFor < FLIGHT.lockHard;
+  if (locked) j.charge = -1;
+  else if (pressed) j.charge = 0;
+  if (j.charge >= 0) {
+    if (input.climb > 0) j.charge = Math.min(JUMP.charge, j.charge + dt);
+    else {
+      // Space let go: she leaves the ground, with what speed she had along it
+      const height = jumpHeight(j.charge);
+      events.push({ type: 'jump', height, charge: j.charge <= JUMP.tap ? 0 : Math.min(1, (j.charge - JUMP.tap) / (JUMP.charge - JUMP.tap)) });
+      s.vel = [s.vel[0], s.vel[1], jumpSpeed(j.charge)];
+      s.mode = 'falling';
+      s.landing = 'none';
+      j.charge = -1;
+      return;
+    }
+  }
+  const wish = locked ? ([0, 0, 0] as Vec3) : wishDirection(input);
+  // (crouched for a jump she does not sprint)
+  const top = j.charge >= 0 ? Math.min(FOOT.runSpeed, gaitSpeed(input)) : gaitSpeed(input);
+  const before = Math.hypot(s.vel[0], s.vel[1]);
+  s.vel = stride([s.vel[0], s.vel[1], 0], wish, top, dt);
+  // (in the middle of a ram her legs do not win back what the wall takes)
+  const after = Math.hypot(s.vel[0], s.vel[1]);
+  if (s.ramFor > 0 && after > before && before > 1e-6) s.vel = scale(s.vel, before / after);
+  if (after > 0.3) {
+    const to = Math.atan2(s.vel[1], s.vel[0]);
+    const turn = Math.atan2(Math.sin(to - s.facing), Math.cos(to - s.facing));
+    s.facing += Math.max(-FOOT.faceRate * dt, Math.min(FOOT.faceRate * dt, turn));
+  }
+  const from: Vec3 = [s.pos[0], s.pos[1], s.pos[2]];
+  walk(s, dt, world, events);
+  // loose rubble in her way is knocked aside; on her feet she is braced, and it goes round her
+  world.shove(from, s.pos, FLIGHT.radius + RUBBLE.reach, s.vel);
 }
 
 /** Move her `dt` seconds along her velocity, deciding what each touch means. */
@@ -456,18 +682,9 @@ function advance(s: FlightState, input: FlightInput, dt: number, world: WorldPor
       // (two punches a step at most. A third thing in her way waits for the next step, and she keeps
       // her speed for it: sliding here would take all of it, head on, and leave her stopped inside the building)
       if (punched >= 2) return;
-      // through it: a tube from just behind her to as far as she goes this step and a little on
-      const report = world.tube(sub(s.pos, dir), add(s.pos, scale(dir, speed * left + RAM.lead)), RAM.radius, speed);
       punched++;
-      if (report.pieces + report.glass > 0) {
-        const after = speedAfterRam(speed, report.pieces, report.glass);
-        s.vel = scale(dir, after);
-        if (s.boost.phase === 'dash') s.boost.scale *= after / speed;
-        s.ramFor = RAM.commit;
-        events.push({ type: 'ram', at: [s.pos[0], s.pos[1], s.pos[2]], speed, pieces: report.pieces, glass: report.glass, building: hit.building });
-        continue;
-      }
-      // (nothing gave: whatever she touched is not coming out of her way, and she slides along it)
+      if (punch(s, world, events, hit, dir, speed, left)) continue;
+      // (nothing gave: she slides along it)
     }
     // too slow, or a glancing touch: she slides along it
     if (into > 0) {
@@ -482,39 +699,40 @@ function advance(s: FlightState, input: FlightInput, dt: number, world: WorldPor
 export function stepFlight(s: FlightState, input: FlightInput, dt: number, world: WorldPort): FlightEvent[] {
   const events: FlightEvent[] = [];
   const b = s.boost;
+  // (a frame can be handed a time that has not passed, or has gone backwards: nothing happens in it)
+  if (!(dt > 0)) return events;
   s.time += dt;
   s.ramFor = Math.max(0, s.ramFor - dt);
   const pressed = input.boost && !b.held;
   b.held = input.boost;
-  const thrust = input.forward !== 0 || input.strafe !== 0 || input.climb > 0 || pressed;
+  const space = input.climb > 0 && !s.jump.held;
+  s.jump.held = input.climb > 0;
   if (b.phase === 'ready') b.charge = Math.min(1, b.charge + dt / BOOST.recharge);
 
   if (s.mode === 'landed') {
-    s.landedFor += dt;
-    const lock = s.landing === 'hard' ? FLIGHT.lockHard : s.landing === 'soft' ? FLIGHT.lockSoft : 0;
-    if (thrust && !input.cut && s.landedFor >= lock) {
-      s.mode = 'flying';
-      s.landing = 'none';
-      s.vel = [0, 0, FLIGHT.takeoff];
-      events.push({ type: 'takeoff' });
-    } else {
-      // what she stands on may have gone from under her
-      if (!world.sweep(s.pos, [s.pos[0], s.pos[1], s.pos[2] - 0.5], FLIGHT.radius)) s.mode = 'falling';
-      return events;
-    }
+    stepFoot(s, input, dt, world, events, space);
+    s.brace = false;
+    return events;
   }
+  s.facing = input.yaw;
 
   if (s.mode === 'flying' && input.cut && b.phase !== 'dash') {
     s.mode = 'falling';
     b.phase = 'ready';
-  } else if (s.mode === 'falling' && thrust && !input.cut) s.mode = 'flying';
+  } else if (s.mode === 'falling' && space && !input.cut) {
+    // Space, pressed in the air: the thrusters light
+    s.mode = 'flying';
+    events.push({ type: 'takeoff' });
+  }
 
   const wasDash = b.phase === 'dash';
   let ended = false;
   if (s.mode === 'falling') {
-    // no thrust: she drops, and the air slowly takes her sideways speed
-    const drag = Math.exp(-0.4 * dt);
-    s.vel = [s.vel[0] * drag, s.vel[1] * drag, Math.max(-FLIGHT.terminal, s.vel[2] - FLIGHT.gravity * dt)];
+    // no thrust: she drops. The keys push her a little sideways; left alone, the air slowly takes her sideways speed
+    const wish = wishDirection(input);
+    const level: Vec3 = [s.vel[0], s.vel[1], 0];
+    const next = length(wish) > 0 ? moveTowards(level, scale(wish, Math.max(length(level), FOOT.runSpeed)), FOOT.airAccel * dt) : scale(level, Math.exp(-0.4 * dt));
+    s.vel = [next[0], next[1], Math.max(-FLIGHT.terminal, s.vel[2] - FLIGHT.gravity * dt)];
   } else {
     const look = lookDirection(input.yaw, input.pitch);
     if (b.phase === 'ready' && pressed && b.charge >= 1) {

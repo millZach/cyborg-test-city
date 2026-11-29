@@ -19,6 +19,7 @@
       #boost { margin-top: 6px; height: 4px; width: 100%; background: rgba(242, 234, 217, 0.18); }
       #boost i { display: block; height: 100%; width: 100%; background: #f2ead9; transform-origin: left; }
       #boost.ready i { background: #7fd4ff; }
+      #boost.jump i { background: #ffb347; }
       #hint { left: 50%; bottom: 12px; transform: translateX(-50%); text-align: center; }
       #aim { position: fixed; left: 50%; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px; pointer-events: none; opacity: 0.8; }
       #aim::before, #aim::after { content: ""; position: absolute; background: #f2ead9; box-shadow: 0 0 0 1px rgba(18, 15, 11, 0.45); }
@@ -32,8 +33,9 @@
     <canvas id="view"></canvas>
     <div id="hud" class="panel"><div class="label">DAMAGE</div><div id="damage">$0</div><div id="speed">starting...</div><div id="boost"><i></i></div><div id="note"></div></div>
     <div id="aim"></div>
-    <div id="hint" class="panel">Click to fly.  Mouse looks.  W A S D move, Space up, C or Ctrl down.
-Shift boost.  Click blast.  Hold F or the right button: eye beams.  X cut thrust.  R reset.  H hide this.</div>
+    <div id="hint" class="panel">Click to play.  Mouse looks.  On foot: W A S D run, Shift sprint, Alt walk, Space jump (hold to charge).
+In the air: Space lights the thrusters, then W A S D fly, Space up, C down, Shift boost, X cut thrust.
+Click blast.  Hold F or the right button: eye beams.  R reset.  H hide this.</div>
     <script type="module" src="/src/flight/main.ts"></script>
   </body>
 </html>

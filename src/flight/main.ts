@@ -1,5 +1,5 @@
-// fly.html: the district with the pilot in it, flown from a chase camera with the keyboard and
-// the mouse. This file is the page: input, the frame loop, the camera, the readout, and what the
+// fly.html: the district with the pilot in it, on foot and in the air, followed by a chase camera
+// and played with the keyboard and the mouse. This file is the page: input, the frame loop, the camera, the readout, and what the
 // tools drive (tools/fly.mjs). How she moves is controller.ts, the camera's motion is chase.ts,
 // how she is drawn is pilot.ts; the world is reached only through src/world/api.ts.
 //
@@ -8,7 +8,8 @@
 //      &hand=marked (with lock=0: only mouse events carrying Alt and Meta count, which is how the tools
 //      send theirs, so a real mouse passing over the window in the middle of a run changes nothing)
 //      &film=1 (fixed steps, driven by tools/fly.mjs)
-// Keys: W A S D move, Space up, C or Ctrl down, Shift boost, X cut thrust, R reset the district,
+// Keys: on foot W A S D run, Alt walks, Shift sprints, Space jumps (held, it charges a leap). In the
+//       air Space lights the thrusters; then W A S D move, Space up, C or Ctrl down, Shift boost, X cut thrust. R reset the district,
 //       H hide the readout. Mouse looks; click fires a blast at what the crosshair is on; F or the
 //       right button, held, fires the beams from her eyes at it.
 
@@ -16,7 +17,7 @@ import * as THREE from 'three/webgpu';
 import { createWorld, type Vec3, type World } from '../world/api.ts';
 import { Beams } from './beams.ts';
 import { type ChaseView, newChase, shake, slamLook, slamView, stepChase } from './chase.ts';
-import { beamEnd, blastPoint, BOOST, FLIGHT, type FlightEvent, LASER, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
+import { beamEnd, blastPoint, BOOST, FLIGHT, type FlightEvent, FOOT, JUMP, LASER, length, lookDirection, startOf, startOnGround, stepFlight } from './controller.ts';
 import { codeOf, GAME_KEYS, inputFrom, KEYS, SENSITIVITY, turnLook } from './input.ts';
 import { Pilot } from './pilot.ts';
 
@@ -59,7 +60,7 @@ async function start(): Promise<void> {
   camera.up.set(0, 0, 1);
 
   const from = startOf(district);
-  const state = startOnGround(from.x, from.y);
+  const state = startOnGround(from.x, from.y, from.yaw);
   const look = { yaw: from.yaw, pitch: from.pitch };
   const chase = newChase(opt.zoom);
   let view: ChaseView = stepChase(chase, state, look, 0, (a, b, r) => world.sweep(a, b, r));
@@ -91,7 +92,7 @@ async function start(): Promise<void> {
   };
 
   // --- what has happened, for the readout and the tools
-  const tally = { takeoffs: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] as string[], log: [] as string[] };
+  const tally = { takeoffs: 0, jumps: 0, rams: 0, ramPieces: 0, slams: 0, landings: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] as string[], log: [] as string[] };
   const note = (text: string) => {
     tally.log.push(`${state.time.toFixed(2)} ${text}`);
     if (tally.log.length > 80) tally.log.shift();
@@ -112,8 +113,13 @@ async function start(): Promise<void> {
     for (const e of events) {
       if (e.type === 'takeoff') {
         tally.takeoffs++;
-        note('takeoff');
-      } else if (e.type === 'ram') {
+        note('thrusters lit');
+      } else if (e.type === 'jump') {
+        tally.jumps++;
+        note(e.charge > 0 ? `leap: ${e.height.toFixed(0)} m, charged ${(e.charge * 100).toFixed(0)}%` : 'hop');
+        shake(chase, 0.25 * e.charge);
+      } else if (e.type === 'fall') note('off the edge');
+      else if (e.type === 'ram') {
         // (one pass through a building is several tubes: count it once)
         if (state.time - lastRam > 0.4) {
           tally.rams++;
@@ -167,19 +173,24 @@ async function start(): Promise<void> {
   const lockRefused: string[] = [];
   const reset = () => {
     world.reset();
-    Object.assign(tally, { rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] });
+    Object.assign(tally, { jumps: 0, rams: 0, ramPieces: 0, slams: 0, boosts: 0, waveGlass: 0, blasts: 0, bumps: 0, rubble: 0, cars: 0, cut: 0, buildingsDown: [] });
     note('district reset');
   };
   addEventListener('keydown', (e) => {
     const code = codeOf(e);
     // (the browser keeps Ctrl+W, Ctrl+T and Ctrl+N for itself; the rest of what the game uses is the game's)
-    if (GAME_KEYS.has(code)) e.preventDefault();
+    // (and Alt, held to walk, would otherwise open the browser's menu, alone or with a letter)
+    if (GAME_KEYS.has(code) || e.altKey) e.preventDefault();
     if (e.repeat) return;
     held.add(code);
     if (KEYS.reset.includes(code)) reset();
     else if (KEYS.hide.includes(code)) document.body.classList.toggle('bare');
   });
-  addEventListener('keyup', (e) => held.delete(codeOf(e)));
+  addEventListener('keyup', (e) => {
+    const code = codeOf(e);
+    if (GAME_KEYS.has(code)) e.preventDefault();
+    held.delete(code);
+  });
   addEventListener('blur', () => held.clear());
   const mine = (e: MouseEvent) => !opt.marked || (e.altKey && e.metaKey);
   let lastMarked: { x: number; y: number } | null = null;
@@ -275,14 +286,16 @@ async function start(): Promise<void> {
       washIn = WASH.every;
     }
     slamLook(chase, look, dt);
-    view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r), state.boost.phase !== 'ready');
+    view = stepChase(chase, state, look, dt, (a, b, r) => world.sweep(a, b, r), state.boost.phase !== 'ready', state.mode === 'landed');
   };
 
   /** Pose her and the camera for drawing, `dt` seconds after the last time. */
   const present = (dt: number) => {
     const b = state.boost;
     const speed = length(state.vel);
-    const thrust = state.mode === 'falling' ? 0 : state.mode === 'landed' ? 0.05 : b.phase === 'dash' ? 2 : b.phase === 'windup' ? 1.4 : 0.3 + 0.7 * Math.min(1, speed / FLIGHT.cruiseSpeed);
+    // (on foot the jets are dark, but for the sprint, which they push along; in a jump they are dark until Space lights them)
+    const afoot = Math.hypot(state.vel[0], state.vel[1]);
+    const thrust = state.mode === 'falling' ? 0 : state.mode === 'landed' ? 0.6 * Math.max(0, Math.min(1, (afoot - 2 * FOOT.runSpeed) / (FOOT.sprintSpeed - 2 * FOOT.runSpeed))) : b.phase === 'dash' ? 2 : b.phase === 'windup' ? 1.4 : 0.3 + 0.7 * Math.min(1, speed / FLIGHT.cruiseSpeed);
     pilot.update(dt, state, look.yaw, thrust);
     pilot.setVisible(view.distance > 1.1 * Math.min(1, opt.zoom));
     beams.update(dt, pilot.eyes(), beamTo);
@@ -307,10 +320,18 @@ async function start(): Promise<void> {
     const speed = length(state.vel);
     el('damage').textContent = dollars(shown);
     el('speed').textContent = `${speed.toFixed(0).padStart(3)} m/s   ${(speed * 3.6).toFixed(0).padStart(4)} km/h   alt ${Math.max(0, state.pos[2] - FLIGHT.radius).toFixed(0)} m`;
-    const charge = state.boost.phase === 'dash' ? 1 - state.boost.t / BOOST.seconds : state.boost.charge;
+    // the bar: the dash's charge; while Space is held on foot, the jump's
+    const jumping = state.mode === 'landed' && state.jump.charge >= 0;
+    const charge = jumping ? (state.jump.charge - JUMP.tap) / (JUMP.charge - JUMP.tap) : state.boost.phase === 'dash' ? 1 - state.boost.t / BOOST.seconds : state.boost.charge;
     (el('boost').firstElementChild as HTMLElement).style.transform = `scaleX(${Math.max(0, Math.min(1, charge)).toFixed(3)})`;
-    el('boost').classList.toggle('ready', state.boost.phase === 'ready' && state.boost.charge >= 1);
-    el('note').textContent = `${state.mode === 'landed' ? 'on the ground' : state.mode === 'falling' ? 'thrust cut' : state.boost.phase === 'dash' ? 'BOOST' : speed > FLIGHT.hoverSpeed + 0.5 ? 'cruise' : 'hover'}${tally.buildingsDown.length ? `   down: ${tally.buildingsDown.join(' ')}` : ''}`;
+    el('boost').classList.toggle('ready', !jumping && state.boost.phase === 'ready' && state.boost.charge >= 1);
+    el('boost').classList.toggle('jump', jumping);
+    const afoot = Math.hypot(state.vel[0], state.vel[1]);
+    const doing =
+      state.mode === 'landed' ? (jumping ? 'JUMP: let go' : afoot > FOOT.runSpeed + 1 ? 'SPRINT' : afoot > FOOT.walkSpeed + 0.5 ? 'run' : afoot > 0.2 ? 'walk' : 'on foot')
+      : state.mode === 'falling' ? (state.vel[2] > 0 ? 'jump   Space: thrusters' : 'falling   Space: thrusters')
+      : state.boost.phase === 'dash' ? 'BOOST' : speed > FLIGHT.hoverSpeed + 0.5 ? 'cruise' : 'hover';
+    el('note').textContent = `${doing}${tally.buildingsDown.length ? `   down: ${tally.buildingsDown.join(' ')}` : ''}`;
   };
   if (!opt.hud) document.body.classList.add('bare');
 
@@ -331,7 +352,7 @@ async function start(): Promise<void> {
     // (the GPU builds every pipeline during the first few frames: thirty frames in, they are flowing)
     if (++drawn === 30) api.load.flowingMs = Math.round(performance.now());
     const t0 = performance.now();
-    const dt = Math.min(0.05, dtMs / 1000);
+    const dt = Math.max(0, Math.min(0.05, dtMs / 1000));
     world.update(dtMs / 1000);
     // (the pilot in steps of a sixtieth of a second or less, so a slow frame cannot carry her through a wall untested)
     const n = Math.max(1, Math.ceil(dt / DT - 1e-6));
@@ -372,7 +393,7 @@ async function start(): Promise<void> {
     world,
     /** Where she is and what she is doing, for the tools. */
     state: () => ({
-      time: r2(state.time), pos: state.pos.map(r2), vel: state.vel.map(r2), speed: r2(length(state.vel)), mode: state.mode, landing: state.landing, brace: state.brace,
+      time: r2(state.time), pos: state.pos.map(r2), vel: state.vel.map(r2), speed: r2(length(state.vel)), mode: state.mode, landing: state.landing, brace: state.brace, facing: r2(state.facing), jumpCharge: r2(state.jump.charge),
       boost: { phase: state.boost.phase, charge: r2(state.boost.charge) }, look: { yaw: +look.yaw.toFixed(4), pitch: +look.pitch.toFixed(4) },
       camera: { eye: view.eye.map(r2), distance: r2(view.distance), fov: r2(view.fov) }, locked: locked(), lockRefused: lockRefused.slice(-4), held: [...held],
       stats: world.stats(), tally: { ...tally, log: tally.log.slice(-30) }, errors, fps: frames.length > 1 ? r2(1000 / (frames.reduce((a, b) => a + b, 0) / frames.length)) : 0,

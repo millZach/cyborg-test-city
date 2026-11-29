@@ -11,12 +11,12 @@ export const SENSITIVITY = 0.0022;
 export const KEYS = {
   forward: ['KeyW'], back: ['KeyS'], right: ['KeyD'], left: ['KeyA'],
   up: ['Space'], down: ['KeyC', 'ControlLeft', 'ControlRight'],
-  boost: ['ShiftLeft', 'ShiftRight'], cut: ['KeyX'], laser: ['KeyF'], reset: ['KeyR'], hide: ['KeyH'],
+  boost: ['ShiftLeft', 'ShiftRight'], walk: ['AltLeft', 'AltRight'], cut: ['KeyX'], laser: ['KeyF'], reset: ['KeyR'], hide: ['KeyH'],
 };
 export const GAME_KEYS = new Set(Object.values(KEYS).flat());
 
 /** The code for a key event that carries none (some synthetic events), from its `key`. */
-const BY_KEY: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', c: 'KeyC', x: 'KeyX', f: 'KeyF', r: 'KeyR', h: 'KeyH', ' ': 'Space', shift: 'ShiftLeft', control: 'ControlLeft' };
+const BY_KEY: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', c: 'KeyC', x: 'KeyX', f: 'KeyF', r: 'KeyR', h: 'KeyH', ' ': 'Space', shift: 'ShiftLeft', control: 'ControlLeft', alt: 'AltLeft' };
 export const codeOf = (e: { code: string; key: string }): string => e.code || BY_KEY[e.key.toLowerCase()] || e.key;
 
 export interface Look {
@@ -35,6 +35,6 @@ export function inputFrom(held: ReadonlySet<string>, look: Look): FlightInput {
   const any = (keys: string[]) => (keys.some((k) => held.has(k)) ? 1 : 0);
   return {
     forward: any(KEYS.forward) - any(KEYS.back), strafe: any(KEYS.right) - any(KEYS.left), climb: any(KEYS.up) - any(KEYS.down),
-    boost: any(KEYS.boost) === 1, cut: any(KEYS.cut) === 1, yaw: look.yaw, pitch: look.pitch,
+    boost: any(KEYS.boost) === 1, walk: any(KEYS.walk) === 1, cut: any(KEYS.cut) === 1, yaw: look.yaw, pitch: look.pitch,
   };
 }
