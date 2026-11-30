@@ -82,8 +82,10 @@ interface KitList {
   quarters: Uint8Array;
   /** Metres added to each end of the long axis while standing (building-kit.ts KitAssignment.extend). */
   extends: Float32Array;
-  /** Drawn only near and while its piece stands: ceilings, desks, window piers. */
+  /** Drawn only within KIT_DRESSING_DISTANCE: the ceilings and desks indoors. */
   dressing: boolean;
+  /** Drawn only while its piece stands: the dressing, and the window piers on their sills. */
+  standingOnly: boolean;
   geometry: THREE.InstancedBufferGeometry;
   mesh: THREE.Mesh;
   inst: THREE.InstancedBufferAttribute;
@@ -195,8 +197,9 @@ export class KitMeshes {
       geometry.setAttribute('aInkA', listInkA);
       geometry.setAttribute('aInkB', listInkB);
       geometry.instanceCount = 0;
-      const dressing = name === 'slab_ceiling' || name === 'desk_cluster' || name === WINDOW_PIER;
-      const mesh = new THREE.Mesh(geometry, this.material(name, dressing));
+      const dressing = name === 'slab_ceiling' || name === 'desk_cluster';
+      const standingOnly = dressing || name === WINDOW_PIER;
+      const mesh = new THREE.Mesh(geometry, this.material(name, dressing, standingOnly));
       mesh.frustumCulled = false;
       // (ceilings and desks sit indoors; the piers stand in the facade and do cast)
       mesh.castShadow = name !== 'slab_ceiling' && name !== 'desk_cluster';
@@ -206,7 +209,7 @@ export class KitMeshes {
       this.opts.scene.add(mesh);
       this.lists.push({
         name, bodies: Int32Array.from(e.bodies), quarters: Uint8Array.from(e.quarters), extends: Float32Array.from(e.extends),
-        dressing, geometry, mesh, inst, inkA: listInkA, inkB: listInkB,
+        dressing, standingOnly, geometry, mesh, inst, inkA: listInkA, inkB: listInkB,
       });
     }
     this.listedAt.set(1e9, 1e9, 1e9);
@@ -250,7 +253,7 @@ export class KitMeshes {
           la[k * 4 + c] = inkA[b * 4 + c];
           lb[k * 4 + c] = inkB[b * 4 + c];
         }
-        if (!l.dressing) listed[b] = 1;
+        if (!l.standingOnly) listed[b] = 1;
       });
       l.geometry.instanceCount = near.length;
       for (const a of [l.inst, l.inkA, l.inkB]) {
@@ -288,9 +291,9 @@ export class KitMeshes {
     this.lists = [];
   }
 
-  private material(name: KitMeshName, dressing: boolean): THREE.MeshStandardNodeMaterial {
+  private material(name: KitMeshName, dressing: boolean, standingOnly: boolean): THREE.MeshStandardNodeMaterial {
     let m = this.materials.get(name);
-    if (!m) this.materials.set(name, (m = this.createMaterial(name, dressing)));
+    if (!m) this.materials.set(name, (m = this.createMaterial(name, dressing, standingOnly)));
     return m;
   }
 
@@ -301,7 +304,7 @@ export class KitMeshes {
    * from the scans, the baked occlusion, wear and grime, water staining, the painted number and
    * the beams' heat.
    */
-  private createMaterial(name: KitMeshName, dressing: boolean): THREE.MeshStandardNodeMaterial {
+  private createMaterial(name: KitMeshName, dressing: boolean, standingOnly: boolean): THREE.MeshStandardNodeMaterial {
     const { bodyNode, textures: T } = this.opts;
     const spec = KIT_NODES[name];
     const inst: N = attribute('aKitInst', 'vec4');
@@ -322,7 +325,7 @@ export class KitMeshes {
     const hidden: N = bitAnd(flagsU, uint(BodyFlag.Parked | BodyFlag.Kinematic | BodyFlag.FracturedChunk)).notEqual(uint(0));
     let show: N = shapeU.equal(uint(SHAPE_OBB)).and(h.x.greaterThan(1e-5)).and(hidden.not())
       .and(length(pos.sub(this.uEye)).lessThanEqual(dressing ? KIT_DRESSING_DISTANCE : this.kitDistance));
-    if (dressing) show = show.and(standing);
+    if (standingOnly) show = show.and(standing);
 
     const [n0, n1, n2] = spec.nominal;
     const scaleXY = spec.xy === 'scale';

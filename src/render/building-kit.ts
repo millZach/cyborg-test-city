@@ -293,7 +293,7 @@ export function triangleCount(d: KitGeometryData): number {
 
 /** Past this distance (m) from the camera a piece is drawn as its textured box instead of its kit mesh. */
 export const KIT_DISTANCE = 110;
-/** Ceilings, desks and window piers are drawn only this near (m), and only while their piece stands. */
+/** Ceilings and desks are drawn only this near (m), and only while their slab stands. */
 export const KIT_DRESSING_DISTANCE = 60;
 /** How far (m) beyond the cut a piece's rest place may lie and still be listed: it may have fallen nearer. */
 export const KIT_LIST_MARGIN = 40;
