@@ -71,6 +71,7 @@ function buildDamageWorld() {
       syncRebar,
       syncScars: vi.fn(),
       syncExplosionLights: vi.fn(),
+      setChunkParents: vi.fn(),
     },
     groundScars: [],
     heatedThisStep: new Set<number>(),
