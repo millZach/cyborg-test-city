@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-30T17:39:10.400Z",
+  "when": "2026-11-30T17:52:31.334Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -14,9 +14,9 @@
   "end": {
     "time": 24,
     "pos": [
-      63.26,
-      4.24,
-      38.17
+      57.53,
+      51.95,
+      34.92
     ],
     "vel": [
       0,
@@ -40,28 +40,28 @@
     },
     "camera": {
       "eye": [
-        63.83,
-        -0.28,
-        41.09
+        58.09,
+        47.46,
+        37.84
       ],
-      "distance": 5.41,
+      "distance": 5.39,
       "fov": 56
     },
     "locked": false,
     "lockRefused": [],
     "stats": {
-      "pieces": 30820,
-      "bodies": 23920,
+      "pieces": 29973,
+      "bodies": 23073,
       "panes": 6900,
-      "fixed": 20122,
-      "loose": 1121,
-      "frozen": 2353,
+      "fixed": 20443,
+      "loose": 679,
+      "frozen": 1790,
       "carried": 0,
       "gone": 0,
       "looseCap": 40960,
-      "peakLoose": 1710,
-      "glassBroken": 847,
-      "damage": 4930179,
+      "peakLoose": 679,
+      "glassBroken": 745,
+      "damage": 3973578,
       "value": 72497951,
       "buildingsDown": 0,
       "blocks": 0,
@@ -70,17 +70,17 @@
     "tally": {
       "takeoffs": 2,
       "jumps": 2,
-      "rams": 0,
-      "ramPieces": 0,
+      "rams": 3,
+      "ramPieces": 257,
       "slams": 1,
       "landings": 1,
       "boosts": 1,
-      "waveGlass": 3781,
-      "blasts": 1,
+      "waveGlass": 3734,
+      "blasts": 3,
       "bumps": 1,
       "rubble": 0,
-      "cars": 18,
-      "cut": 4,
+      "cars": 15,
+      "cut": 7,
       "buildingsDown": [],
       "log": [
         "0.48 hop",
@@ -107,11 +107,10 @@
         "12.18 a car goes up (set off by the one beside it)",
         "13.28 hop",
         "13.42 thrusters lit",
-        "15.62 blast at 51,51,28: 269 pieces, 78 panes",
-        "17.85 a car goes up",
-        "18.83 a car goes up",
-        "19.12 a car goes up (set off by the one beside it)",
-        "20.08 a car goes up"
+        "17.75 ram at 61 m/s into building 38",
+        "20.70 ram at 56 m/s into building 20",
+        "21.10 a car goes up",
+        "21.60 ram at 58 m/s into building 38"
       ]
     },
     "errors": [],
