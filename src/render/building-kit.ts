@@ -85,6 +85,9 @@ export const KIT_MATERIALS = [
   'wood',
   'aluminium',
   'spandrel_glass',
+  // the pre-broken fragments (precast-fragments.glb): broken concrete faces and rebar stubs
+  'fracture',
+  'rebar',
 ] as const;
 export type KitMaterialName = (typeof KIT_MATERIALS)[number];
 
