@@ -12,6 +12,12 @@
 //    it skips transparent materials, so never the glass. It is this frame's AO: three renders the
 //    prepass, AO and denoise first, the moment the scene pass draws its first material.
 // 4. Haze from the scene's depth (golden-hour.ts HAZE), the sky left as it is.
+// 5. Smoke and fire (the `smoke` scene) in a pass of their own after the haze, laid over the hazed
+//    frame. They are hazed by their own distance in their shader (`hazeAt`), and fade out against
+//    the scene's depth (`sceneDistance`) instead of being cut by it. In the scene pass they took the
+//    haze of whatever lay behind them: none over the sky, nearly all over the far desert, so a dark
+//    cloud in front of the horizon was cut along it into a black band over a pale one. Their cover
+//    is capped at SMOKE_MAX_COVER, so the frame always shows through.
 
 import {
   abs,
@@ -52,6 +58,31 @@ export const AO_PREPASS_SKIP = 1;
 /** The AO's reach and strength (m and unitless), tuned on the district's 6 m bays and 3.6 m storeys. */
 const AO = { radius: 2.4, thickness: 2.5, distanceFallOff: 1.0, scale: 1.6, samples: 16, resolution: 0.5 } as const;
 
+/** The most of the frame the smoke and fire may cover at any pixel: never a black-out. */
+export const SMOKE_MAX_COVER = 0.86;
+
+/**
+ * Height fog, density d0 * exp(-z / H), integrated along the ray from `eye` (world) in direction `dir` (unit) for
+ * `dist` metres: how much of what is there comes through (transmit, 0 to 1), and the haze colour that takes the rest.
+ */
+export function hazeAt(eye: N, dir: N, dist: N, sunDir: N): { transmit: N; colour: N } {
+  const pz: N = eye.z.add(dir.z.mul(dist));
+  const H = HAZE.scaleHeight;
+  const zc: N = max(eye.z, float(0));
+  const zp: N = max(pz, float(0));
+  const dz: N = zp.sub(zc);
+  const level: N = abs(dz).lessThan(0.05);
+  const avg: N = select(level, exp(zc.div(-H)), exp(zc.div(-H)).sub(exp(zp.div(-H))).mul(H).div(select(level, float(1), dz)));
+  const optical: N = float(HAZE.groundDensity).mul(dist).mul(avg)
+    .add(max(dist.sub(HAZE.distanceStart), float(0)).mul(HAZE.distanceDensity));
+  const toSun: N = max(dot(dir, sunDir), float(0));
+  const glow: N = pow(toSun, float(6)).mul(0.75).add(pow(toSun, float(40)).mul(0.6)).clamp(0, 1);
+  return {
+    transmit: exp(optical.negate()),
+    colour: mix(vec3(HAZE.away.r, HAZE.away.g, HAZE.away.b), vec3(HAZE.sunward.r, HAZE.sunward.g, HAZE.sunward.b), glow),
+  };
+}
+
 export interface PostPipelineOptions {
   /** Leave the AO out (for measuring what it costs). */
   noAo?: boolean;
@@ -62,6 +93,10 @@ export interface PostPipelineOptions {
 export interface PostPipeline {
   /** Draw the frame through `camera`. */
   render(camera: THREE.Camera): void;
+  /** Smoke and fire: what is added here is drawn after the haze, over the frame (see 5 above), with normal blending. */
+  readonly smoke: THREE.Scene;
+  /** Metres from the eye to the scene's opaque surface at this pixel (very far over the sky), for the smoke's materials. */
+  readonly sceneDistance: N;
 }
 
 export function createPostPipeline(renderer: THREE.WebGPURenderer, scene: THREE.Scene, sunDir: THREE.Vector3, opts: PostPipelineOptions = {}): PostPipeline {
@@ -116,24 +151,28 @@ export function createPostPipeline(renderer: THREE.WebGPURenderer, scene: THREE.
   const viewPos: N = getViewPosition(screenUV, depth, uProjInv);
   const dist: N = length(viewPos);
   const dirWorld: N = normalize(uCamWorld.mul(vec4(viewPos, 0)).xyz);
-  const pz: N = uCamPos.z.add(dirWorld.z.mul(dist));
-  // Height fog, density d0 * exp(-z / H), integrated along the ray from the eye to the surface.
-  const H = HAZE.scaleHeight;
-  const zc: N = max(uCamPos.z, float(0));
-  const zp: N = max(pz, float(0));
-  const dz: N = zp.sub(zc);
-  const level: N = abs(dz).lessThan(0.05);
-  const avg: N = select(level, exp(zc.div(-H)), exp(zc.div(-H)).sub(exp(zp.div(-H))).mul(H).div(select(level, float(1), dz)));
-  const optical: N = float(HAZE.groundDensity).mul(dist).mul(avg)
-    .add(max(dist.sub(HAZE.distanceStart), float(0)).mul(HAZE.distanceDensity));
-  const transmit: N = exp(optical.negate());
-  const toSun: N = max(dot(dirWorld, uSun), float(0));
-  const glow: N = pow(toSun, float(6)).mul(0.75).add(pow(toSun, float(40)).mul(0.6)).clamp(0, 1);
-  const hazeCol: N = mix(vec3(HAZE.away.r, HAZE.away.g, HAZE.away.b), vec3(HAZE.sunward.r, HAZE.sunward.g, HAZE.sunward.b), glow);
-  const hazed: N = colorNode.rgb.mul(transmit).add(hazeCol.mul(float(1).sub(transmit)));
-  pipeline.outputNode = opts.showAo && aoNode ? vec4(vec3(aoNode.r), 1) : vec4(select(isSky, colorNode.rgb, hazed), colorNode.a);
+  const haze = hazeAt(uCamPos, dirWorld, dist, uSun);
+  const hazed: N = colorNode.rgb.mul(haze.transmit).add(haze.colour.mul(float(1).sub(haze.transmit)));
+  const frame: N = select(isSky, colorNode.rgb, hazed);
+
+  // 5. The smoke, over the hazed frame. Its pass starts clear (black, alpha 0) and, with normal blending, ends
+  // with its colour laid over black and its alpha the share of the pixel it covers. The cover is capped, and the
+  // smoke's own colour scaled with it.
+  renderer.setClearColor(0x000000, 0);
+  const smoke = new THREE.Scene();
+  smoke.name = 'smoke';
+  const smokePass = pass(smoke, camera);
+  smokePass.name = 'smoke';
+  const smokeTex: N = smokePass.getTextureNode('output');
+  const cover: N = smokeTex.a.clamp(0, 1);
+  const capped: N = cover.min(SMOKE_MAX_COVER);
+  const smoked: N = frame.mul(float(1).sub(capped)).add(smokeTex.rgb.mul(capped.div(max(cover, float(1e-4)))));
+  pipeline.outputNode = opts.showAo && aoNode ? vec4(vec3(aoNode.r), 1) : vec4(smoked, colorNode.a);
+  const sceneDistance: N = length(getViewPosition(screenUV, depthNode.sample(screenUV).r, uProjInv));
 
   return {
+    smoke,
+    sceneDistance,
     render(frameCamera: THREE.Camera) {
       const src = frameCamera as THREE.PerspectiveCamera;
       if (src.isPerspectiveCamera) {

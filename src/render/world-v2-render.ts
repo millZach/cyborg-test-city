@@ -99,7 +99,7 @@ import { loadKit } from './building-kit-glb.ts';
 import { pickGlassTowers } from './glass-towers.ts';
 import { FILL_INTENSITY, GROUND_BOUNCE, skyColor, SKY_FILL, SUN_COLOR, SUN_DIR, SUN_INTENSITY } from './golden-hour.ts';
 import { KitMeshes, type KitBuildingSource } from './kit-meshes.ts';
-import { AO_PREPASS_SKIP, createPostPipeline, type PostPipeline } from './post-pipeline.ts';
+import { AO_PREPASS_SKIP, createPostPipeline, hazeAt, type PostPipeline } from './post-pipeline.ts';
 import { boxProject, loadScannedTextures, precastToneNode, toneGrey, toneKeepHue, triplanar, type ScannedTextures } from './scanned-textures.ts';
 import { rotateByQuat, stencilInkNode } from './tsl-helpers.ts';
 
@@ -1395,7 +1395,11 @@ export class WorldV2Renderer {
     this.disposables.push(this.glassDebrisMesh.geometry, this.glassDebrisMesh.material);
   }
 
-  /** Zero-copy 16k GPU 3D fluid dust / fireball / black soot volumetric billboard pass with near-camera fade. */
+  /**
+   * Zero-copy 16k GPU 3D fluid dust / fireball / soot volumetric billboards with near-camera fade. They are drawn in
+   * the post pipeline's smoke pass, after the haze (post-pipeline.ts, step 5): hazed by their own distance, faded
+   * softly where they meet the ground and buildings, and never covering more than SMOKE_MAX_COVER of a pixel.
+   */
   private setupFluidMesh(): void {
     const quad = new THREE.PlaneGeometry(2, 2);
     const geom = new THREE.InstancedBufferGeometry();
@@ -1460,6 +1464,7 @@ export class WorldV2Renderer {
     const vCloud: N = varying(vec4(pAge, effDensity, pTemp, pSunLight));
     const vColSeed: N = varying(vec4(pCol, seedF));
     const vKindFade: N = varying(vec2(float(kindU), nearFade));
+    const vRadius: N = varying(pRadius);
 
     const mat = new THREE.MeshBasicNodeMaterial({
       transparent: true,
@@ -1505,10 +1510,11 @@ export class WorldV2Renderer {
       .mul(crevice)
       .add(vec3(0.24, 0.17, 0.10).mul(rimScatter));
 
-    // 2. Thick rolling black fuel soot
-    const sootBase: N = hexVec3('#0e0e10');
-    const sootCrest: N = vec3(0.055, 0.052, 0.058);
-    const sootCol: N = mix(sootBase, sootCrest, billow.mul(vSunLight).mul(topLight));
+    // 2. Rolling fuel soot: charcoal, lit like the dust by the low sun on its crests and by the sky in its folds, so a
+    // cloud of it reads as grey-black billows and not as a flat black cut-out
+    const sootAlbedo: N = vec3(0.058, 0.056, 0.055);
+    const sootLight: N = vSunLight.mul(topLight).mul(crevice).mul(1.7).add(0.5);
+    const sootCol: N = sootAlbedo.mul(sootLight).add(vec3(0.05, 0.035, 0.02).mul(rimScatter));
 
     // 3. Fireball-to-soot blackbody ramp
     const flameCore: N = smoothstep(0.88, 0.10, warpedR.sub(detail.mul(0.16)));
@@ -1525,14 +1531,22 @@ export class WorldV2Renderer {
     const smokeCol: N = select(isSootKind.or(isFireKind), sootCol, dustCol);
     const finalCol: N = mix(smokeCol, orangeToCore, fireMix);
 
+    // soot thins as it spreads: a puff grown to twice its first size lets more through
+    const sootThin: N = clamp(float(2.6).div(max(vRadius, float(0.1))), 0.55, 1.0);
     const baseOpacity: N = select(
       fireMix.greaterThan(0.25),
       float(0.88),
-      select(isSootKind.or(isFireKind), float(0.72), float(0.62)),
+      select(isSootKind.or(isFireKind), sootThin.mul(0.74), float(0.62)),
     );
-    const alpha: N = clamp(cloudMask.mul(vDensity).mul(vNearFade).mul(baseOpacity), 0.0, 0.92);
+    // soft where it meets the ground, the cars and the buildings, instead of cut along them
+    const toFrag: N = positionWorld.sub(cameraPosition);
+    const fragDist: N = length(toFrag);
+    const soft: N = clamp(this.post.sceneDistance.sub(fragDist).div(vRadius.mul(0.35).add(0.8)), 0.0, 1.0);
+    const alpha: N = clamp(cloudMask.mul(vDensity).mul(vNearFade).mul(baseOpacity).mul(soft), 0.0, 0.92);
+    // hazed by its own distance (it is drawn after the frame's haze)
+    const haze = hazeAt(cameraPosition, toFrag.div(max(fragDist, float(1e-3))), fragDist, this.uSunDir);
 
-    mat.colorNode = finalCol;
+    mat.colorNode = mix(haze.colour, finalCol, haze.transmit);
     mat.opacityNode = alpha;
     mat.alphaTestNode = float(0.015);
 
@@ -1541,7 +1555,7 @@ export class WorldV2Renderer {
     mesh.castShadow = false;
     mesh.receiveShadow = false;
     mesh.renderOrder = 5;
-    this.scene.add(mesh);
+    this.post.smoke.add(mesh);
     this.puffMesh = mesh;
     this.puffGeometry = geom;
     this.disposables.push(quad, geom, mat, this.fluidCloudTexture);
@@ -2565,7 +2579,7 @@ export class WorldV2Renderer {
     this.explosionLights.length = 0;
     if (this.hfMesh) this.scene.remove(this.hfMesh);
     if (this.rebarMesh) this.scene.remove(this.rebarMesh);
-    if (this.puffMesh) this.scene.remove(this.puffMesh);
+    if (this.puffMesh) this.puffMesh.removeFromParent();
     for (const d of this.disposables) {
       d.dispose();
     }
