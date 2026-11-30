@@ -29,7 +29,7 @@ describe('the beat: a section that loses its support stands, then goes', () => {
     expect(members.delay).toBeLessThan(section.delay);
     for (const h of held) for (const p of h.patches) {
       expect(e.sim.standing[p.index]).toBe(0);
-      expect(p.vel[2]).toBeLessThanOrEqual(0);
+      expect(p.vel![2]).toBeLessThanOrEqual(0);
     }
     // the held section's bonds to what still stands are already broken; its own welds are live
     let crossing = 0;

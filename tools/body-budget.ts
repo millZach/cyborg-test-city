@@ -1,12 +1,22 @@
 // The body budget of the seed-7 city, step by step through the Downtown trims (shapes-build.md):
 // standing bodies, headroom under DISTRICT_V2_MAX_BODIES, floor plates and the shapes kept, for
-// today's boxes, the untrimmed prototype B, each massing trim in turn, then the piece trims.
+// today's boxes, the untrimmed prototype B, each massing trim in turn, then the piece trims; then
+// the steps shapes-polish took to win height back, in their order of value.
 // No browser, no GPU.   node tools/body-budget.ts [--stable]
-import { DISTRICT_V2_MAX_BODIES, DISTRICT_V2_OPTIONS, generateDistrictV2, type DistrictV2Options } from '../src/destruction/district-v2.ts';
+//
+// Standing bodies are not the budget on their own. The rule (shapes-polish.result.md) is measured on
+// the GPU: `node tools/worst-case.mjs heavy` (several buildings demolished in turn, then the worst
+// case) must hold 60 fps at the median and p95, and its peak bodies must stay under the cap less
+// the ground-break headroom, so fragments never stop. What a step adds to the rubble of a session
+// counts as much as what it adds standing: wider cake tops added fewer standing bodies than the
+// outer L and U blocks, but failed the session, because the session brings the cakes down.
+import { DISTRICT_V2_MAX_BODIES, DISTRICT_V2_MAX_BONDS, DISTRICT_V2_OPTIONS, generateDistrictV2, type DistrictV2Options } from '../src/destruction/district-v2.ts';
 import { MASSED_PIECES_DEFAULT } from '../src/destruction/massed-building.ts';
 import { MASSING_UNTRIMMED, type MassingTrims } from '../src/destruction/massing.ts';
 
 const stable = process.argv.includes('--stable');
+const PR10: Partial<MassingTrims> = { outerMaxStoreys: 7, uMaxBays: 5, lMaxBays: 4, podiumMaxBays: 5, podiumMaxStoreys: 2, outerLuMax: 4 };
+const PR10_PIECES = { interiorGirders: false, partitionEvery: 8 };
 
 const steps: Array<{ label: string; trims?: Partial<MassingTrims>; pieces?: Partial<typeof MASSED_PIECES_DEFAULT>; box?: boolean }> = [
   { label: "today's boxes", box: true },
@@ -20,6 +30,12 @@ const steps: Array<{ label: string; trims?: Partial<MassingTrims>; pieces?: Part
   { label: '(massing alone, every outer full block a box)', trims: { outerMaxStoreys: 7, uMaxBays: 5, lMaxBays: 4, podiumMaxBays: 5, podiumMaxStoreys: 2, outerLuMax: 0 } },
   { label: 'pieces: flat-plate interior (no interior beams)', trims: { outerMaxStoreys: 7, uMaxBays: 5, lMaxBays: 4, podiumMaxBays: 5, podiumMaxStoreys: 2, outerLuMax: 4 }, pieces: { interiorGirders: false } },
   { label: '+ a partition in 1 bay of 8 (was 3)', trims: { outerMaxStoreys: 7, uMaxBays: 5, lMaxBays: 4, podiumMaxBays: 5, podiumMaxStoreys: 2, outerLuMax: 4 }, pieces: { interiorGirders: false, partitionEvery: 8 } },
+  { label: 'PR #10 shipped', trims: PR10, pieces: PR10_PIECES },
+  { label: 'polish: L- and U-plans at most 9 storeys', trims: { ...PR10, outerMaxStoreys: 9 }, pieces: PR10_PIECES },
+  { label: '+ cake tops 3 bays wide (failed the session)', trims: { ...PR10, outerMaxStoreys: 9, cakeTopBays: 3 }, pieces: PR10_PIECES },
+  { label: '+ all 9 outer full blocks L or U, podiums 2 or 3 storeys', trims: { ...PR10, outerMaxStoreys: 9, outerLuMax: Infinity, podiumMaxStoreys: 3 }, pieces: PR10_PIECES },
+  { label: '+ cake tops 3 bays wide (failed the session)', trims: { ...PR10, outerMaxStoreys: 9, outerLuMax: Infinity, podiumMaxStoreys: 3, cakeTopBays: 3 }, pieces: PR10_PIECES },
+  { label: '+ interior beams (failed the session)', trims: { ...PR10, outerMaxStoreys: 9, outerLuMax: Infinity, podiumMaxStoreys: 3, cakeTopBays: 3 }, pieces: { ...PR10_PIECES, interiorGirders: true } },
   { label: 'shipped (DISTRICT_V2_OPTIONS)' },
 ];
 
@@ -44,9 +60,9 @@ for (const st of steps) {
   }
   const standing = d.bodies.length;
   rows.push(
-    `| ${st.label} | ${standing.toLocaleString('en-US')} | ${(DISTRICT_V2_MAX_BODIES - standing).toLocaleString('en-US')} | ${standing <= today ? 'yes' : 'no'} | ${plates.toLocaleString('en-US')} | ${podium} / ${setback} / ${lu} / ${plant} |${stable ? ` ${unstable} |` : ''}`,
+    `| ${st.label} | ${standing.toLocaleString('en-US')} | ${d.bonds.length.toLocaleString('en-US')} | ${(DISTRICT_V2_MAX_BODIES - standing).toLocaleString('en-US')} | ${standing <= today ? 'yes' : 'no'} | ${plates.toLocaleString('en-US')} | ${podium} / ${setback} / ${lu} / ${plant} |${stable ? ` ${unstable} |` : ''}`,
   );
 }
-console.log(`| Step | Standing bodies | Headroom (cap ${DISTRICT_V2_MAX_BODIES.toLocaleString('en-US')}) | Keeps today's headroom | Bay-storeys | Podium / setback / L-U / plant |${stable ? ' Unstable |' : ''}`);
-console.log(`| --- | --- | --- | --- | --- | --- |${stable ? ' --- |' : ''}`);
+console.log(`| Step | Standing bodies | Bonds (cap ${DISTRICT_V2_MAX_BONDS.toLocaleString('en-US')}) | Headroom (cap ${DISTRICT_V2_MAX_BODIES.toLocaleString('en-US')}) | Keeps today's headroom | Bay-storeys | Podium / setback / L-U / plant |${stable ? ' Unstable |' : ''}`);
+console.log(`| --- | --- | --- | --- | --- | --- | --- |${stable ? ' --- |' : ''}`);
 for (const r of rows) console.log(r);

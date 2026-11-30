@@ -40,6 +40,11 @@ export interface MassingTrims {
   podiumMaxStoreys: number;
   /** Most wedding-cake tiers above the podium (the prototype's 2, or 3 from 17 storeys). */
   cakeMaxTiers: number;
+  /**
+   * Narrowest top tier of a wedding cake, bays (the prototype's 2). Above 2, each tier steps in a
+   * bay on one side at a time, alternating, sharing the room down to this width between the tiers.
+   */
+  cakeTopBays: number;
   /** Tallest outer-ring L or U, storeys (the prototype's 12). */
   outerMaxStoreys: number;
   /** Longest outer-ring L arm, bays (the prototype's 4 to 6). */
@@ -56,6 +61,7 @@ export const MASSING_UNTRIMMED: MassingTrims = {
   podiumMaxBays: 6,
   podiumMaxStoreys: 4,
   cakeMaxTiers: 3,
+  cakeTopBays: 2,
   outerMaxStoreys: 12,
   lMaxBays: 6,
   uMaxBays: 6,
@@ -175,10 +181,21 @@ function podiumTower(lot: MassingLot, rng: () => number, cake: boolean, t: Massi
   let [x0, y0, x1, y1] = [0, 0, px, py];
   const tierTop = (k: number) => Math.round(pod + ((s - pod) * (k + 1)) / tiers);
   for (let k = 0; k < tiers; k++) {
-    if (x1 - x0 >= 4) [x0, x1] = [x0 + 1, x1 - 1];
-    else if (x1 - x0 >= 3) x1 -= 1;
-    if (y1 - y0 >= 4) [y0, y1] = [y0 + 1, y1 - 1];
-    else if (y1 - y0 >= 3) y0 += 1;
+    if (t.cakeTopBays <= 2) {
+      if (x1 - x0 >= 4) [x0, x1] = [x0 + 1, x1 - 1];
+      else if (x1 - x0 >= 3) x1 -= 1;
+      if (y1 - y0 >= 4) [y0, y1] = [y0 + 1, y1 - 1];
+      else if (y1 - y0 >= 3) y0 += 1;
+    } else {
+      // share the room down to the top width between the tiers left, a bay at a time, alternating sides
+      const step = (w: number): number => Math.min(2, Math.ceil(Math.max(0, w - t.cakeTopBays) / (tiers - k)));
+      const sx = step(x1 - x0);
+      const sy = step(y1 - y0);
+      if (sx === 2) [x0, x1] = [x0 + 1, x1 - 1];
+      else if (sx === 1) k % 2 === 0 ? x1-- : x0++;
+      if (sy === 2) [y0, y1] = [y0 + 1, y1 - 1];
+      else if (sy === 1) k % 2 === 0 ? y0++ : y1--;
+    }
     g.fill(x0, y0, x1, y1, tierTop(k));
   }
   g.anchorTop(lot);

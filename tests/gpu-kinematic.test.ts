@@ -207,15 +207,17 @@ describe('Full-City Scale Buffer Sizing (the 5x5 city: maxBodies = 40960, maxBon
 
   it('holds the whole standing 5x5 city with room for its destruction', () => {
     expect(CITY_MAX_BODIES).toBe(40960);
-    expect(CITY_MAX_BONDS).toBe(65536);
+    expect(CITY_MAX_BONDS).toBe(81920);
     const city = generateDistrictV2(7);
     // bonds are only uploaded at load and reset: the standing set must fit with margin (the
-    // Downtown shapes tie more slabs to slabs: 48,357 bonds, 74%; nothing adds to them at run time)
+    // Downtown shapes with their height back: 57,714 bonds, 70%; nothing adds to them at run time)
     expect(city.bonds.length).toBeLessThan(CITY_MAX_BONDS * 0.8);
-    // bodies grow with every Voronoi chunk: at least 16k free for them when the city stands
-    expect(CITY_MAX_BODIES - city.bodies.length).toBeGreaterThan(16000);
-    // the broadphase table keeps the load per bucket the 3x3 core had (9,436 bodies in 65,536 buckets)
-    expect(city.bodies.length / HASH_TABLE_SIZE).toBeLessThan((9436 / 65536) * 1.25);
+    // bodies grow with every chunk and fragment: room for the measured in-turn heavy session's
+    // growth (up to 7,700 in two runs, tools/worst-case.mjs heavy) and the ground breaks' 2,500 headroom
+    expect(CITY_MAX_BODIES - city.bodies.length).toBeGreaterThan(7700 + 2500);
+    // the broadphase table's load per bucket, against the 3x3 core's (9,436 bodies in 65,536 buckets):
+    // at 1.4 times it, the in-turn heavy session on this city held 60 fps (shapes-polish.result.md)
+    expect(city.bodies.length / HASH_TABLE_SIZE).toBeLessThan((9436 / 65536) * 1.45);
   });
 
   it('constructs GpuAvbdSolver at full-city scale, tracks VRAM accurately, writes 128B kinematic proxy, and reuses readBodies staging buffer', async () => {
