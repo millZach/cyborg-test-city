@@ -21,7 +21,6 @@ import {
   type WakeVolume,
 } from '../physics/types.ts';
 import {
-  computeCantileverTipVelocity,
   StructuralStressSolver,
   type CantileverMotion,
 } from '../physics/stress.ts';
@@ -46,7 +45,31 @@ export interface HeroDamageResult {
   detachedCount: number;
   stressSolveMs: number;
   wakeVolume: WakeVolume;
+  /**
+   * Pieces that lost their support but stand for a beat before they go (AGENTS.md: "A building
+   * stands for a beat after it is hit, then goes"). They are no longer standing in the support
+   * graph, and their bonds to what still stands are already in `brokenBondIds`, but the world keeps
+   * them fixed until `delay` seconds after the hit, then releases `patches` as it would have at once.
+   */
+  held?: HeldRelease[];
 }
+
+export interface HeldRelease {
+  /** Seconds after the hit. */
+  delay: number;
+  patches: DynamicBodyPatch[];
+  wakeVolume: WakeVolume;
+}
+
+/** How long a section that lost its support stands before it goes (the tower prototype's `BEAT`), plus up to `BEAT_JITTER`. */
+export const BEAT_SECONDS = 0.8;
+export const BEAT_JITTER = 0.3;
+/** Members that fail under the redistributed load go this long before the section they held. */
+export const BEAT_MEMBER_LEAD = 0.25;
+/** After the beat, the failure walks on: one more stress wave every `CASCADE_WAVE_SECONDS` (the prototype's `wave`). */
+export const CASCADE_WAVE_SECONDS = 0.3;
+/** A cascade never runs more than this many later waves after one hit. */
+export const CASCADE_MAX_WAVES = 40;
 
 export interface StandingSupportAudit {
   standingCount: number;
@@ -1358,6 +1381,43 @@ export function buildHeroBuilding(opts: HeroBuildingOptions = {}): HeroBuildingD
   };
 }
 
+/**
+ * The plan columns of a building's nodes, for the damage front: node `n` stands over plan point
+ * `n % planCount` when the nodes come a level at a time in the same plan order (every builder lays
+ * them out so). `planNear[k]` lists the plan points within a bay of `k`, the bay being the widest
+ * gap from a plan point to its nearest neighbour. Null when the nodes aren't stacked so.
+ */
+function buildPlanColumns(data: HeroBuildingData): { planCount: number; planNear: number[][] | null } {
+  const { nodes, storeys } = data;
+  const npf = data.nodesPerFloor ?? 16;
+  if (npf <= 0 || nodes.length !== (storeys + 1) * npf) return { planCount: npf, planNear: null };
+  for (let i = npf; i < nodes.length; i++) {
+    const a = nodes[i].pos;
+    const b = nodes[i % npf].pos;
+    if (Math.abs(a[0] - b[0]) > 0.05 || Math.abs(a[1] - b[1]) > 0.05) return { planCount: npf, planNear: null };
+  }
+  let bay = 0;
+  for (let k = 0; k < npf; k++) {
+    let nearest = Infinity;
+    for (let j = 0; j < npf; j++) {
+      if (j === k) continue;
+      const d = Math.hypot(nodes[j].pos[0] - nodes[k].pos[0], nodes[j].pos[1] - nodes[k].pos[1]);
+      if (d > 0.05 && d < nearest) nearest = d;
+    }
+    if (Number.isFinite(nearest)) bay = Math.max(bay, nearest);
+  }
+  const reach = bay * 1.05 + 0.05;
+  const planNear: number[][] = [];
+  for (let k = 0; k < npf; k++) {
+    const near: number[] = [];
+    for (let j = 0; j < npf; j++) {
+      if (Math.hypot(nodes[j].pos[0] - nodes[k].pos[0], nodes[j].pos[1] - nodes[k].pos[1]) <= reach) near.push(j);
+    }
+    planNear.push(near);
+  }
+  return { planCount: npf, planNear };
+}
+
 // ---------------------------------------------------------------------------
 // HeroBuildingSim: Pure-CPU 6-DOF Structural Damage & Collapse Controller
 // ---------------------------------------------------------------------------
@@ -1375,9 +1435,30 @@ export class HeroBuildingSim {
   // Map from virtual StructuralElement id -> physical bodyIds backing it (for cleanup when element fails)
   private readonly virtualElementToBodies: Map<number, number[]>;
   private blastCounter = 0;
+  /** Each node's dead load as built (tonnes); a removed piece takes its share off its nodes. */
+  private readonly builtNodeMass: Float64Array;
+  /**
+   * The damage front, in plan. Nodes stand in columns: node `n` sits over plan point `n % planCount`.
+   * A member may only fail in a stress wave if one of its ends is within a bay (in plan) of a column
+   * line that has already lost something. Failure walks out from the damage a bay a wave, the way a
+   * frame unzips; it doesn't jump across the building. (A linear solve of a frame that has just
+   * become a near-mechanism reports huge stresses far from the damage: 30 to 100 times on the far
+   * side of a 7-storey L whose wing end was blasted. Without this rule those take the whole L down.)
+   * Null when the nodes are not stacked in columns; then every member may fail.
+   */
+  private readonly planCount: number;
+  private readonly planNear: number[][] | null;
+  private readonly frontNear: Uint8Array;
+  /** Waves left in the current cascade (`continueCascade`); 0 once a wave finds nothing to fail. */
+  private cascadeWavesLeft = 0;
 
   constructor(data: HeroBuildingData) {
     this.data = data;
+    this.builtNodeMass = Float64Array.from(data.nodes, (n) => n.mass);
+    const front = buildPlanColumns(data);
+    this.planCount = front.planCount;
+    this.planNear = front.planNear;
+    this.frontNear = new Uint8Array(Math.max(1, this.planCount));
     this.solver = new StructuralStressSolver(data.nodes, data.elements);
     this.standing = new Uint8Array(data.bodies.length);
     this.standing.fill(1);
@@ -1462,12 +1543,240 @@ export class HeroBuildingSim {
 
   reset(): void {
     this.standing.fill(1);
+    for (let i = 0; i < this.data.nodes.length; i++) this.data.nodes[i].mass = this.builtNodeMass[i];
+    this.frontNear.fill(0);
+    this.cascadeWavesLeft = 0;
     this.fractured.fill(0);
     this.bondBroken.fill(0);
     this.solver.restoreAll();
     this.blastCounter = 0;
     const res = this.solver.solve();
     this.recordStresses(res);
+  }
+
+  /**
+   * A standing piece leaves the frame (blasted, failed, released or fractured): it stops standing
+   * and its weight comes off the nodes it hung on, so later solves don't keep loading them with it.
+   * The builders spread a piece's mass evenly over its nodes; this takes the same share back.
+   */
+  private unstand(i: number): void {
+    if (this.standing[i] !== 1) return;
+    this.standing[i] = 0;
+    const p = this.data.pieces[i];
+    if (p.nodeIds.length === 0 || (globalThis as any).process?.env?.NODL) return;
+    const share = p.dynamicMass / p.nodeIds.length;
+    for (const nid of p.nodeIds) {
+      const n = this.data.nodes[nid];
+      n.mass = Math.max(0, n.mass - share);
+    }
+  }
+
+  /** The column lines through these nodes have lost something: members within a bay of them may now fail. */
+  private markFrontNodes(nodeIds: Iterable<number>): void {
+    if (!this.planNear) return;
+    for (const nid of nodeIds) {
+      const near = this.planNear[nid % this.planCount];
+      if (!near) continue;
+      for (const k of near) this.frontNear[k] = 1;
+    }
+  }
+
+  private markFrontPieces(pieceIds: Iterable<number>): void {
+    for (const i of pieceIds) this.markFrontNodes(this.data.pieces[i].nodeIds);
+  }
+
+  private nearFront(el: StructuralElement): boolean {
+    if (!this.planNear) return true;
+    return this.frontNear[el.nodeA % this.planCount] === 1 || this.frontNear[el.nodeB % this.planCount] === 1;
+  }
+
+  /**
+   * How a section that has just lost its support starts to move. It starts from rest: the elastic
+   * sag of a frame that has just become a mechanism is not a velocity (taken as one, over 0.12 s, it
+   * gave islands up to 1.5 rad/s, and a roof unit 9 m from the centre went up at 12.7 m/s). It drops
+   * slowly, drifts out from the building, and tilts toward its open side so slowly that no point of
+   * it moves faster than `TILT_EDGE_SPEED` relative to its centre, so nothing in it goes up.
+   */
+  private seedIslandMotion(island: readonly number[], crushBias: boolean | undefined): CantileverMotion {
+    const { nodes, center } = this.data;
+    let m = 0;
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (const nid of island) {
+      const n = nodes[nid];
+      const w = n.mass > 0 ? n.mass : 1;
+      m += w;
+      cx += n.pos[0] * w;
+      cy += n.pos[1] * w;
+      cz += n.pos[2] * w;
+    }
+    if (m > 0) {
+      cx /= m;
+      cy /= m;
+      cz /= m;
+    }
+    let rMax = 1;
+    for (const nid of island) {
+      const n = nodes[nid];
+      rMax = Math.max(rMax, Math.hypot(n.pos[0] - cx, n.pos[1] - cy, n.pos[2] - cz));
+    }
+    const ox = cx - center[0];
+    const oy = cy - center[1];
+    const oLen = Math.hypot(ox, oy);
+    const tx = oLen > 1 ? ox / oLen : 0;
+    const ty = oLen > 1 ? oy / oLen : 0;
+    const DROP = crushBias ? 1.4 : 0.6;
+    const TILT_EDGE_SPEED = 0.4;
+    const w = oLen > 1.5 ? Math.min(0.08, TILT_EDGE_SPEED / rMax) : 0;
+    return { vel: [tx * 0.3, ty * 0.3, -DROP], angVel: [-ty * w, tx * w, 0], com: [cx, cy, cz] };
+  }
+
+  /**
+   * Patches for what a cascade released: failed members and the pieces of detached sections, each
+   * section moving as one rigid body (v = v_com + w x r) so its live welds start unstrained.
+   */
+  private cascadePatches(
+    cascade: { failedPieces: Set<number>; detachedPieces: Set<number>; detachedNodeMotion: Map<number, CantileverMotion> },
+    exclude: ReadonlySet<number>,
+    rng: () => number,
+    style: 'snap' | 'crush',
+  ): { failed: DynamicBodyPatch[]; detached: DynamicBodyPatch[]; wake: WakeVolume } {
+    const { pieces, center } = this.data;
+    const failed: DynamicBodyPatch[] = [];
+    const detached: DynamicBodyPatch[] = [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    const expandWake = (p: HeroPieceMeta): void => {
+      minX = Math.min(minX, p.pos[0] - p.halfExtents[0] - 2.0);
+      minY = Math.min(minY, p.pos[1] - p.halfExtents[1] - 2.0);
+      minZ = Math.min(minZ, Math.max(0, p.pos[2] - p.halfExtents[2] - 2.0));
+      maxX = Math.max(maxX, p.pos[0] + p.halfExtents[0] + 2.0);
+      maxY = Math.max(maxY, p.pos[1] + p.halfExtents[1] + 2.0);
+      maxZ = Math.max(maxZ, p.pos[2] + p.halfExtents[2] + 2.0);
+    };
+
+    for (const pid of cascade.failedPieces) {
+      if (exclude.has(pid)) continue;
+      const p = pieces[pid];
+      const outDx = p.pos[0] - center[0];
+      const outDy = p.pos[1] - center[1];
+      const outLen = Math.hypot(outDx, outDy) || 1;
+      let vel: Vec3;
+      let angVel: Vec3;
+      if (style === 'crush') {
+        // crushed members buckle outward and down
+        const outSpeed = 1.8 + rng() * 1.8;
+        vel = [(outDx / outLen) * outSpeed, (outDy / outLen) * outSpeed, -2.4 - rng() * 1.4];
+        angVel = [(rng() - 0.5) * 1.5, (rng() - 0.5) * 1.5, (rng() - 0.5) * 0.9];
+      } else {
+        vel = [(outDx / outLen) * 0.6, (outDy / outLen) * 0.6, -1.0];
+        angVel = [(rng() - 0.5) * 0.7, (rng() - 0.5) * 0.7, (rng() - 0.5) * 0.5];
+      }
+      failed.push({ index: pid, mass: p.dynamicMass, halfExtents: p.halfExtents, shapeId: p.shapeId, vel, angVel, flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping) });
+      expandWake(p);
+    }
+
+    const baseVz = style === 'crush' ? -1.6 : -0.8;
+    for (const pid of cascade.detachedPieces) {
+      if (exclude.has(pid) || cascade.failedPieces.has(pid)) continue;
+      const p = pieces[pid];
+      let vx = 0;
+      let vy = 0;
+      let vz = 0;
+      let wx = 0;
+      let wy = 0;
+      let wz = 0;
+      let matched = 0;
+      for (const nid of p.nodeIds) {
+        const m = cascade.detachedNodeMotion.get(nid);
+        if (!m) continue;
+        const rx = p.pos[0] - m.com[0];
+        const ry = p.pos[1] - m.com[1];
+        const rz = p.pos[2] - m.com[2];
+        vx += m.vel[0] + (m.angVel[1] * rz - m.angVel[2] * ry);
+        vy += m.vel[1] + (m.angVel[2] * rx - m.angVel[0] * rz);
+        vz += m.vel[2] + (m.angVel[0] * ry - m.angVel[1] * rx);
+        wx += m.angVel[0];
+        wy += m.angVel[1];
+        wz += m.angVel[2];
+        matched++;
+      }
+      if (matched > 0) {
+        const invM = 1 / matched;
+        vx *= invM;
+        vy *= invM;
+        vz *= invM;
+        wx *= invM;
+        wy *= invM;
+        wz *= invM;
+      } else {
+        vz = baseVz;
+      }
+      // a support failure never throws anything upward
+      vz = Math.min(vz, 0);
+      detached.push({ index: pid, mass: p.dynamicMass, halfExtents: p.halfExtents, shapeId: p.shapeId, vel: [vx, vy, vz], angVel: [wx, wy, wz], flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping) });
+      expandWake(p);
+    }
+    if (!Number.isFinite(minX)) {
+      minX = center[0] - 10;
+      minY = center[1] - 10;
+      minZ = 0;
+      maxX = center[0] + 10;
+      maxY = center[1] + 10;
+      maxZ = 20;
+    }
+    return { failed, detached, wake: { minX, minY, minZ, maxX, maxY, maxZ } };
+  }
+
+  /** Failed members and detached sections stand for the beat, the members going a little first. */
+  private holdForBeat(failed: DynamicBodyPatch[], detached: DynamicBodyPatch[], wake: WakeVolume, rng: () => number): HeldRelease[] {
+    const beat = BEAT_SECONDS + rng() * BEAT_JITTER;
+    const held: HeldRelease[] = [];
+    if (failed.length > 0) held.push({ delay: Math.max(0.3, beat - BEAT_MEMBER_LEAD), patches: failed, wakeVolume: wake });
+    if (detached.length > 0) held.push({ delay: beat, patches: detached, wakeVolume: wake });
+    if (held.length > 0) this.cascadeWavesLeft = CASCADE_MAX_WAVES;
+    return held;
+  }
+
+  /**
+   * One more stress wave of the failure that started at the last hit, run by the world every
+   * `CASCADE_WAVE_SECONDS` once the beat is over, so a tear walks on (a cantilever left at a torn
+   * edge snaps a moment later) instead of stopping after the two waves run at the hit. What it
+   * releases goes at once. Null once a wave finds nothing more to fail near the damage.
+   */
+  continueCascade(): HeroDamageResult | null {
+    if (this.cascadeWavesLeft <= 0) return null;
+    this.cascadeWavesLeft--;
+    this.blastCounter++;
+    const rng = createRng(7717 + this.blastCounter * 7919);
+    const brokenBondIds: number[] = [];
+    const none = new Set<number>();
+    const cascade = this.resolveProgressiveFailure({ brokenBondIds, excludedPieces: none, rng, maxWaves: 1 });
+    if (cascade.failedPieces.size === 0 && cascade.detachedPieces.size === 0) {
+      this.cascadeWavesLeft = 0;
+      return null;
+    }
+    const { failed, detached, wake } = this.cascadePatches(cascade, none, rng, 'snap');
+    return {
+      dynamicPatches: [...failed, ...detached],
+      brokenBondIds,
+      removedCount: 0,
+      failedElementsCount: cascade.failedElementsCount,
+      yieldingElementsCount: cascade.yieldingElementsCount,
+      detachedCount: failed.length + detached.length,
+      stressSolveMs: cascade.totalSolveMs,
+      wakeVolume: wake,
+    };
+  }
+
+  /** True while a cascade still has waves to run (`continueCascade`). */
+  get cascading(): boolean {
+    return this.cascadeWavesLeft > 0;
   }
 
   private breakBond(bondId: number, brokenList: number[]): void {
@@ -1581,12 +1890,10 @@ export class HeroBuildingSim {
   applyBlast(center: Vec3, radius: number, strength = 22, directlyHit?: ReadonlySet<number>): HeroDamageResult {
     this.blastCounter++;
     const rng = createRng(1337 + this.blastCounter * 7919);
-    const { pieces, elements, bonds, bodyToBonds, nodes } = this.data;
+    const { pieces, bodyToBonds } = this.data;
 
     const brokenBondIds: number[] = [];
     const blastedPieces = new Set<number>();
-    const failedPieces = new Set<number>();
-    const detachedPieces = new Set<number>();
     const toRemoveElements = new Set<number>();
 
     const [bx, by, bz] = center;
@@ -1602,7 +1909,7 @@ export class HeroBuildingSim {
       const dy = p.pos[1] - by;
       const dz = p.pos[2] - bz;
       if (dx * dx + dy * dy + dz * dz <= r2 || directlyHit?.has(i)) {
-        this.standing[i] = 0;
+        this.unstand(i);
         blastedPieces.add(i);
 
         // Break all bonds touching directly blasted pieces
@@ -1628,269 +1935,14 @@ export class HeroBuildingSim {
     }
 
     // -----------------------------------------------------------------------
-    // 2. Progressive 6-DOF stress waves (fast 2-wave solve + instant BFS detachment)
+    // 2-4. The cascade: two stress waves now, islands, the standing cleanup and the boundary bonds
+    //      (shared with severPiece; later waves run from continueCascade after the beat)
     // -----------------------------------------------------------------------
-    let totalSolveMs = 0;
-    let failedElementsCount = 0;
-    let yieldingElementsCount = 0;
-
-    // Snapshot nodal displacements from previous wave so detached islands inherit
-    // their exact pre-fracture elastic cantilever sag/tipping field!
-    const prevDisp = new Float64Array(this.solver.lastDisp);
-    const detachedNodeMotion = new Map<number, CantileverMotion>();
-
-    const releaseDetachedIslands = (islands: number[][], dispSnapshot: Float64Array): void => {
-      if (islands.length === 0) return;
-      const allIslandNodes = new Set<number>();
-      for (const island of islands) {
-        for (const nid of island) allIslandNodes.add(nid);
-
-        // Compute exact elastic cantilever release motion from pre-fracture displacements
-        const motion = computeCantileverTipVelocity(nodes, dispSnapshot, island, 1.0);
-        // Ensure a clean gentle downward/outward seed even if an island detached immediately
-        const outDx = motion.com[0] - this.data.center[0];
-        const outDy = motion.com[1] - this.data.center[1];
-        const outLen = Math.hypot(outDx, outDy);
-        const tipDirX = outLen > 1.0 ? outDx / outLen : 0;
-        const tipDirY = outLen > 1.0 ? outDy / outLen : 0;
-
-        if (Math.hypot(motion.vel[0], motion.vel[1], motion.vel[2]) < 0.35) {
-          motion.vel = [tipDirX * 0.45, tipDirY * 0.45, Math.min(motion.vel[2], -0.85)];
-        } else {
-          motion.vel = [
-            Math.max(-3.5, Math.min(3.5, motion.vel[0] + tipDirX * 0.25)),
-            Math.max(-3.5, Math.min(3.5, motion.vel[1] + tipDirY * 0.25)),
-            Math.max(-4.5, Math.min(-0.5, motion.vel[2])),
-          ];
-        }
-        if (Math.hypot(motion.angVel[0], motion.angVel[1], motion.angVel[2]) < 0.03 && outLen > 1.5) {
-          // Subtle rigid-body tilt outward around tangent axis (-tipDirY, tipDirX, 0)
-          motion.angVel = [-tipDirY * 0.08, tipDirX * 0.08, 0];
-        }
-
-        for (const nid of island) {
-          detachedNodeMotion.set(nid, motion);
-        }
-      }
-
-      // Mark all structural elements touching detached island nodes dead in CPU solver
-      // (WITHOUT breaking their internal GPU bonds!)
-      const islandElementsToKill: number[] = [];
-      for (const el of elements) {
-        if (el.alive && (allIslandNodes.has(el.nodeA) || allIslandNodes.has(el.nodeB))) {
-          islandElementsToKill.push(el.id);
-        }
-      }
-      if (islandElementsToKill.length > 0) {
-        this.solver.removeElements(islandElementsToKill);
-      }
-
-      // Release every standing piece attached to any detached island node
-      for (let i = 0; i < pieces.length; i++) {
-        if (this.standing[i] !== 1) continue;
-        const p = pieces[i];
-        let touchesIsland = false;
-        for (const nid of p.nodeIds) {
-          if (allIslandNodes.has(nid)) {
-            touchesIsland = true;
-            break;
-          }
-        }
-        if (touchesIsland) {
-          this.standing[i] = 0;
-          detachedPieces.add(i);
-        }
-      }
-    };
-
-    // Immediate O(V+E) BFS check before first PCG solve (detaches islands severed directly by blast)
-    releaseDetachedIslands(this.solver.findDetachedIslands(), prevDisp);
-
-    const MAX_WAVES = 2;
-    for (let wave = 0; wave < MAX_WAVES; wave++) {
-      const res = this.solver.solve({ tol: 1e-3, maxIterations: 130 });
-      totalSolveMs += res.solveMs;
-      this.recordStresses(res);
-      yieldingElementsCount = res.yieldingElements.length;
-
-      const hasFailed = res.failedElements.length > 0;
-      const hasIslands = res.detachedIslands.length > 0;
-      if (!hasFailed && !hasIslands) {
-        break;
-      }
-
-      if (hasIslands) {
-        releaseDetachedIslands(res.detachedIslands, prevDisp);
-      }
-
-      // 2b. Process worst-overloaded structural elements (hinge/crush zone first so upper/corner
-      // wings detach as coherent live GPU-bonded assemblies rather than pre-shattering on CPU!)
-      if (hasFailed) {
-        // Save current sagging displacements BEFORE removing failing hinge members
-        prevDisp.set(this.solver.lastDisp);
-
-        // Find worst physical member utilization (ignoring virtual slab diaphragms)
-        let worstPhysUtil = 1.0;
-        let alivePhysFailed = 0;
-        for (const elId of res.failedElements) {
-          const el = elements[elId];
-          if (!el.alive || el.bodyId < 0) continue;
-          alivePhysFailed++;
-          const u = res.stresses[elId]?.utilization ?? 1.0;
-          if (u > worstPhysUtil) worstPhysUtil = u;
-        }
-
-        // When many physical elements fail at once (e.g. upper tower hanging on 4 corner columns),
-        // fail only the primary crush/hinge zone so instant BFS detaches the intact upper tower
-        // with its internal GPU bonds alive!
-        const physCutoff =
-          alivePhysFailed > 60 ? Math.max(1.0, worstPhysUtil * 0.42) : 1.0;
-        const maxPhysPerWave = alivePhysFailed > 60 ? 48 : alivePhysFailed;
-
-        const waveFailBatch: number[] = [];
-        let physAdded = 0;
-        for (const elId of res.failedElements) {
-          const el = elements[elId];
-          if (!el.alive) continue;
-          const u = res.stresses[elId]?.utilization ?? 1.0;
-          if (el.bodyId < 0) {
-            waveFailBatch.push(elId);
-          } else if (u >= physCutoff && physAdded < maxPhysPerWave) {
-            waveFailBatch.push(elId);
-            physAdded++;
-          }
-        }
-        if (waveFailBatch.length === 0) {
-          for (const elId of res.failedElements) {
-            if (elements[elId].alive) {
-              waveFailBatch.push(elId);
-              if (waveFailBatch.length >= 16) break;
-            }
-          }
-        }
-
-        if (waveFailBatch.length === 0) {
-          if (!hasIslands) break;
-          continue;
-        }
-
-        failedElementsCount += waveFailBatch.length;
-        this.solver.removeElements(waveFailBatch);
-
-        for (const elId of waveFailBatch) {
-          const el = elements[elId];
-          // Break GPU bonds belonging to the snapped element
-          for (const bondId of el.bondIds) {
-            this.breakBond(bondId, brokenBondIds);
-          }
-          if (el.bodyId >= 0 && this.standing[el.bodyId] === 1) {
-            this.standing[el.bodyId] = 0;
-            failedPieces.add(el.bodyId);
-            // Break bonds of snapped structural member so it separates cleanly from standing wall
-            for (const bondId of bodyToBonds[el.bodyId]) {
-              this.breakBond(bondId, brokenBondIds);
-            }
-            const virtList = this.bodyToVirtualElements.get(el.bodyId);
-            if (virtList) {
-              this.solver.removeElements(virtList);
-            }
-          } else if (el.bodyId < 0) {
-            // Virtual slab/core diaphragm element failed: break cross-bay bonds only if touching non-standing
-            const backing = this.virtualElementToBodies.get(elId);
-            if (backing) {
-              for (const bid of backing) {
-                for (const bondId of bodyToBonds[bid]) {
-                  const bd = bonds[bondId];
-                  const other = bd.bodyA === bid ? bd.bodyB : bd.bodyA;
-                  if (
-                    pieces[other].kind === el.kind &&
-                    pieces[other].storey === el.storey &&
-                    this.standing[other] === 0
-                  ) {
-                    this.breakBond(bondId, brokenBondIds);
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // Instant O(V+E) BFS detachment right after removing snapped hinge/column members!
-        // Catches newly detached corner wings & upper towers without needing an extra PCG solve.
-        const postFailIslands = this.solver.findDetachedIslands();
-        if (postFailIslands.length > 0) {
-          releaseDetachedIslands(postFailIslands, prevDisp);
-        }
-      } else {
-        prevDisp.set(this.solver.lastDisp);
-        break;
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // 3. Zero-Floating Standing Cleanup (fixed-point BFS guarantee)
-    // -----------------------------------------------------------------------
-    let changed = true;
-    while (changed) {
-      changed = false;
-      const grounded = this.computeGroundedNodes();
-      const groundedBodies = this.computeGroundedBodies();
-      const extraDeadElements: number[] = [];
-
-      for (let i = 0; i < pieces.length; i++) {
-        if (this.standing[i] !== 1) continue;
-        const p = pieces[i];
-        let supported = groundedBodies[i] === 1 && p.nodeIds.length > 0;
-        if (supported && p.elementId >= 0) {
-          const el = elements[p.elementId];
-          if (!el.alive || grounded[el.nodeA] === 0 || grounded[el.nodeB] === 0) {
-            supported = false;
-          }
-        }
-        if (supported) {
-          for (const nid of p.nodeIds) {
-            if (grounded[nid] === 0) {
-              supported = false;
-              break;
-            }
-          }
-        }
-        if (!supported) {
-          this.standing[i] = 0;
-          detachedPieces.add(i);
-          changed = true;
-          if (p.elementId >= 0 && elements[p.elementId].alive) {
-            extraDeadElements.push(p.elementId);
-          }
-          const virtList = this.bodyToVirtualElements.get(i);
-          if (virtList) {
-            for (const vId of virtList) {
-              if (elements[vId].alive) extraDeadElements.push(vId);
-            }
-          }
-        }
-      }
-
-      if (extraDeadElements.length > 0) {
-        this.solver.removeElements(extraDeadElements);
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // 4. Boundary Bond Separation:
-    //    Break ONLY bonds crossing from newly detached dynamic pieces to
-    //    still-standing static pieces! KEEP internal island bonds LIVE!
-    // -----------------------------------------------------------------------
-    for (const pid of detachedPieces) {
-      for (const bondId of bodyToBonds[pid]) {
-        if (this.bondBroken[bondId] === 1) continue;
-        const bd = bonds[bondId];
-        const other = bd.bodyA === pid ? bd.bodyB : bd.bodyA;
-        if (this.standing[other] === 1) {
-          this.breakBond(bondId, brokenBondIds);
-        }
-      }
-    }
+    this.markFrontPieces(blastedPieces);
+    const cascade = this.resolveProgressiveFailure({ brokenBondIds, excludedPieces: blastedPieces, rng });
+    const totalSolveMs = cascade.totalSolveMs;
+    const failedElementsCount = cascade.failedElementsCount;
+    const yieldingElementsCount = cascade.yieldingElementsCount;
 
     // -----------------------------------------------------------------------
     // 5. Build DynamicBodyPatch[] and WakeVolume for all released pieces
@@ -1948,79 +2000,12 @@ export class HeroBuildingSim {
       expandWake(p);
     }
 
-    // 5b. Failed structural members (gentle snap velocity)
-    for (const pid of failedPieces) {
-      if (blastedPieces.has(pid)) continue;
-      const p = pieces[pid];
-      const outDx = p.pos[0] - this.data.center[0];
-      const outDy = p.pos[1] - this.data.center[1];
-      const outLen = Math.hypot(outDx, outDy) || 1;
-      const vel: Vec3 = [(outDx / outLen) * 0.6, (outDy / outLen) * 0.6, -1.0];
-      const angVel: Vec3 = [(rng() - 0.5) * 0.7, (rng() - 0.5) * 0.7, (rng() - 0.5) * 0.5];
-
-      dynamicPatches.push({
-        index: pid,
-        mass: p.dynamicMass,
-        halfExtents: p.halfExtents,
-        shapeId: p.shapeId,
-        vel,
-        angVel,
-        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-      });
-      expandWake(p);
-    }
-
-    // 5c. Detached island & unsupported pieces (coherent rigid-body elastic tipping release velocity)
-    for (const pid of detachedPieces) {
-      if (blastedPieces.has(pid) || failedPieces.has(pid)) continue;
-      const p = pieces[pid];
-      let vx = 0;
-      let vy = 0;
-      let vz = -0.8;
-      let wx = 0;
-      let wy = 0;
-      let wz = 0;
-      let matched = 0;
-      for (const nid of p.nodeIds) {
-        const m = detachedNodeMotion.get(nid);
-        if (m) {
-          const rx = p.pos[0] - m.com[0];
-          const ry = p.pos[1] - m.com[1];
-          const rz = p.pos[2] - m.com[2];
-          // Rigid-body velocity field v = v_com + w x r so internal GPU bonds experience zero initial strain
-          vx += m.vel[0] + (m.angVel[1] * rz - m.angVel[2] * ry);
-          vy += m.vel[1] + (m.angVel[2] * rx - m.angVel[0] * rz);
-          vz += m.vel[2] + (m.angVel[0] * ry - m.angVel[1] * rx);
-          wx += m.angVel[0];
-          wy += m.angVel[1];
-          wz += m.angVel[2];
-          matched++;
-        }
-      }
-      if (matched > 0) {
-        const invM = 1 / matched;
-        vx *= invM;
-        vy *= invM;
-        vz *= invM;
-        wx *= invM;
-        wy *= invM;
-        wz *= invM;
-      }
-
-      dynamicPatches.push({
-        index: pid,
-        mass: p.dynamicMass,
-        halfExtents: p.halfExtents,
-        shapeId: p.shapeId,
-        vel: [vx, vy, vz],
-        angVel: [wx, wy, wz],
-        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-      });
-      expandWake(p);
-    }
+    // 5b/5c. Failed members and detached sections stand for the beat, then go
+    const released = this.cascadePatches(cascade, blastedPieces, rng, 'snap');
+    const held = this.holdForBeat(released.failed, released.detached, released.wake, rng);
 
     const removedCount = blastedPieces.size;
-    const detachedCount = failedPieces.size + detachedPieces.size;
+    const detachedCount = released.failed.length + released.detached.length;
 
     return {
       dynamicPatches,
@@ -2031,6 +2016,7 @@ export class HeroBuildingSim {
       detachedCount,
       stressSolveMs: totalSolveMs,
       wakeVolume: { minX, minY, minZ, maxX, maxY, maxZ },
+      held,
     };
   }
 
@@ -2079,7 +2065,7 @@ export class HeroBuildingSim {
     if (bodyId < 0 || bodyId >= pieces.length) return [];
 
     this.fractured[bodyId] = 1;
-    this.standing[bodyId] = 0;
+    this.unstand(bodyId);
 
     const brokenBondIds: number[] = [];
     for (const bondId of bodyToBonds[bodyId]) {
@@ -2118,6 +2104,10 @@ export class HeroBuildingSim {
     crushBias?: boolean;
     affectedStoreys?: Set<number>;
     minFailStorey?: number;
+    /** Stress waves to run now (2 at a hit; `continueCascade` runs 1 at a time). */
+    maxWaves?: number;
+    /** Fail only members near the damage front (the default); the impact crush loads its own nodes and fails anywhere. */
+    local?: boolean;
   }): {
     failedPieces: Set<number>;
     detachedPieces: Set<number>;
@@ -2126,7 +2116,7 @@ export class HeroBuildingSim {
     yieldingElementsCount: number;
     totalSolveMs: number;
   } {
-    const { pieces, elements, bonds, bodyToBonds, nodes } = this.data;
+    const { pieces, elements, bonds, bodyToBonds } = this.data;
     const {
       brokenBondIds,
       excludedPieces,
@@ -2134,7 +2124,10 @@ export class HeroBuildingSim {
       crushBias,
       affectedStoreys,
       minFailStorey = 0,
+      maxWaves = 2,
+      local = true,
     } = opts;
+    const eligible = (el: StructuralElement): boolean => el.alive && el.storey >= minFailStorey && (!local || this.nearFront(el));
 
     const failedPieces = new Set<number>();
     const detachedPieces = new Set<number>();
@@ -2147,31 +2140,13 @@ export class HeroBuildingSim {
       for (const island of islands) {
         for (const nid of island) allIslandNodes.add(nid);
 
-        const motion = computeCantileverTipVelocity(nodes, dispSnapshot, island, 1.0);
-        const outDx = motion.com[0] - this.data.center[0];
-        const outDy = motion.com[1] - this.data.center[1];
-        const outLen = Math.hypot(outDx, outDy);
-        const tipDirX = outLen > 1.0 ? outDx / outLen : 0;
-        const tipDirY = outLen > 1.0 ? outDy / outLen : 0;
-
-        if (Math.hypot(motion.vel[0], motion.vel[1], motion.vel[2]) < 0.35) {
-          motion.vel = [tipDirX * 0.45, tipDirY * 0.45, Math.min(motion.vel[2], crushBias ? -1.4 : -0.85)];
-        } else {
-          motion.vel = [
-            Math.max(-3.5, Math.min(3.5, motion.vel[0] + tipDirX * 0.25)),
-            Math.max(-3.5, Math.min(3.5, motion.vel[1] + tipDirY * 0.25)),
-            Math.max(-5.0, Math.min(crushBias ? -1.0 : -0.5, motion.vel[2])),
-          ];
-        }
-        if (Math.hypot(motion.angVel[0], motion.angVel[1], motion.angVel[2]) < 0.03 && outLen > 1.5) {
-          motion.angVel = [-tipDirY * 0.08, tipDirX * 0.08, 0];
-        }
-
+        const motion = this.seedIslandMotion(island, crushBias);
         for (const nid of island) {
           detachedNodeMotion.set(nid, motion);
         }
       }
 
+      this.markFrontNodes(allIslandNodes);
       const islandElementsToKill: number[] = [];
       for (const el of elements) {
         if (el.alive && (allIslandNodes.has(el.nodeA) || allIslandNodes.has(el.nodeB))) {
@@ -2193,7 +2168,7 @@ export class HeroBuildingSim {
           }
         }
         if (touchesIsland) {
-          this.standing[i] = 0;
+          this.unstand(i);
           detachedPieces.add(i);
         }
       }
@@ -2205,8 +2180,7 @@ export class HeroBuildingSim {
     let failedElementsCount = 0;
     let yieldingElementsCount = 0;
 
-    const MAX_WAVES = 2;
-    for (let wave = 0; wave < MAX_WAVES; wave++) {
+    for (let wave = 0; wave < maxWaves; wave++) {
       let res: StressSolveResult;
       if (wave === 0 && opts.initialSolveResult) {
         res = opts.initialSolveResult;
@@ -2237,23 +2211,38 @@ export class HeroBuildingSim {
         let alivePhysFailed = 0;
         for (const elId of res.failedElements) {
           const el = elements[elId];
-          if (!el.alive || el.bodyId < 0 || el.storey < minFailStorey) continue;
+          if (el.bodyId < 0 || !eligible(el)) continue;
           alivePhysFailed++;
           const u = res.stresses[elId]?.utilization ?? 1.0;
           if (u > worstPhysUtil) worstPhysUtil = u;
         }
 
-        const physCutoff = alivePhysFailed > 60 ? Math.max(1.0, worstPhysUtil * 0.42) : 1.0;
-        const maxPhysPerWave = alivePhysFailed > 60 ? 48 : alivePhysFailed;
+        // Worst first. A member is often overloaded only by its neighbour that is failing in the
+        // same wave (a column bent by the cantilever it holds); once that neighbour lets go, so does
+        // the load. So a wave fails only the members within WORST_SHARE of the worst and solves again.
+        // Failing every overloaded member at once unzipped a whole 7-storey L from one blasted wing
+        // end, a bay a wave. (The impact crush keeps its own rule: it is calibrated on its loads.)
+        let worstUtil = 1.0;
+        for (const elId of res.failedElements) {
+          const el = elements[elId];
+          if (eligible(el)) worstUtil = Math.max(worstUtil, res.stresses[elId]?.utilization ?? 1.0);
+        }
+        const WORST_SHARE = 0.5;
+        const physCutoff = local
+          ? Math.max(1.0, worstUtil * WORST_SHARE)
+          : alivePhysFailed > 60
+            ? Math.max(1.0, worstPhysUtil * 0.42)
+            : 1.0;
+        const maxPhysPerWave = local ? 48 : alivePhysFailed > 60 ? 48 : alivePhysFailed;
 
         const waveFailBatch: number[] = [];
         let physAdded = 0;
         for (const elId of res.failedElements) {
           const el = elements[elId];
-          if (!el.alive || el.storey < minFailStorey) continue;
+          if (!eligible(el)) continue;
           const u = res.stresses[elId]?.utilization ?? 1.0;
           if (el.bodyId < 0) {
-            waveFailBatch.push(elId);
+            if (!local || u >= physCutoff) waveFailBatch.push(elId);
           } else if (u >= physCutoff && physAdded < maxPhysPerWave) {
             waveFailBatch.push(elId);
             physAdded++;
@@ -2261,7 +2250,7 @@ export class HeroBuildingSim {
         }
         if (waveFailBatch.length === 0) {
           for (const elId of res.failedElements) {
-            if (elements[elId].alive && elements[elId].storey >= minFailStorey) {
+            if (eligible(elements[elId])) {
               waveFailBatch.push(elId);
               if (waveFailBatch.length >= 16) break;
             }
@@ -2278,6 +2267,7 @@ export class HeroBuildingSim {
 
         for (const elId of waveFailBatch) {
           const el = elements[elId];
+          this.markFrontNodes([el.nodeA, el.nodeB]);
           if (affectedStoreys && el.bodyId >= 0) {
             affectedStoreys.add(el.storey);
           }
@@ -2285,7 +2275,7 @@ export class HeroBuildingSim {
             this.breakBond(bondId, brokenBondIds);
           }
           if (el.bodyId >= 0 && this.standing[el.bodyId] === 1) {
-            this.standing[el.bodyId] = 0;
+            this.unstand(el.bodyId);
             failedPieces.add(el.bodyId);
             for (const bondId of bodyToBonds[el.bodyId]) {
               this.breakBond(bondId, brokenBondIds);
@@ -2351,7 +2341,7 @@ export class HeroBuildingSim {
           }
         }
         if (!supported) {
-          this.standing[i] = 0;
+          this.unstand(i);
           detachedPieces.add(i);
           changed = true;
           if (p.elementId >= 0 && elements[p.elementId].alive) {
@@ -2419,7 +2409,7 @@ export class HeroBuildingSim {
     const rng = createRng(4099 + this.blastCounter * 7919 + bodyId * 131);
     const brokenBondIds: number[] = [];
 
-    this.standing[bodyId] = 0;
+    this.unstand(bodyId);
     for (const bondId of bodyToBonds[bodyId]) {
       this.breakBond(bondId, brokenBondIds);
     }
@@ -2438,6 +2428,7 @@ export class HeroBuildingSim {
     }
 
     const severedSet = new Set<number>([bodyId]);
+    this.markFrontPieces(severedSet);
     const cascade = this.resolveProgressiveFailure({
       brokenBondIds,
       excludedPieces: severedSet,
@@ -2452,14 +2443,6 @@ export class HeroBuildingSim {
     let maxY = pHit.pos[1] + pHit.halfExtents[1] + 2.0;
     let maxZ = pHit.pos[2] + pHit.halfExtents[2] + 2.0;
 
-    const expandWake = (p: HeroPieceMeta): void => {
-      minX = Math.min(minX, p.pos[0] - p.halfExtents[0] - 2.0);
-      minY = Math.min(minY, p.pos[1] - p.halfExtents[1] - 2.0);
-      minZ = Math.min(minZ, Math.max(0, p.pos[2] - p.halfExtents[2] - 2.0));
-      maxX = Math.max(maxX, p.pos[0] + p.halfExtents[0] + 2.0);
-      maxY = Math.max(maxY, p.pos[1] + p.halfExtents[1] + 2.0);
-      maxZ = Math.max(maxZ, p.pos[2] + p.halfExtents[2] + 2.0);
-    };
 
     // Severed piece kick along beam pushDir + lever-arm spin around hitPoint
     const unitPush = normalize3(pushDir);
@@ -2481,71 +2464,9 @@ export class HeroBuildingSim {
       flags: pHit.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
     });
 
-    // Failed structural members
-    for (const pid of cascade.failedPieces) {
-      if (severedSet.has(pid)) continue;
-      const p = pieces[pid];
-      const outDx = p.pos[0] - this.data.center[0];
-      const outDy = p.pos[1] - this.data.center[1];
-      const outLen = Math.hypot(outDx, outDy) || 1;
-      dynamicPatches.push({
-        index: pid,
-        mass: p.dynamicMass,
-        halfExtents: p.halfExtents,
-        shapeId: p.shapeId,
-        vel: [(outDx / outLen) * 0.7, (outDy / outLen) * 0.7, -1.1],
-        angVel: [(rng() - 0.5) * 0.7, (rng() - 0.5) * 0.7, (rng() - 0.5) * 0.5],
-        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-      });
-      expandWake(p);
-    }
-
-    // Detached island pieces (coherent cantilever release velocity)
-    for (const pid of cascade.detachedPieces) {
-      if (severedSet.has(pid) || cascade.failedPieces.has(pid)) continue;
-      const p = pieces[pid];
-      let vx = 0;
-      let vy = 0;
-      let vz = -0.8;
-      let wx = 0;
-      let wy = 0;
-      let wz = 0;
-      let matched = 0;
-      for (const nid of p.nodeIds) {
-        const m = cascade.detachedNodeMotion.get(nid);
-        if (m) {
-          const rx = p.pos[0] - m.com[0];
-          const ry = p.pos[1] - m.com[1];
-          const rz = p.pos[2] - m.com[2];
-          vx += m.vel[0] + (m.angVel[1] * rz - m.angVel[2] * ry);
-          vy += m.vel[1] + (m.angVel[2] * rx - m.angVel[0] * rz);
-          vz += m.vel[2] + (m.angVel[0] * ry - m.angVel[1] * rx);
-          wx += m.angVel[0];
-          wy += m.angVel[1];
-          wz += m.angVel[2];
-          matched++;
-        }
-      }
-      if (matched > 0) {
-        const invM = 1 / matched;
-        vx *= invM;
-        vy *= invM;
-        vz *= invM;
-        wx *= invM;
-        wy *= invM;
-        wz *= invM;
-      }
-      dynamicPatches.push({
-        index: pid,
-        mass: p.dynamicMass,
-        halfExtents: p.halfExtents,
-        shapeId: p.shapeId,
-        vel: [vx, vy, vz],
-        angVel: [wx, wy, wz],
-        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-      });
-      expandWake(p);
-    }
+    // Failed members and detached sections stand for the beat, then go
+    const released = this.cascadePatches(cascade, severedSet, rng, 'snap');
+    const held = this.holdForBeat(released.failed, released.detached, released.wake, rng);
 
     return {
       dynamicPatches,
@@ -2553,9 +2474,10 @@ export class HeroBuildingSim {
       removedCount: 1,
       failedElementsCount: cascade.failedElementsCount,
       yieldingElementsCount: cascade.yieldingElementsCount,
-      detachedCount: cascade.failedPieces.size + cascade.detachedPieces.size,
+      detachedCount: released.failed.length + released.detached.length,
       stressSolveMs: cascade.totalSolveMs,
       wakeVolume: { minX, minY, minZ, maxX, maxY, maxZ },
+      held,
     };
   }
 
@@ -2572,7 +2494,7 @@ export class HeroBuildingSim {
       return { damage: null, crushedStoreys: [] };
     }
 
-    const { nodes, pieces, elements, storeys, center } = this.data;
+    const { nodes, elements, storeys, center } = this.data;
     const grounded = this.computeGroundedNodes();
     const extraNodalLoads = new Map<number, Vec3>();
 
@@ -2737,6 +2659,7 @@ export class HeroBuildingSim {
       crushBias: true,
       affectedStoreys,
       minFailStorey,
+      local: false,
     });
 
     if (cascade.failedPieces.size === 0 && cascade.detachedPieces.size === 0) {
@@ -2746,97 +2669,9 @@ export class HeroBuildingSim {
     // Also record any storey where standing structural elements dropped to 0 or failed directly
     const crushedStoreys = Array.from(affectedStoreys).sort((a, b) => a - b);
 
-    const dynamicPatches: DynamicBodyPatch[] = [];
-    let minX = Infinity;
-    let minY = Infinity;
-    let minZ = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let maxZ = -Infinity;
-
-    const expandWake = (p: HeroPieceMeta): void => {
-      minX = Math.min(minX, p.pos[0] - p.halfExtents[0] - 2.0);
-      minY = Math.min(minY, p.pos[1] - p.halfExtents[1] - 2.0);
-      minZ = Math.min(minZ, Math.max(0, p.pos[2] - p.halfExtents[2] - 2.0));
-      maxX = Math.max(maxX, p.pos[0] + p.halfExtents[0] + 2.0);
-      maxY = Math.max(maxY, p.pos[1] + p.halfExtents[1] + 2.0);
-      maxZ = Math.max(maxZ, p.pos[2] + p.halfExtents[2] + 2.0);
-    };
-
-    // Crushed structural members buckle outward & downward
-    for (const pid of cascade.failedPieces) {
-      const p = pieces[pid];
-      const outDx = p.pos[0] - center[0];
-      const outDy = p.pos[1] - center[1];
-      const outLen = Math.hypot(outDx, outDy) || 1;
-      const outSpeed = 1.8 + rng() * 1.8;
-      dynamicPatches.push({
-        index: pid,
-        mass: p.dynamicMass,
-        halfExtents: p.halfExtents,
-        shapeId: p.shapeId,
-        vel: [(outDx / outLen) * outSpeed, (outDy / outLen) * outSpeed, -2.4 - rng() * 1.4],
-        angVel: [(rng() - 0.5) * 1.5, (rng() - 0.5) * 1.5, (rng() - 0.5) * 0.9],
-        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-      });
-      expandWake(p);
-    }
-
-    // Detached pieces above/attached to crushed storeys
-    for (const pid of cascade.detachedPieces) {
-      if (cascade.failedPieces.has(pid)) continue;
-      const p = pieces[pid];
-      let vx = 0;
-      let vy = 0;
-      let vz = -1.6;
-      let wx = 0;
-      let wy = 0;
-      let wz = 0;
-      let matched = 0;
-      for (const nid of p.nodeIds) {
-        const m = cascade.detachedNodeMotion.get(nid);
-        if (m) {
-          const rx = p.pos[0] - m.com[0];
-          const ry = p.pos[1] - m.com[1];
-          const rz = p.pos[2] - m.com[2];
-          vx += m.vel[0] + (m.angVel[1] * rz - m.angVel[2] * ry);
-          vy += m.vel[1] + (m.angVel[2] * rx - m.angVel[0] * rz);
-          vz += m.vel[2] + (m.angVel[0] * ry - m.angVel[1] * rx);
-          wx += m.angVel[0];
-          wy += m.angVel[1];
-          wz += m.angVel[2];
-          matched++;
-        }
-      }
-      if (matched > 0) {
-        const invM = 1 / matched;
-        vx *= invM;
-        vy *= invM;
-        vz *= invM;
-        wx *= invM;
-        wy *= invM;
-        wz *= invM;
-      }
-      dynamicPatches.push({
-        index: pid,
-        mass: p.dynamicMass,
-        halfExtents: p.halfExtents,
-        shapeId: p.shapeId,
-        vel: [vx, vy, vz],
-        angVel: [wx, wy, wz],
-        flags: p.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-      });
-      expandWake(p);
-    }
-
-    if (!Number.isFinite(minX)) {
-      minX = center[0] - 10;
-      minY = center[1] - 10;
-      minZ = 0;
-      maxX = center[0] + 10;
-      maxY = center[1] + 10;
-      maxZ = 20;
-    }
+    const released = this.cascadePatches(cascade, new Set<number>(), rng, 'crush');
+    const dynamicPatches = [...released.failed, ...released.detached];
+    this.markFrontPieces(cascade.failedPieces);
 
     return {
       damage: {
@@ -2847,7 +2682,7 @@ export class HeroBuildingSim {
         yieldingElementsCount: cascade.yieldingElementsCount,
         detachedCount: dynamicPatches.length,
         stressSolveMs: cascade.totalSolveMs,
-        wakeVolume: { minX, minY, minZ, maxX, maxY, maxZ },
+        wakeVolume: released.wake,
       },
       crushedStoreys,
     };
