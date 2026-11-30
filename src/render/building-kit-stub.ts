@@ -275,6 +275,24 @@ export function buildStubKit(): Record<KitMeshName, KitGeometryData> {
     s.box([-hx, -0.04, -hz], [-hx + 0.03, 0.04, hz], 'aluminium', 0, () => [0.9, 0.3, 0]);
     s.box([hx - 0.03, -0.04, -hz], [hx, 0.04, hz], 'aluminium', 0, () => [0.9, 0.3, 0]);
   });
+  make('facade_pilaster_inner', (s) => {
+    const [hx, hy, hz] = KIT_NODES.facade_pilaster_inner.nominal;
+    const shade = panelColor([hx, hy, hz]);
+    // The L behind the two walls' faces (y and x = -0.09), open to -X -Y: each leg's face 90 mm back,
+    // and a 25 mm lip continuing each wall's face where its panel end meets the post.
+    s.box([-hx, 0, -hz], [hx, hy, hz], 'precast', 0, shade);
+    s.box([0, -hy, -hz], [hx, 0, hz], 'precast', 0, shade);
+    s.box([-hx, -0.09, -hz], [-0.135, 0, hz], 'precast', 0.01, shade);
+    s.box([-0.09, -hy, -hz], [0, -0.135, hz], 'precast', 0.01, shade);
+  });
+  make('roof_upstand', (s) => {
+    const [hx, hy, hz] = KIT_NODES.roof_upstand.nominal;
+    // A precast kerb on the lower roof, a lead-grey flashing over its top lapping up the wall.
+    s.box([-hx + 0.01, -0.12, -hz], [hx - 0.01, hy, 0.114], 'precast', 0.012, panelColor([hx, hy, hz]));
+    s.box([-hx, -0.126, 0.114], [hx, -0.057, 0.118], 'steel', 0, () => [1, 0.2, 0.3]);
+    s.box([-hx, -0.061, 0.118], [hx, -0.057, hz], 'steel', 0, () => [0.9, 0, 0.3]);
+    s.box([-hx, -0.126, 0.04], [hx, -0.122, 0.114], 'steel', 0, () => [1, 0.2, 0.3]);
+  });
   make('window_pier', (s) => {
     // In the sill's frame (metres): precast piers standing on the sill's top (z 0.47) up to the head
     // band's foot, in the strips punchedPierSpans names, reaching the sill's end as drawn while it

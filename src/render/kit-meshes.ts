@@ -61,12 +61,21 @@ import {
 import { fragmentNodeName, type LoadedKit } from './building-kit-glb.ts';
 import { kitFragmentShape, type KitHullLibrary } from '../destruction/kit-fragments.ts';
 import { skyColor } from './golden-hour.ts';
-import { AO_PREPASS_SKIP } from './post-pipeline.ts';
+import { AO_PREPASS_SKIP, SCREEN_AO_MASK } from './post-pipeline.ts';
 import { boxProject, precastToneNode, toneGrey, toneKeepHue, triplanar, type ScannedTextures } from './scanned-textures.ts';
 import { rotateByQuat, stencilInkNode, type N } from './tsl-helpers.ts';
 
 /** district-v2.ts BRICK_TONE_START: rc-concrete buildings with a tone from 3 up have punched windows. */
 const PUNCHED_TONE_START = 3;
+
+/**
+ * building-kit.ts detailDrawn as a shader node: the body's detailed mesh draws it while it is
+ * listed, intact and within `cut` of the eye; its coarse drawing (box or planar cell) otherwise.
+ * The kit meshes, the box pass (world-v2-render.ts) and both fragment drawings all test this.
+ */
+export function detailDrawnNode(listed: N, intact: N, distance: N, cut: number): N {
+  return listed.and(intact).and(distance.lessThanEqual(cut));
+}
 
 /** One building, as world-v2.ts's DistrictV2Data describes it. */
 export interface KitBuildingSource {
@@ -88,6 +97,8 @@ interface KitList {
   quarters: Uint8Array;
   /** Metres added to each end of the long axis while standing (building-kit.ts KitAssignment.extend). */
   extends: Float32Array;
+  /** Per body, the instance's fourth value: the window piers' shift to their bay's centre (KitAssignment.pierShift). */
+  shifts: Float32Array;
   /** Drawn only within KIT_DRESSING_DISTANCE: the ceilings and desks indoors. */
   dressing: boolean;
   /** Drawn only while its piece stands: the dressing, and the window piers on their sills. */
@@ -149,13 +160,14 @@ export class KitMeshes {
     this.clear();
     this.towers = [...glassTowers].sort((a, b) => a - b);
     const { maxBodies } = this.opts;
-    const per = new Map<KitMeshName, { bodies: number[]; quarters: number[]; extends: number[] }>();
-    const push = (name: KitMeshName, body: number, quarter: number, extend = 0) => {
+    const per = new Map<KitMeshName, { bodies: number[]; quarters: number[]; extends: number[]; shifts: number[] }>();
+    const push = (name: KitMeshName, body: number, quarter: number, extend = 0, shift = 0) => {
       let e = per.get(name);
-      if (!e) per.set(name, (e = { bodies: [], quarters: [], extends: [] }));
+      if (!e) per.set(name, (e = { bodies: [], quarters: [], extends: [], shifts: [] }));
       e.bodies.push(body);
       e.quarters.push(quarter);
       e.extends.push(extend);
+      e.shifts.push(shift);
     };
     this.rest = new Float32Array(maxBodies * 3);
     for (let i = 0; i < rest.length && i < maxBodies; i++) this.rest.set(rest[i].pos, i * 3);
@@ -179,7 +191,9 @@ export class KitMeshes {
         push(a.node, body, a.quarter, a.extend);
         if (a.ceiling) push('slab_ceiling', body, 0);
         if (a.desks) push('desk_cluster', body, body & 3);
-        if (a.piers) push(WINDOW_PIER, body, a.quarter);
+        // (the piers reach the sill's ends as drawn, so they take its extend; the upstand rides on the sill)
+        if (a.piers) push(WINDOW_PIER, body, a.quarter, a.extend, a.pierShift);
+        if (a.upstand) push('roof_upstand', body, a.quarter, a.extend);
       }
     }
     this.glassTowerAttr.needsUpdate = true;
@@ -215,7 +229,7 @@ export class KitMeshes {
       mesh.receiveShadow = true;
       this.opts.scene.add(mesh);
       this.lists.push({
-        name, bodies: Int32Array.from(e.bodies), quarters: Uint8Array.from(e.quarters), extends: Float32Array.from(e.extends),
+        name, bodies: Int32Array.from(e.bodies), quarters: Uint8Array.from(e.quarters), extends: Float32Array.from(e.extends), shifts: Float32Array.from(e.shifts),
         dressing, standingOnly, geometry, mesh, inst, inkA: listInkA, inkB: listInkB,
       });
     }
@@ -256,11 +270,13 @@ export class KitMeshes {
         inst[k * 4] = b;
         inst[k * 4 + 1] = l.quarters[i];
         inst[k * 4 + 2] = l.extends[i];
+        inst[k * 4 + 3] = l.shifts[i];
         for (let c = 0; c < 4; c++) {
           la[k * 4 + c] = inkA[b * 4 + c];
           lb[k * 4 + c] = inkB[b * 4 + c];
         }
-        if (!l.standingOnly) listed[b] = 1;
+        // (a part riding on another piece's body leaves the box decision to that piece's own list)
+        if (!l.standingOnly && !KIT_NODES[l.name].ride) listed[b] = 1;
       });
       l.geometry.instanceCount = near.length;
       for (const a of [l.inst, l.inkA, l.inkB]) {
@@ -334,9 +350,11 @@ export class KitMeshes {
     const extend: N = select(standing, inst.z, float(0));
     const longIsX: N = abs(quarter.sub(1)).greaterThan(0.5).and(abs(quarter.sub(3)).greaterThan(0.5));
     const h: N = halfAndShape.xyz.add(select(longIsX, vec3(extend, 0, 0), vec3(0, extend, 0)));
-    const hidden: N = bitAnd(flagsU, uint(BodyFlag.Parked | BodyFlag.Kinematic | BodyFlag.FracturedChunk)).notEqual(uint(0));
+    const hidden: N = bitAnd(flagsU, uint(BodyFlag.Parked | BodyFlag.Kinematic)).notEqual(uint(0));
+    const intact: N = bitAnd(flagsU, uint(BodyFlag.FracturedChunk)).equal(uint(0));
+    // (an instance is in the list, so listed; the box pass reads the same list's flag per body)
     let show: N = shapeU.equal(uint(SHAPE_OBB)).and(h.x.greaterThan(1e-5)).and(hidden.not())
-      .and(length(pos.sub(this.uEye)).lessThanEqual(dressing ? KIT_DRESSING_DISTANCE : this.kitDistance));
+      .and(detailDrawnNode(float(1).greaterThan(0), intact, length(pos.sub(this.uEye)), dressing ? KIT_DRESSING_DISTANCE : this.kitDistance));
     if (standingOnly) show = show.and(standing);
 
     const [n0, n1, n2] = spec.nominal;
@@ -349,21 +367,36 @@ export class KitMeshes {
       return select(q1, vec3(v.y.negate(), v.x, v.z), select(q2, vec3(v.x.negate(), v.y.negate(), v.z), select(q3, vec3(v.y, v.x.negate(), v.z), v)));
     };
     const g: N = positionGeometry;
-    const unit: N = vec3(scaleXY ? g.x.div(n0) : g.x, scaleXY ? g.y.div(n1) : g.y, scaleZ ? g.z.div(n2) : g.z);
-    const turned: N = turn(unit);
-    let local: N = vec3(scaleXY ? turned.x.mul(h.x) : turned.x, scaleXY ? turned.y.mul(h.y) : turned.y, scaleZ ? turned.z.mul(h.z) : turned.z);
-    // (desks sit on the slab's top face)
-    if (name === 'desk_cluster') local = local.add(vec3(0, 0, h.z));
-    const worldPos: N = rotateByQuat(quat, local).add(pos);
-    // Normals take the inverse of the stretch: times the nominal, turned, divided by the live half extents.
     const ng: N = normalGeometry;
-    const nUnit: N = vec3(scaleXY ? ng.x.mul(n0) : ng.x, scaleXY ? ng.y.mul(n1) : ng.y, scaleZ ? ng.z.mul(n2) : ng.z);
-    const nTurned: N = turn(nUnit);
-    const nLocal: N = normalize(vec3(
-      scaleXY ? nTurned.x.div(max(h.x, 1e-4)) : nTurned.x,
-      scaleXY ? nTurned.y.div(max(h.y, 1e-4)) : nTurned.y,
-      scaleZ ? nTurned.z.div(max(h.z, 1e-4)) : nTurned.z,
-    ));
+    let local: N;
+    let nLocal: N;
+    // (the piece's long half length as drawn, read in the kit frame: on odd turns it is the piece's Y)
+    const longHalf: N = select(longIsX, h.x, h.y);
+    if (spec.ride) {
+      // A part riding on its piece (building-kit.ts kitToPiece): X stretched to the piece's drawn
+      // length, Y and Z in metres, moved by the offset, then turned.
+      const [o0, o1, o2] = spec.ride.offset;
+      const k: N = longHalf.div(n0);
+      local = turn(vec3(g.x.mul(k).add(o0), g.y.add(o1), g.z.add(o2)));
+      nLocal = normalize(turn(vec3(ng.x.div(max(k, 1e-4)), ng.y, ng.z)));
+    } else {
+      // The window piers are drawn about their bay's centre (aKitInst.w), clipped to the sill as drawn.
+      const gx: N = name === WINDOW_PIER ? clamp(g.x.add(inst.w), longHalf.negate(), longHalf) : g.x;
+      const unit: N = vec3(scaleXY ? gx.div(n0) : gx, scaleXY ? g.y.div(n1) : g.y, scaleZ ? g.z.div(n2) : g.z);
+      const turned: N = turn(unit);
+      local = vec3(scaleXY ? turned.x.mul(h.x) : turned.x, scaleXY ? turned.y.mul(h.y) : turned.y, scaleZ ? turned.z.mul(h.z) : turned.z);
+      // (desks sit on the slab's top face)
+      if (name === 'desk_cluster') local = local.add(vec3(0, 0, h.z));
+      // Normals take the inverse of the stretch: times the nominal, turned, divided by the live half extents.
+      const nUnit: N = vec3(scaleXY ? ng.x.mul(n0) : ng.x, scaleXY ? ng.y.mul(n1) : ng.y, scaleZ ? ng.z.mul(n2) : ng.z);
+      const nTurned: N = turn(nUnit);
+      nLocal = normalize(vec3(
+        scaleXY ? nTurned.x.div(max(h.x, 1e-4)) : nTurned.x,
+        scaleXY ? nTurned.y.div(max(h.y, 1e-4)) : nTurned.y,
+        scaleZ ? nTurned.z.div(max(h.z, 1e-4)) : nTurned.z,
+      ));
+    }
+    const worldPos: N = rotateByQuat(quat, local).add(pos);
 
     const material = new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(show, worldPos, vec3(0, 0, -5000));
@@ -466,8 +499,9 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
     metal = select(is('rebar'), float(0.3), metal);
   }
 
-  // The baked vertex colours: occlusion, chipped edges a touch paler, grime washed down from sills.
-  col = col.mul(mix(float(1), vCol.x, 0.85));
+  // The baked vertex colours: chipped edges a touch paler, grime washed down from sills. The baked
+  // occlusion (R) goes on the ambient and indirect light only (material.aoNode, below), never the sun.
+  const bakedAo: N = mix(float(1), vCol.x, 0.85);
   col = mix(col, col.mul(1.18).add(0.03), vCol.y.mul(0.5));
   // Water staining: the baked grime mask (B) gates a vertical streak noise run in the piece's own
   // frame (narrow across, long down the face), over a broad mottle across whole panels (kit author's note).
@@ -492,8 +526,12 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
   const nWorld: N = normalize(rotateByQuat(vQuat, normalize(vN.add(bump))));
   // Spandrel glass: opaque back-painted glass, dark, reflecting the sky as the windows do.
   let glassEmissive: N = vec3(0, 0, 0);
+  let ao: N = bakedAo;
   if (!frag) {
     const spandrel: N = is('spandrel_glass');
+    // (no occlusion on glass: neither the baked one nor the screen-space one, post-pipeline.ts SCREEN_AO_MASK)
+    ao = select(spandrel, float(1), bakedAo);
+    (material.userData as Record<string, unknown>)[SCREEN_AO_MASK] = select(spandrel, float(0), float(1));
     const eye: N = normalize(cameraPosition.sub(positionWorld));
     const ndv: N = clamp(dot(nWorld, eye), 0, 1);
     const fres: N = float(0.04).add(float(0.96).mul(pow(float(1).sub(ndv), 5)));
@@ -509,6 +547,7 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
   const glow: N = mix(mix(vec3(0.55, 0.02, 0.0), vec3(2.8, 0.48, 0.03), smoothstep(0.02, 0.48, heat)), vec3(4.8, 1.85, 0.2), smoothstep(0.48, 0.84, heat));
 
   material.colorNode = col;
+  material.aoNode = ao;
   material.roughnessNode = rough;
   material.metalnessNode = metal;
   material.emissiveNode = glow.mul(smoothstep(0.02, 0.08, heat))
@@ -550,7 +589,12 @@ interface FragmentList {
   /** Per instance, 12 floats: body, parent, quarter, shape, ink A (4), ink B (4); and its spawn place. */
   rows: number[];
   at: number[];
+  /** Per instance: its slot in the far drawing, whose quarter carries +4 while the near list holds it. */
+  farSlot: number[];
 }
+
+/** A far row's quarter value: the fragment's quarter turn, plus 4 while its near list holds it (detailDrawn's `listed`). */
+export const FRAGMENT_LISTED_FLAG = 4;
 
 /**
  * A fragment's planar physics cell as a kit-frame mesh: the far drawing of every fragment, and the
@@ -655,13 +699,14 @@ export class KitFragmentMeshes {
     const eye = this.listedAt;
     const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
     const touched = new Map<FragmentDraw, number>();
-    const push = (d: FragmentDraw, row: ArrayLike<number>, far: boolean) => {
+    const push = (d: FragmentDraw, row: ArrayLike<number>, far: boolean, listed = false): number => {
       if (d.count >= d.a.count) this.grow(d);
       const i = d.count++;
       if (!touched.has(d)) touched.set(d, i);
-      (d.a.array as Float32Array).set([row[0], far ? -row[1] - 1 : row[1], row[2], row[3]], i * 4);
+      (d.a.array as Float32Array).set([row[0], far ? -row[1] - 1 : row[1], row[2] + (listed ? FRAGMENT_LISTED_FLAG : 0), row[3]], i * 4);
       (d.inkA.array as Float32Array).set([row[4], row[5], row[6], row[7]], i * 4);
       (d.inkB.array as Float32Array).set([row[8], row[9], row[10], row[11]], i * 4);
+      return i;
     };
     for (const f of frags) {
       const shape = kitFragmentShape(this.source.lib, f.shapeId);
@@ -676,9 +721,10 @@ export class KitFragmentMeshes {
       }
       l.rows.push(...row);
       l.at.push(f.pos[0], f.pos[1], f.pos[2]);
-      push(l.far, row, true);
       const dx = f.pos[0] - eye.x, dy = f.pos[1] - eye.y, dz = f.pos[2] - eye.z;
-      if (dx * dx + dy * dy + dz * dz <= reach2) push(l.near, row, false);
+      const listed = dx * dx + dy * dy + dz * dz <= reach2;
+      l.farSlot.push(push(l.far, row, true, listed));
+      if (listed) push(l.near, row, false);
       this.total++;
     }
     for (const [d, from] of touched) this.upload(d, from);
@@ -698,9 +744,13 @@ export class KitFragmentMeshes {
       if (l.at.length === 0 && d.count <= 1) continue;
       d.count = 1;
       const n = l.at.length / 3;
+      const farA = l.far.a.array as Float32Array;
       for (let i = 0; i < n; i++) {
         const dx = l.at[i * 3] - eye.x, dy = l.at[i * 3 + 1] - eye.y, dz = l.at[i * 3 + 2] - eye.z;
-        if (dx * dx + dy * dy + dz * dz > reach2) continue;
+        const listed = dx * dx + dy * dy + dz * dz <= reach2;
+        // (the far drawing learns the near list's choice, so the two test one predicate)
+        farA[l.farSlot[i] * 4 + 2] = l.rows[i * 12 + 2] + (listed ? FRAGMENT_LISTED_FLAG : 0);
+        if (!listed) continue;
         if (d.count >= d.a.count) this.grow(d);
         const k = d.count++;
         const r = i * 12;
@@ -709,6 +759,7 @@ export class KitFragmentMeshes {
         (d.inkB.array as Float32Array).set(l.rows.slice(r + 8, r + 12), k * 4);
       }
       this.upload(d, 0);
+      if (n > 0) this.upload(l.far, 0);
     }
   }
 
@@ -717,6 +768,7 @@ export class KitFragmentMeshes {
     for (const l of this.lists.values()) {
       l.rows.length = 0;
       l.at.length = 0;
+      l.farSlot.length = 0;
       for (const d of [l.far, l.near]) {
         d.count = 1;
         d.geometry.instanceCount = 1;
@@ -813,7 +865,7 @@ export class KitFragmentMeshes {
     const key = shape.node + '/' + shape.fragment;
     let l = this.lists.get(key);
     if (l) return l;
-    l = { far: this.draw(shapeId, false), near: this.draw(shapeId, true), rows: [], at: [] };
+    l = { far: this.draw(shapeId, false), near: this.draw(shapeId, true), rows: [], at: [], farSlot: [] };
     this.lists.set(key, l);
     return l;
   }
@@ -850,7 +902,9 @@ export class KitFragmentMeshes {
     const com: N = (uniformArray(coms, 'vec4').element(shapeIndex) as N).xyz;
     const half: N = (uniformArray(halves, 'vec4').element(shapeIndex) as N).xyz;
     const bodyId: N = uint(fa.x);
-    const quarter: N = fa.z;
+    // (a far row's quarter carries FRAGMENT_LISTED_FLAG while the near list holds its body)
+    const nearListed: N = fa.z.greaterThan(FRAGMENT_LISTED_FLAG - 0.5);
+    const quarter: N = select(nearListed, fa.z.sub(FRAGMENT_LISTED_FLAG), fa.z);
     const at = bodyId.mul(BODY_VEC4_COUNT);
     const pos: N = bodyNode.element(at).xyz;
     const quat: N = bodyNode.element(at.add(1));
@@ -860,10 +914,11 @@ export class KitFragmentMeshes {
     const hidden: N = bitAnd(flagsU, uint(BodyFlag.Parked | BodyFlag.Kinematic)).notEqual(uint(0));
     // (a stale entry, a body id reused after a reset the list missed, is not drawn)
     const shapeU: N = floatBitsToUint(halfAndShape.w);
-    const near: N = length(pos.sub(this.uEye)).lessThanEqual(FRAGMENT_DETAIL_DISTANCE);
     const far: N = fa.y.lessThan(-0.5);
+    // detailDrawn: a near row is listed by being in the near list; a far row reads its flag
+    const detailed: N = detailDrawnNode(select(far, nearListed, float(1).greaterThan(0)), float(1).greaterThan(0), length(pos.sub(this.uEye)), FRAGMENT_DETAIL_DISTANCE);
     const parent: N = select(far, fa.y.negate().sub(1), fa.y);
-    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not()).and(select(far, near.not(), near));
+    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not()).and(select(far, detailed.not(), detailed));
     const turn = (v: N): N => {
       const q1: N = abs(quarter.sub(1)).lessThan(0.5);
       const q2: N = abs(quarter.sub(2)).lessThan(0.5);

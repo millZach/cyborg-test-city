@@ -31,6 +31,8 @@ export const FRAGMENT_NODES = [
   'column',
   'slab',
   'core_wall',
+  // (added after the first seven, so their hull shape ids stay as they were)
+  'facade_pilaster_inner',
 ] as const;
 export type FragmentNode = (typeof FRAGMENT_NODES)[number];
 
@@ -103,6 +105,16 @@ export const FRAGMENT_LAYOUTS: Record<FragmentNode, FragmentLayout> = {
       cut([-0.4, 0.05, 1], [0, 0, 0.55],
         leaf,
         cut([1, 0, 0.3], [0.95, 0, 0]))),
+  },
+  // Inside-corner pilaster, the L-section of the outer one's box (open quadrant to -X -Y): each end
+  // spalls off, and the bottom and top wedges split along the corner diagonal, a leg to each side.
+  facade_pilaster_inner: {
+    node: 'facade_pilaster_inner',
+    nominal: [0.16, 0.16, 1.78],
+    tree: cut([0.2, -0.25, 1], [0, 0, 1.22],
+      cut([-0.25, 0.2, 1], [0, 0, -1.25],
+        cut([1, -1, 0.1], [0.02, 0, -1.5])),
+      cut([1, -1.1, 0.12], [0, 0.02, 1.5])),
   },
 };
 
