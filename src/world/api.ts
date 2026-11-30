@@ -173,8 +173,10 @@ export interface World {
 
   /**
    * A pressure wave along the line `from` to `to`, moving at `speed` m/s (a supersonic pass):
-   * glass only. Each pane within `radius` of the line breaks when the wave reaches it: the time
-   * the source takes to come level with it, plus the time sound takes to cross to it.
+   * glass only. Each pane within `radius` of the line is struck when the wave reaches it: the time
+   * the source takes to come level with it, plus the time sound takes to cross to it. Panes within
+   * half the radius break out, those within about four fifths are punched through, and the
+   * furthest crack.
    */
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
 
@@ -198,8 +200,8 @@ export interface World {
    * sphere of `radius`: rubble in the air that it touches is knocked aside, and a falling block
    * it is inside loses the pieces it touches, which go on as loose rubble. A whole piece hit at
    * 30 m/s or more breaks. What stands, rubble at rest and glass are not touched: `sweep` sees
-   * those. Loose pieces are taken to be where the solver last reported them (a twentieth of a
-   * second ago or so), moved on as they were then moving; one call shoves 24 pieces at most, and
+   * those. Loose pieces are taken to be where the solver last reported them (up to a fifth of a
+   * second ago), moved on as they were then moving; one call shoves 24 pieces at most, and
    * a piece once shoved is left alone for a fifth of a second. Nothing loose and nothing falling:
    * it costs nothing.
    */

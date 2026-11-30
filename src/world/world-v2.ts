@@ -34,10 +34,21 @@ import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
 import { FLUID_GRID_WORKGROUP, GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
 import { buildCraterGravel, DeformableHeightfield } from '../physics/heightfield.ts';
 import {
+  B_FLAGS,
+  B_HALF_X,
+  B_HALF_Y,
+  B_HALF_Z,
   B_INV_MASS,
   B_POS_X,
   B_POS_Y,
   B_POS_Z,
+  B_QUAT_W,
+  B_QUAT_X,
+  B_QUAT_Y,
+  B_QUAT_Z,
+  B_SHAPE_ID,
+  B_VEL_X,
+  B_VEL_Y,
   B_VEL_Z,
   BODY_STRIDE_FLOATS,
   BOND_STRIDE_FLOATS,
@@ -78,6 +89,7 @@ import type {
   WorldStats,
 } from './api.ts';
 import { segmentDistance } from './math.ts';
+import { knock, SHOVE, touch } from './shove.ts';
 import type { District, MaterialName, Vec3 } from './types.ts';
 
 const MAX_BODIES = DISTRICT_V2_MAX_BODIES;
@@ -102,6 +114,8 @@ type GlassCause = WorldEvents['glassBroken']['cause'];
 
 interface QueuedPressurePane {
   t: number;
+  /** What sent it: a pressure wave, or a ground shock's ring. */
+  cause: GlassCause;
   buildingId: number;
   localPaneIdx: number;
   globalPaneId: number;
@@ -114,6 +128,49 @@ interface QueuedPressurePane {
 interface ActiveCarWave {
   center: Vec3;
   ttl: number;
+}
+
+/**
+ * The loose bodies as the last readback had them, for `shove`: where each was, how it was moving,
+ * and when (world time), so a call can move it on to now.
+ */
+interface LooseMirror {
+  count: number;
+  ids: Int32Array;
+  pos: Float32Array;
+  vel: Float32Array;
+  quat: Float32Array;
+  half: Float32Array;
+  mass: Float32Array;
+  shape: Uint32Array;
+  t: Float64Array;
+}
+
+const NO_LOOSE: LooseMirror = {
+  count: 0, ids: new Int32Array(0), pos: new Float32Array(0), vel: new Float32Array(0), quat: new Float32Array(0),
+  half: new Float32Array(0), mass: new Float32Array(0), shape: new Uint32Array(0), t: new Float64Array(0),
+};
+
+const GRAVITY = 9.81;
+/** Glass a ground shock reaches breaks as its drawn ring passes: the ring's speed (blast-wave.ts DEFAULT_BLAST_WAVE_SPEED). */
+const SHOCK_GLASS_SPEED = 160;
+
+const _bits = new DataView(new ArrayBuffer(4));
+function f32Bits(f: number): number {
+  _bits.setFloat32(0, f, true);
+  return _bits.getUint32(0, true);
+}
+
+/** Half extents of the world box round a box of `half` turned by quaternion (x, y, z, w). */
+function turnedHalf(hx: number, hy: number, hz: number, qx: number, qy: number, qz: number, qw: number): Vec3 {
+  const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+  const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+  const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+  return [
+    Math.abs(1 - 2 * (yy + zz)) * hx + Math.abs(2 * (xy - wz)) * hy + Math.abs(2 * (xz + wy)) * hz,
+    Math.abs(2 * (xy + wz)) * hx + Math.abs(1 - 2 * (xx + zz)) * hy + Math.abs(2 * (yz - wx)) * hz,
+    Math.abs(2 * (xz - wy)) * hx + Math.abs(2 * (yz + wx)) * hy + Math.abs(1 - 2 * (xx + yy)) * hz,
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -726,6 +783,17 @@ export class WorldV2 implements World {
   /** Impact readbacks keep running this many more checks after a building piece was released. */
   private groundWatch = 0;
   private groundBreaksCount = 0;
+  /** Per body: 1 while it lies in the sweep grid as rubble at rest (entry `restingEntryBase + body`). */
+  private readonly restingInGrid = new Uint8Array(MAX_BODIES);
+  /** Per body: the building it came from, or -1 (a chunk keeps its parent's). */
+  private readonly bodyBuilding = new Int16Array(MAX_BODIES).fill(-1);
+  /** Loose bodies as the last readback had them (`shove`), and when each was last shoved (world time). */
+  private looseMirror: LooseMirror = NO_LOOSE;
+  private readonly shovedAt = new Float64Array(MAX_BODIES).fill(-Infinity);
+  /** Readbacks keep running this many more steps after the solver last reported loose bodies (so the last to settle are seen). */
+  private looseWatch = 0;
+  /** GPU readbacks not yet acted on: `stepOnce` waits for them. */
+  private readonly pendingReads = new Set<Promise<unknown>>();
 
   static async create(options: WorldOptions): Promise<WorldV2> {
     const seed = options.seed ?? 7;
@@ -851,6 +919,7 @@ export class WorldV2 implements World {
 
     this.kitAssign = assignKitFragments(districtV2.buildings, districtV2.seed, districtV2.bodies.length);
     this.destroyedBodies = new Uint8Array(MAX_BODIES);
+    this.bodyBuilding.set(districtV2.bodyToBuilding.subarray(0, Math.min(MAX_BODIES, districtV2.bodyToBuilding.length)));
     this.brokenPanes = new Uint8Array(districtV2.totalGlassPanes);
     this.buildingDynamicActive = new Uint8Array(districtV2.buildings.length);
     this.buildingImpactCooldown = new Int32Array(districtV2.buildings.length);
@@ -1021,6 +1090,8 @@ export class WorldV2 implements World {
     const toSpawn = chunks.length > room ? chunks.slice(0, room) : chunks;
     const first = this.solver.bodyCount;
     this.solver.addBodies(toSpawn);
+    // (a chunk keeps its parent's building: a sweep that meets it at rest says where it came from)
+    if (parents) for (let i = 0; i < toSpawn.length; i++) if (first + i < MAX_BODIES) this.bodyBuilding[first + i] = this.bodyBuilding[parents[i] ?? 0] ?? -1;
     if (parents) {
       const frags: { body: number; shapeId: number; parent: number; pos: [number, number, number] }[] = [];
       for (let i = 0; i < toSpawn.length; i++) {
@@ -1933,9 +2004,9 @@ export class WorldV2 implements World {
         }
       }
 
-      const glassVersion = entry.glass.version;
-      this.emitDebris(entry.glass.applyBlastShock(groundAt, safeRadius, strength));
-      if (entry.glass.version !== glassVersion) this.glassDirty = true;
+      // glass: broken as the ring gets to it (api.ts "with a delay by distance"), in the bands the
+      // blast shock uses (glass.ts applyBlastShock): out within 1.15 radii, punched within 2.1, cracked within 3.4
+      totalGlass += this.queueShockGlass(entry, groundAt, safeRadius);
       totalGlass += this.syncBuildingBrokenGlass(entry, 'shock');
     }
 
@@ -2019,6 +2090,38 @@ export class WorldV2 implements World {
     };
   }
 
+  /** A ground shock's glass for one building, queued to break as its ring passes. Returns the panes queued to break (not those only cracked). */
+  private queueShockGlass(entry: BuildingV2Entry, center: Vec3, radius: number): number {
+    const coreR = radius * 1.15, midR = radius * 2.1, outerR = radius * 3.4;
+    let queued = 0;
+    const panes = entry.glass.panes;
+    for (let lp = 0; lp < panes.length; lp++) {
+      const pane = panes[lp];
+      if (pane.stage === 'broken') continue;
+      const dx = pane.pos[0] - center[0], dy = pane.pos[1] - center[1], dz = pane.pos[2] - center[2];
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist >= outerR) continue;
+      const stage: QueuedPressurePane['stage'] = dist < coreR ? 'broken' : dist < midR ? 'partial' : 'cracked';
+      if (stage === 'cracked' && pane.stage !== 'intact') continue;
+      const inv = dist > 1e-4 ? 1 / dist : 0;
+      const pushDir = normalize3([dx * inv * 0.72 + pane.normal[0] * 0.28, dy * inv * 0.72 + pane.normal[1] * 0.28, dz * inv * 0.72 + 0.15], pane.normal);
+      const [u, v] = entry.glass.pressureCrackOrigin(pane, center);
+      this.pressureQueue.push({
+        t: this.simTime + dist / SHOCK_GLASS_SPEED,
+        cause: 'shock',
+        buildingId: entry.id,
+        localPaneIdx: lp,
+        globalPaneId: entry.paneOffset + lp,
+        stage,
+        pushDir,
+        impactU: u,
+        impactV: v,
+      });
+      if (stage !== 'cracked') queued++;
+    }
+    return queued;
+  }
+
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport {
     const safeRadius = Math.max(1.0, radius);
     const safeSpeed = Math.max(20, speed);
@@ -2045,7 +2148,8 @@ export class WorldV2 implements World {
         if (s.d > safeRadius) continue;
 
         const alongDist = s.t * segLen;
-        const delay = Math.min(0.32, alongDist / safeSpeed + s.d / SOUND_SPEED);
+        // (api.ts: when the wave reaches it: the source coming level with it, then sound crossing to it)
+        const delay = alongDist / safeSpeed + s.d / SOUND_SPEED;
         const frac = s.d / safeRadius;
         const stage: 'broken' | 'partial' | 'cracked' =
           frac < 0.48 ? 'broken' : frac < 0.78 ? 'partial' : 'cracked';
@@ -2069,6 +2173,7 @@ export class WorldV2 implements World {
 
         this.pressureQueue.push({
           t: this.simTime + delay,
+          cause: 'pressure',
           buildingId: b,
           localPaneIdx: lp,
           globalPaneId: entry.paneOffset + lp,
@@ -2372,13 +2477,55 @@ export class WorldV2 implements World {
     }
   }
 
-  shove(_from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport {
+  shove(from: Vec3, to: Vec3, radius: number, velocity: Vec3): ShoveReport {
+    // (the solver's own proxy of her still pushes what it touches; the knock below is what she is told about)
     this.solver.updateKinematicProxy(KINEMATIC_PROXY_BODY_ID, to, velocity, radius, true, FIXED_DT);
-    const speed = Math.hypot(velocity[0], velocity[1], velocity[2]);
-    if (speed > 18 && this.cachedSolverStats.activeCount > 0) {
-      this.solver.applyKinematicScatter(to, velocity, radius * 1.35);
+    const impulse: Vec3 = [0, 0, 0];
+    const m = this.looseMirror;
+    if (m.count === 0) return { pieces: 0, impulse };
+    const now = this.simTime;
+    const reach = radius + 4.5;
+    const lo = [0, 1, 2].map((a) => Math.min(from[a], to[a]) - reach);
+    const hi = [0, 1, 2].map((a) => Math.max(from[a], to[a]) + reach);
+    const patches: DynamicBodyPatch[] = [];
+    const rng = createRng((++this.rngSeq * 6151) >>> 0);
+    for (let k = 0; k < m.count && patches.length < SHOVE.most; k++) {
+      const id = m.ids[k];
+      if (now - this.shovedAt[id] < SHOVE.rest) continue;
+      // where the solver last had it, moved on as it was then moving (it falls meanwhile)
+      const dt = Math.max(0, now - m.t[k]);
+      const c: Vec3 = [
+        m.pos[3 * k] + m.vel[3 * k] * dt,
+        m.pos[3 * k + 1] + m.vel[3 * k + 1] * dt,
+        Math.max(m.half[3 * k + 2], m.pos[3 * k + 2] + m.vel[3 * k + 2] * dt - 0.5 * GRAVITY * dt * dt),
+      ];
+      if (c[0] < lo[0] || c[0] > hi[0] || c[1] < lo[1] || c[1] > hi[1] || c[2] < lo[2] || c[2] > hi[2]) continue;
+      const rot = m.quat.subarray(4 * k, 4 * k + 4);
+      const size = [m.half[3 * k] * 2, m.half[3 * k + 1] * 2, m.half[3 * k + 2] * 2];
+      const dir = touch(from, to, radius, c, rot, size);
+      if (!dir) continue;
+      const moving: Vec3 = [m.vel[3 * k], m.vel[3 * k + 1], m.vel[3 * k + 2] - GRAVITY * dt];
+      const hit = knock(dir, velocity, moving, m.mass[k]);
+      if (!hit) continue;
+      patches.push({
+        index: id,
+        mass: m.mass[k],
+        halfExtents: [m.half[3 * k], m.half[3 * k + 1], m.half[3 * k + 2]],
+        shapeId: m.shape[k],
+        vel: hit.v,
+        angVel: [(rng() - 0.5) * 8, (rng() - 0.5) * 8, (rng() - 0.5) * 6],
+      });
+      this.shovedAt[id] = now;
+      // (the mirror moves with it, so the next call does not meet it where it was)
+      m.pos.set(c, 3 * k);
+      m.vel.set(hit.v, 3 * k);
+      m.t[k] = now;
+      impulse[0] += hit.impulse[0];
+      impulse[1] += hit.impulse[1];
+      impulse[2] += hit.impulse[2];
     }
-    return { pieces: 0, impulse: [0, 0, 0] };
+    if (patches.length > 0) this.solver.setBodiesDynamic(patches);
+    return { pieces: patches.length, impulse };
   }
 
   sweep(from: Vec3, to: Vec3, radius: number): SweepHit | null {
@@ -2408,7 +2555,7 @@ export class WorldV2 implements World {
       if (item.stage === 'broken') {
         const shards = entry.glass.shatterPane(item.localPaneIdx, item.pushDir);
         for (let k = 0; k < shards.length; k++) shardBatch.push(shards[k]);
-        this.syncBuildingBrokenGlass(entry, 'pressure');
+        this.syncBuildingBrokenGlass(entry, item.cause);
         anyChanged = true;
       } else if (item.stage === 'partial') {
         if (pane.stage === 'intact' || pane.stage === 'cracked') {
@@ -2429,7 +2576,7 @@ export class WorldV2 implements World {
         if (popcount12(mask) <= 2) {
           const shards = entry.glass.shatterPane(item.localPaneIdx, item.pushDir);
           for (let k = 0; k < shards.length; k++) shardBatch.push(shards[k]);
-          this.syncBuildingBrokenGlass(entry, 'pressure');
+          this.syncBuildingBrokenGlass(entry, item.cause);
         } else {
           pane.sectorMask = mask;
           pane.stage = 'partial';
@@ -2532,7 +2679,7 @@ export class WorldV2 implements World {
     this.statsReadCounter = 0;
     this.statsReadInFlight = true;
     const generation = this.resetGeneration;
-    this.solver
+    const read = this.solver
       .readStats()
       .then((s) => {
         if (generation !== this.resetGeneration) return;
@@ -2544,7 +2691,9 @@ export class WorldV2 implements World {
       })
       .finally(() => {
         this.statsReadInFlight = false;
+        this.pendingReads.delete(read);
       });
+    this.pendingReads.add(read);
   }
 
   private scheduleAsyncImpactAndCrushCheck(): void {
@@ -2557,7 +2706,10 @@ export class WorldV2 implements World {
     }
     // (a building piece was released lately: it may still be falling, ground-break.ts)
     if (this.groundWatch > 0) this.groundWatch--;
-    if (!anyBuildingActive && !this.streetPropsActive && this.groundWatch <= 0) return;
+    // (loose bodies: shove needs where they are, and the sweep needs those that come to rest)
+    if (this.cachedSolverStats.activeCount > 0) this.looseWatch = 48;
+    else if (this.looseWatch > 0) this.looseWatch--;
+    if (!anyBuildingActive && !this.streetPropsActive && this.groundWatch <= 0 && this.looseWatch <= 0) return;
 
     this.impactReadCounter++;
     if (this.impactReadCounter < 12) return;
@@ -2568,8 +2720,9 @@ export class WorldV2 implements World {
 
     this.impactReadInFlight = true;
     const generation = this.resetGeneration;
+    const readTime = this.simTime;
     const wantBonds = this.streetPropsActive && this.solver.bondCount > 0;
-    Promise.all([
+    const read = Promise.all([
       this.solver.readBodies(readCount),
       wantBonds ? this.solver.readBonds(this.solver.bondCount) : Promise.resolve(undefined),
     ])
@@ -2577,6 +2730,9 @@ export class WorldV2 implements World {
         if (generation !== this.resetGeneration) return;
         const nBodies = Math.floor(bodiesData.length / BODY_STRIDE_FLOATS);
         if (nBodies <= 1) return;
+
+        // 0. Rubble at rest into the sweep grid (and out again once it moves); the loose for shove
+        this.syncRestingAndLoose(bodiesData, nBodies, readTime);
 
         // 1. Detect rubble crushing parked cars, detached panels, and plastically bent lamp posts
         if (this.streetPropsActive) {
@@ -2721,7 +2877,63 @@ export class WorldV2 implements World {
       })
       .finally(() => {
         this.impactReadInFlight = false;
+        this.pendingReads.delete(read);
       });
+    this.pendingReads.add(read);
+  }
+
+  /**
+   * From a body readback: rubble that has come to rest goes into the sweep grid (api.ts: `sweep`
+   * sees "rubble that has come to rest"), and comes out again once something moves it; the loose
+   * bodies are kept, with where and how fast, for `shove`.
+   */
+  private syncRestingAndLoose(data: Float32Array, nBodies: number, readTime: number): void {
+    const grid = this.districtV2.sweepGrid;
+    const base = this.restingEntryBase;
+    const district = this.districtV2.bodies.length;
+    const loose: number[] = [];
+    const n = Math.min(nBodies, MAX_BODIES);
+    for (let i = 1; i < n; i++) {
+      const off = i * BODY_STRIDE_FLOATS;
+      const invMass = data[off + B_INV_MASS];
+      const flags = f32Bits(data[off + B_FLAGS]);
+      const dynamic = invMass > 0 && (flags & (BodyFlag.Static | BodyFlag.Parked | BodyFlag.Kinematic)) === 0;
+      const atRest = dynamic && (flags & BodyFlag.Sleeping) !== 0;
+      if (dynamic && !atRest) loose.push(i);
+      if (atRest && this.restingInGrid[i] === 0) {
+        // (a parked car that has never moved is in the grid already, under its own id)
+        if (i < district && grid.has(i)) continue;
+        const px = data[off + B_POS_X], py = data[off + B_POS_Y], pz = data[off + B_POS_Z];
+        if (!Number.isFinite(px + py + pz)) continue;
+        const h = turnedHalf(data[off + B_HALF_X], data[off + B_HALF_Y], data[off + B_HALF_Z], data[off + B_QUAT_X], data[off + B_QUAT_Y], data[off + B_QUAT_Z], data[off + B_QUAT_W]);
+        const material: MaterialName = (flags & BodyFlag.Car) !== 0 ? 'vehicle' : (flags & (BodyFlag.Steel | BodyFlag.Prop)) !== 0 ? 'steel' : 'concrete';
+        grid.insert(base + i, [px - h[0], py - h[1], pz - h[2]], [px + h[0], py + h[1], pz + h[2]], { kind: 'piece', building: this.bodyBuilding[i], material, id: i });
+        this.restingInGrid[i] = 1;
+      } else if (!atRest && this.restingInGrid[i] === 1) {
+        grid.remove(base + i);
+        this.restingInGrid[i] = 0;
+      }
+    }
+    const k = loose.length;
+    const m: LooseMirror = {
+      count: k, ids: Int32Array.from(loose), pos: new Float32Array(3 * k), vel: new Float32Array(3 * k), quat: new Float32Array(4 * k),
+      half: new Float32Array(3 * k), mass: new Float32Array(k), shape: new Uint32Array(k), t: new Float64Array(k).fill(readTime),
+    };
+    for (let j = 0; j < k; j++) {
+      const off = loose[j] * BODY_STRIDE_FLOATS;
+      m.pos.set([data[off + B_POS_X], data[off + B_POS_Y], data[off + B_POS_Z]], 3 * j);
+      m.vel.set([data[off + B_VEL_X], data[off + B_VEL_Y], data[off + B_VEL_Z]], 3 * j);
+      m.quat.set([data[off + B_QUAT_X], data[off + B_QUAT_Y], data[off + B_QUAT_Z], data[off + B_QUAT_W]], 4 * j);
+      m.half.set([data[off + B_HALF_X], data[off + B_HALF_Y], data[off + B_HALF_Z]], 3 * j);
+      m.mass[j] = 1 / data[off + B_INV_MASS];
+      m.shape[j] = f32Bits(data[off + B_SHAPE_ID]);
+    }
+    this.looseMirror = m;
+  }
+
+  /** Sweep-grid entries of rubble at rest start after the district's bodies and panes. */
+  private get restingEntryBase(): number {
+    return this.districtV2.bodies.length + this.districtV2.totalGlassPanes;
   }
 
   private scheduleAutoCompaction(): void {
@@ -2736,7 +2948,7 @@ export class WorldV2 implements World {
     const generation = this.resetGeneration;
     const count = this.solver.bodyCount;
     const bondCount = this.solver.bondCount;
-    Promise.all([
+    const read = Promise.all([
       this.solver.readBodies(count),
       bondCount > 0 ? this.solver.readBonds(bondCount) : Promise.resolve(undefined),
     ])
@@ -2782,7 +2994,9 @@ export class WorldV2 implements World {
       })
       .finally(() => {
         this.compactionInFlight = false;
+        this.pendingReads.delete(read);
       });
+    this.pendingReads.add(read);
   }
 
   private stepFixed(dt: number): void {
@@ -2935,7 +3149,9 @@ export class WorldV2 implements World {
   async stepOnce(): Promise<void> {
     const generation = this.resetGeneration;
     this.stepFixed(FIXED_DT);
-    const stats = await this.solver.readStats();
+    // (api.ts: it resolves once everything it read back has been acted on: the stats, and the
+    // impact and compaction readbacks, which change bodies, bonds and the ground when they land)
+    const [stats] = await Promise.all([this.solver.readStats(), ...this.pendingReads]);
     if (generation !== this.resetGeneration) return;
     this.cachedSolverStats = stats;
     if (this.cachedSolverStats.activeCount > this.peakLoose) {
@@ -3013,6 +3229,11 @@ export class WorldV2 implements World {
     this.prevVz.fill(0);
     this.prevZ.fill(NaN);
     this.groundWatch = 0;
+    this.looseWatch = 0;
+    this.restingInGrid.fill(0);
+    this.looseMirror = NO_LOOSE;
+    this.shovedAt.fill(-Infinity);
+    this.bodyBuilding.fill(-1, Math.min(MAX_BODIES, this.districtV2.bodies.length));
     this.v2Renderer.clearKitFragments();
     this.compactedChunksCount = 0;
     this.moundMaxZ = 0;
