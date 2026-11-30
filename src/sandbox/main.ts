@@ -1351,6 +1351,8 @@ async function boot(): Promise<void> {
     }
 
     if (res.damage) {
+      // the sandbox has no beat clock: what the world holds for the beat goes at once here
+      for (const h of res.damage.held ?? []) res.damage.dynamicPatches.push(...h.patches);
       if (res.damage.brokenBondIds.length > 0) {
         solver.breakBonds(res.damage.brokenBondIds);
       }
@@ -1557,6 +1559,8 @@ async function boot(): Promise<void> {
     });
 
     const res: HeroDamageResult = heroSim.applyBlast([x, y, z], radius, strength);
+    // the sandbox has no beat clock: what the world holds for the beat goes at once here
+    for (const h of res.held ?? []) res.dynamicPatches.push(...h.patches);
     const allBrokenBonds = [...res.brokenBondIds];
     const allDebris: MicroDebrisSpawn[] = [];
 
