@@ -114,75 +114,15 @@ interface ClipFace {
   fromBox: boolean;
 }
 
-function createInitialBox(halfExtent: number): ClipFace[] {
-  const s = halfExtent;
+function createInitialBox(halfExtent: number | Vec3): ClipFace[] {
+  const [a, b, c] = typeof halfExtent === 'number' ? [halfExtent, halfExtent, halfExtent] : halfExtent;
   return [
-    {
-      normal: [1, 0, 0],
-      dist: s,
-      poly: [
-        [s, -s, -s],
-        [s, s, -s],
-        [s, s, s],
-        [s, -s, s],
-      ],
-      fromBox: true,
-    },
-    {
-      normal: [-1, 0, 0],
-      dist: s,
-      poly: [
-        [-s, -s, -s],
-        [-s, -s, s],
-        [-s, s, s],
-        [-s, s, -s],
-      ],
-      fromBox: true,
-    },
-    {
-      normal: [0, 1, 0],
-      dist: s,
-      poly: [
-        [-s, s, -s],
-        [-s, s, s],
-        [s, s, s],
-        [s, s, -s],
-      ],
-      fromBox: true,
-    },
-    {
-      normal: [0, -1, 0],
-      dist: s,
-      poly: [
-        [-s, -s, -s],
-        [s, -s, -s],
-        [s, -s, s],
-        [-s, -s, s],
-      ],
-      fromBox: true,
-    },
-    {
-      normal: [0, 0, 1],
-      dist: s,
-      poly: [
-        [-s, -s, s],
-        [s, -s, s],
-        [s, s, s],
-        [-s, s, s],
-      ],
-      fromBox: true,
-    },
-    {
-      normal: [0, 0, -1],
-      dist: s,
-      poly: [
-        [-s, -s, -s],
-        [-s, s, -s],
-        [s, s, -s],
-        [s, -s, -s],
-      ],
-      fromBox: true,
-    },
+    { normal: [1, 0, 0], dist: a, poly: [[a, -b, -c], [a, b, -c], [a, b, c], [a, -b, c]], fromBox: true },
+    { normal: [-1, 0, 0], dist: a, poly: [[-a, -b, -c], [-a, -b, c], [-a, b, c], [-a, b, -c]], fromBox: true },
+    { normal: [0, 1, 0], dist: b, poly: [[-a, b, -c], [-a, b, c], [a, b, c], [a, b, -c]], fromBox: true },
+    { normal: [0, -1, 0], dist: b, poly: [[-a, -b, -c], [a, -b, -c], [a, -b, c], [-a, -b, c]], fromBox: true },
+    { normal: [0, 0, 1], dist: c, poly: [[-a, -b, c], [a, -b, c], [a, b, c], [-a, b, c]], fromBox: true },
+    { normal: [0, 0, -1], dist: c, poly: [[-a, -b, -c], [-a, b, -c], [a, b, -c], [a, -b, -c]], fromBox: true },
   ];
 }
 
@@ -913,20 +853,31 @@ export function buildHullLibrary(count = 12, seed = 42): PackedHullLibrary {
   // Spread face counts across [8, 9, 10, 11, 12] for rich geometric variety.
   const faceCountCycle = [8, 9, 10, 11, 12];
 
-  let totalVerts = 0;
-  let totalFaces = 0;
-  let totalFaceIndices = 0;
-
   for (let i = 0; i < count; i++) {
     const id = i + 1;
     const targetFaces = faceCountCycle[i % faceCountCycle.length];
-    const tpl = generateHullTemplate(id, targetFaces, rng);
-    templates.push(tpl);
+    templates.push(generateHullTemplate(id, targetFaces, rng));
+  }
+
+  return packHullTemplates(templates);
+}
+
+/**
+ * Pack templates (ids 1..n in order, slot 0 reserved for SHAPE_OBB) into the flat GPU buffers.
+ * `genericCount` is how many of them, from id 1, are the random Voronoi hulls that loose rubble
+ * picks from; the rest are authored fragments, each used only by its own kit part.
+ */
+export function packHullTemplates(templates: ConvexHullTemplate[], genericCount = templates.length): PackedHullLibrary {
+  const count = templates.length;
+  let totalVerts = 0;
+  let totalFaces = 0;
+  let totalFaceIndices = 0;
+  for (let i = 0; i < count; i++) {
+    const tpl = templates[i];
+    if (tpl.id !== i + 1) throw new Error(`Hull template ${i} has id ${tpl.id}, expected ${i + 1}`);
     totalVerts += tpl.verts.length;
     totalFaces += tpl.faces.length;
-    for (let f = 0; f < tpl.faces.length; f++) {
-      totalFaceIndices += tpl.faces[f].verts.length;
-    }
+    for (let f = 0; f < tpl.faces.length; f++) totalFaceIndices += tpl.faces[f].verts.length;
   }
 
   // Slot 0 is dummy OBB (all zeros); slots 1..count store hull headers.
@@ -981,11 +932,108 @@ export function buildHullLibrary(count = 12, seed = 42): PackedHullLibrary {
 
   return {
     templates,
+    genericCount,
     headers,
     verts,
     facePlanes,
     faceMeta,
     faceVertIndices,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Authored fragment cells (destruction/fragment-layout.ts)
+// ---------------------------------------------------------------------------
+
+/** One authored fragment as a physics shape: its hull template and where it sits in its part. */
+export interface FragmentCell {
+  template: ConvexHullTemplate;
+  /** Centre of mass in the part's nominal frame (m). */
+  com: Vec3;
+  /** Half extents of the hull about `com` (m): template vertices times these are the cell. */
+  half: Vec3;
+  /** Volume at nominal size (m^3). */
+  volume: number;
+}
+
+/** The narrowphase reads at most 16 faces, 8 vertices a face and 64 vertices a hull (narrowphase.wgsl). */
+export const HULL_GPU_LIMITS = { faces: 16, faceVerts: 8, verts: 64 } as const;
+
+/**
+ * The convex cell of a box (half extents `boxHalf`, centred at the origin) cut by `planes`
+ * (inside n.x <= d), as hull template `id`. Unlike the random Voronoi hulls it is not turned to its
+ * principal axes: it stays in the part's frame, centred on its centre of mass and divided by its
+ * half extents per axis, so a body in the part's orientation with half extents `half` is the cell
+ * exactly. (The inertia is the diagonal in that frame; the products of inertia of these plate and
+ * prism cells are small and are left out, as computeBodyInvInertia does for every shape.)
+ */
+export function buildFragmentCell(id: number, boxHalf: Vec3, planes: readonly (readonly [number, number, number, number])[]): FragmentCell {
+  let clipped = createInitialBox(boxHalf);
+  for (const p of planes) {
+    clipped = clipPolyhedronByPlane(clipped, [p[0], p[1], p[2]], p[3]);
+    if (clipped.length === 0) throw new Error(`Fragment ${id}: a plane removes the whole cell`);
+  }
+  const WELD_SQ = 1e-10;
+  const pts: Vec3[] = [];
+  const weld = (p: Vec3): number => {
+    for (let i = 0; i < pts.length; i++) if (v3DistSq(p, pts[i]) <= WELD_SQ) return i;
+    pts.push([p[0], p[1], p[2]]);
+    return pts.length - 1;
+  };
+  const rawFaces: { normal: Vec3; verts: number[] }[] = [];
+  for (const f of clipped) {
+    const idx: number[] = [];
+    for (const p of f.poly) {
+      const k = weld(p);
+      if (idx[idx.length - 1] !== k) idx.push(k);
+    }
+    while (idx.length > 1 && idx[0] === idx[idx.length - 1]) idx.pop();
+    if (idx.length >= 3) rawFaces.push({ normal: f.normal, verts: idx });
+  }
+  const asFaces = (vs: Vec3[]): HullFace[] => rawFaces.map((f) => {
+    // Orient each polygon counter-clockwise about its outward normal.
+    let nx = 0, ny = 0, nz = 0;
+    for (let i = 0; i < f.verts.length; i++) {
+      const a = vs[f.verts[i]];
+      const b = vs[f.verts[(i + 1) % f.verts.length]];
+      nx += (a[1] - b[1]) * (a[2] + b[2]);
+      ny += (a[2] - b[2]) * (a[0] + b[0]);
+      nz += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    const flip = nx * f.normal[0] + ny * f.normal[1] + nz * f.normal[2] < 0;
+    const verts = flip ? f.verts.slice().reverse() : f.verts.slice();
+    const normal = v3Normalize(flip ? [-nx, -ny, -nz] : [nx, ny, nz]);
+    let dist = -Infinity;
+    for (const k of verts) dist = Math.max(dist, v3Dot(normal, vs[k]));
+    return { normal, dist, verts };
+  });
+  const nominalFaces = asFaces(pts);
+  const { volume, com } = computeVolumeAndCom(pts, nominalFaces);
+  if (!(volume > 1e-6)) throw new Error(`Fragment ${id}: degenerate cell (volume ${volume})`);
+  const half: Vec3 = [0, 0, 0];
+  for (const p of pts) for (let a = 0; a < 3; a++) half[a] = Math.max(half[a], Math.abs(p[a] - com[a]));
+  const verts: Vec3[] = pts.map((p) => [(p[0] - com[0]) / half[0], (p[1] - com[1]) / half[1], (p[2] - com[2]) / half[2]]);
+  const faces = asFaces(verts);
+  const unitVolume = computeVolumeAndCom(verts, faces).volume;
+  const I = computeUnitMassInertiaTensor(verts, faces, unitVolume);
+  let boundingRadius = 0;
+  for (const v of verts) boundingRadius = Math.max(boundingRadius, v3Len(v));
+  let triCount = 0;
+  for (const f of faces) triCount += f.verts.length - 2;
+  const triIndices = new Uint16Array(triCount * 3);
+  let w = 0;
+  for (const f of faces) {
+    for (let i = 1; i < f.verts.length - 1; i++) {
+      triIndices[w++] = f.verts[0];
+      triIndices[w++] = f.verts[i];
+      triIndices[w++] = f.verts[i + 1];
+    }
+  }
+  return {
+    template: { id, verts, faces, triIndices, unitVolume, unitInertia: [I[0][0], I[1][1], I[2][2]], boundingRadius },
+    com,
+    half,
+    volume,
   };
 }
 

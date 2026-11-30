@@ -5,6 +5,7 @@
 import * as THREE from 'three/webgpu';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { KIT_MATERIALS, KIT_NODE_NAMES, triangleCount, WINDOW_PIER, type KitGeometryData, type KitMeshName, type KitSet } from './building-kit.ts';
+import { FRAGMENT_LAYOUTS, FRAGMENT_NODES, layoutLeaves } from '../destruction/fragment-layout.ts';
 import { buildStubKit } from './building-kit-stub.ts';
 
 export interface LoadedKit extends KitSet {
@@ -21,7 +22,7 @@ export async function loadKit(url: string): Promise<LoadedKit> {
     kit.triangles[name] = triangleCount(data);
     kit.from[name] = from;
   };
-  const read = await readGlb(url);
+  const read = await readGlb(url, KIT_NODE_NAMES);
   for (const name of KIT_NODE_NAMES) {
     const data = read?.nodes.get(name);
     use(name, data ?? stub[name], data ? 'glb' : 'stub');
@@ -37,7 +38,7 @@ export async function loadKit(url: string): Promise<LoadedKit> {
 }
 
 /** Each named node's meshes, flattened into one triangle soup in the node's own frame. */
-async function readGlb(url: string): Promise<{ nodes: Map<KitMeshName, KitGeometryData>; unknown: Set<string> } | null> {
+async function readGlb<K extends string>(url: string, names: readonly K[]): Promise<{ nodes: Map<K, KitGeometryData>; unknown: Set<string> } | null> {
   let buffer: ArrayBuffer | null = null;
   try {
     const res = await fetch(url);
@@ -50,9 +51,9 @@ async function readGlb(url: string): Promise<{ nodes: Map<KitMeshName, KitGeomet
   if (!buffer || magic !== 'glTF') return null;
   const gltf = await new GLTFLoader().parseAsync(buffer, '');
   gltf.scene.updateMatrixWorld(true);
-  const nodes = new Map<KitMeshName, KitGeometryData>();
+  const nodes = new Map<K, KitGeometryData>();
   const unknown = new Set<string>();
-  for (const name of KIT_NODE_NAMES) {
+  for (const name of names) {
     const node = gltf.scene.getObjectByName(name);
     if (!node) continue;
     const toNode = new THREE.Matrix4().copy(node.matrixWorld).invert();
@@ -100,4 +101,24 @@ async function readGlb(url: string): Promise<{ nodes: Map<KitMeshName, KitGeomet
     });
   }
   return { nodes, unknown };
+}
+
+/** The node name of fragment `i` of kit node `node` in precast-fragments.glb. */
+export function fragmentNodeName(node: string, i: number): string {
+  return `${node}__${i}`;
+}
+
+/**
+ * The pre-broken fragments (building-kit/build_fragments.py) at `url`: per node, per fragment, its
+ * mesh in the node's nominal frame. A fragment the file lacks is left out (the renderer then draws
+ * its planar physics cell in precast).
+ */
+export async function loadFragments(url: string): Promise<{ meshes: Map<string, KitGeometryData>; summary: string }> {
+  const names: string[] = [];
+  for (const node of FRAGMENT_NODES) layoutLeaves(FRAGMENT_LAYOUTS[node]).forEach((_, i) => names.push(fragmentNodeName(node, i)));
+  const read = await readGlb(url, names);
+  const meshes = read?.nodes ?? new Map<string, KitGeometryData>();
+  const missing = names.length - meshes.size;
+  const summary = read ? `fragments GLB ${url}: ${meshes.size} of ${names.length}${missing ? `, ${missing} as planar cells` : ''}` : `no fragments GLB at ${url}: planar cells`;
+  return { meshes, summary };
 }

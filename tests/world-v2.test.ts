@@ -57,7 +57,12 @@ function buildDamageWorld() {
     thermalBeams: [new ThermalBeamController(data.bodies.length, 12)],
     fractureAttachments: new FractureAttachments(),
     solver,
-    hulls: { templates: new Array(12) },
+    hulls: { templates: new Array(12), genericCount: 12 },
+    // (built without the constructor: no piece breaks into authored kit fragments, so these keep the grid fracture)
+    kitAssign: { node: new Int8Array(0), quarter: new Uint8Array(0) },
+    prevVz: new Float32Array(0),
+    prevZ: new Float32Array(0),
+    groundWatch: 0,
     v2Renderer: {
       reflectionBuildings: { setBounds: setReflectionBounds },
       setBodyCount: vi.fn(),

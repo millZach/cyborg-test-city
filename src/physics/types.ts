@@ -139,6 +139,11 @@ export interface ConvexHullTemplate {
 /** Flat GPU-ready buffers packed from ConvexHullTemplate[]. */
 export interface PackedHullLibrary {
   templates: ConvexHullTemplate[];
+  /**
+   * How many templates, from id 1, are the random Voronoi hulls that loose rubble and the grid
+   * fracture pick from. Templates after them are authored kit fragments (destruction/kit-fragments.ts).
+   */
+  genericCount: number;
   /** 4 u32 per shapeId (index 0 is dummy OBB): [vertOff, vertCount, faceOff, faceCount]. */
   headers: Uint32Array;
   /** 4 f32 per vertex: [x, y, z, 0]. */
@@ -762,6 +767,8 @@ export interface V2WorldStats {
   yieldedBonds: number;
   fracturedPieces: number;
   spawnedVoronoiChunks: number;
+  /** Released kit pieces that broke into their fragments on landing hard (destruction/ground-break.ts). */
+  groundBreaks?: number;
   /** Rods exposed since the last reset, including those whose supports fell. */
   exposedRebarCount: number;
   /** Supported rebar segments submitted at the last renderer update. */

@@ -20,7 +20,10 @@ import {
   type BuildingV2Entry,
   type DistrictV2Data,
 } from '../destruction/district-v2.ts';
-import { canFracturePiece, fracturePiece, generateImpactChips } from '../destruction/fracture.ts';
+import { canFracturePiece, CHIP_FRACTURE_TONE, fractureKitPiece, fracturePiece, generateImpactChips, type FracturePieceOptions } from '../destruction/fracture.ts';
+import { FRAGMENT_LAYOUTS, FRAGMENT_NODES } from '../destruction/fragment-layout.ts';
+import { findGroundBreaks, GROUND_BREAK, type GroundBreak } from '../destruction/ground-break.ts';
+import { assignKitFragments, buildKitHullLibrary, type KitFragmentAssignment, type KitFragmentShape, type KitHullLibrary } from '../destruction/kit-fragments.ts';
 import { glassShardColor, glassShardSize } from '../destruction/glass.ts';
 import { FractureAttachments } from '../destruction/fracture-attachments.ts';
 import { buildStandingSlabLedges } from '../destruction/standing-slabs.ts';
@@ -30,7 +33,6 @@ import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
 import { FLUID_GRID_WORKGROUP, GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
 import { buildCraterGravel, DeformableHeightfield } from '../physics/heightfield.ts';
-import { buildHullLibrary } from '../physics/shapes.ts';
 import {
   B_INV_MASS,
   B_POS_X,
@@ -49,6 +51,7 @@ import {
   GLASS_SECTOR_COUNT,
   StructuralMaterialId,
   type BodySpawn,
+  type FracturePieceResult,
   type DebrisObstacleBox,
   type DynamicBodyPatch,
   type FluidEmitter,
@@ -705,6 +708,16 @@ export class WorldV2 implements World {
   private compactionInFlight = false;
   private wakeEmitCounter = 0;
   private rngSeq = 1;
+  /** The kit fragments as hull shapes, and which district body breaks into which set. */
+  private readonly kitLib: KitHullLibrary = buildKitHullLibrary();
+  private kitAssign!: KitFragmentAssignment;
+  /** Per body: its vertical velocity at the last impact readback (ground-break.ts). */
+  private readonly prevVz = new Float32Array(MAX_BODIES);
+  /** Per body: its height at the last impact readback (NaN: not watched yet). */
+  private readonly prevZ = new Float32Array(MAX_BODIES).fill(NaN);
+  /** Impact readbacks keep running this many more checks after a building piece was released. */
+  private groundWatch = 0;
+  private groundBreaksCount = 0;
 
   static async create(options: WorldOptions): Promise<WorldV2> {
     const seed = options.seed ?? 7;
@@ -714,7 +727,8 @@ export class WorldV2 implements World {
       height: DISTRICT_V2_HEIGHTFIELD_RES,
       extent: DISTRICT_V2_HEIGHTFIELD_EXTENT,
     });
-    const hulls = buildHullLibrary(12, 42);
+    // The 12 random hulls, then every authored kit fragment (destruction/kit-fragments.ts).
+    const hulls = buildKitHullLibrary().hulls;
     const dust = options.dust ?? true;
 
     const v2Renderer = await WorldV2Renderer.create({
@@ -827,6 +841,7 @@ export class WorldV2 implements World {
     this.blastManager = blastManager;
     this.dustOn = dustOn;
 
+    this.kitAssign = assignKitFragments(districtV2.buildings, districtV2.seed, districtV2.bodies.length);
     this.destroyedBodies = new Uint8Array(MAX_BODIES);
     this.brokenPanes = new Uint8Array(districtV2.totalGlassPanes);
     this.buildingDynamicActive = new Uint8Array(districtV2.buildings.length);
@@ -987,15 +1002,93 @@ export class WorldV2 implements World {
     }
   }
 
-  private spawnVoronoiChunks(chunks: BodySpawn[]): number {
+  /**
+   * Add fracture chunks after every body there is. `parents[i]` is the body chunk i broke from: the
+   * renderer draws an authored kit fragment with its parent's paint, wear and number.
+   */
+  private spawnVoronoiChunks(chunks: BodySpawn[], parents?: readonly number[]): number {
     if (chunks.length === 0) return 0;
     const room = Math.max(0, this.solver.maxBodies - this.solver.bodyCount);
     if (room <= 0) return 0;
     const toSpawn = chunks.length > room ? chunks.slice(0, room) : chunks;
+    const first = this.solver.bodyCount;
     this.solver.addBodies(toSpawn);
+    if (parents) {
+      const frags: { body: number; shapeId: number; parent: number; pos: [number, number, number] }[] = [];
+      for (let i = 0; i < toSpawn.length; i++) {
+        const shapeId = toSpawn[i].shapeId ?? 0;
+        if (shapeId > this.hulls.genericCount) frags.push({ body: first + i, shapeId, parent: parents[i] ?? 0, pos: toSpawn[i].pos });
+      }
+      if (frags.length > 0) this.v2Renderer.addKitFragments(frags);
+    }
     this.v2Renderer.setBodyCount(this.solver.bodyCount);
     this.spawnedVoronoiChunksCount += toSpawn.length;
     return toSpawn.length;
+  }
+
+  /** The authored fragment set a district body breaks into, turned with it, or null. */
+  private kitShapesFor(body: number): { shapes: readonly KitFragmentShape[]; nominal: [number, number, number] } | null {
+    if (body < 0 || body >= this.kitAssign.node.length) return null;
+    const n = this.kitAssign.node[body];
+    if (n < 0) return null;
+    const node = FRAGMENT_NODES[n];
+    return { shapes: this.kitLib.sets[node][this.kitAssign.quarter[body]], nominal: FRAGMENT_LAYOUTS[node].nominal };
+  }
+
+  /** Break a piece: into its authored kit fragments if it has them, else the jittered grid. */
+  private fractureAny(entry: BuildingV2Entry, localId: number, opts: FracturePieceOptions): FracturePieceResult {
+    const p = entry.data.pieces[localId];
+    const kit = this.kitShapesFor(entry.bodyOffset + localId);
+    return kit ? fractureKitPiece(p, kit.shapes, kit.nominal, opts) : fracturePiece(p, opts);
+  }
+
+  /** A released, unbroken kit-fragment piece: it breaks if it lands hard (ground-break.ts). */
+  private groundBreakable(body: number): boolean {
+    if (body >= this.kitAssign.node.length || this.kitAssign.node[body] < 0) return false;
+    const b = this.districtV2.bodyToBuilding[body];
+    if (b < 0) return false;
+    const entry = this.districtV2.buildings[b];
+    const local = this.districtV2.bodyToLocal[body];
+    return local >= 0 && entry.sim.fractured[local] === 0 && entry.sim.standing[local] === 0;
+  }
+
+  /** Break the pieces that landed hard into their fragments where they lie. */
+  private applyGroundBreaks(breaks: readonly GroundBreak[]): void {
+    const parked: number[] = [];
+    const bonds: number[] = [];
+    const chunks: BodySpawn[] = [];
+    const parents: number[] = [];
+    const debris: MicroDebrisSpawn[] = [];
+    for (const g of breaks) {
+      if (!this.groundBreakable(g.body)) continue;
+      const kit = this.kitShapesFor(g.body);
+      if (!kit) continue;
+      const entry = this.districtV2.buildings[this.districtV2.bodyToBuilding[g.body]];
+      const local = this.districtV2.bodyToLocal[g.body];
+      const res = fractureKitPiece(entry.data.pieces[local], kit.shapes, kit.nominal, {
+        impactCenter: g.pos,
+        impactRadius: 1,
+        strength: g.speed,
+        mode: 'ground',
+        seed: (++this.rngSeq * 4253 + g.body * 7) >>> 0,
+        pose: { pos: g.pos, quat: g.quat, vel: g.vel, angVel: g.angVel },
+      });
+      for (const id of entry.sim.markPieceFractured(local, false)) bonds.push(entry.bondOffset + id);
+      parked.push(g.body);
+      for (const c of res.chunks) {
+        chunks.push(c);
+        parents.push(g.body);
+      }
+      for (const d of res.debris) debris.push(d);
+      this.fracturedPiecesCount++;
+      this.groundBreaksCount++;
+    }
+    if (parked.length === 0) return;
+    if (bonds.length > 0) this.solver.breakBonds(bonds);
+    this.solver.parkBodies(parked);
+    this.spawnVoronoiChunks(chunks, parents);
+    this.emitDebris(debris);
+    this.occludersDirty = true;
   }
 
   private releaseUnsupportedChunks(entry: BuildingV2Entry): void {
@@ -1003,6 +1096,7 @@ export class WorldV2 implements World {
     if (entry.rebar.exposedCount > 0) this.rebarDirty = true;
     if (patches.length === 0) return;
     this.solver.setBodiesDynamic(patches);
+    this.groundWatch = GROUND_BREAK.watchFrames;
   }
 
   private forceChunksDynamic(
@@ -1085,6 +1179,7 @@ export class WorldV2 implements World {
     const parkedLocalSet = new Set<number>();
     const parkedGlobalList: number[] = [];
     const voronoiChunks: BodySpawn[] = [];
+    const voronoiParents: number[] = [];
     const allDebris: MicroDebrisSpawn[] = [];
 
     // Select brittle concrete/facade/core-wall/partition pieces for Voronoi sub-fracture
@@ -1095,7 +1190,7 @@ export class WorldV2 implements World {
         const localId = res.dynamicPatches[i].index;
         if (entry.sim.fractured[localId] === 1) continue;
         const p = entry.data.pieces[localId];
-        if (!p || !canFracturePiece(p)) continue;
+        if (!p || (!canFracturePiece(p) && !this.kitShapesFor(entry.bodyOffset + localId))) continue;
         const dx = p.pos[0] - impactCenter[0];
         const dy = p.pos[1] - impactCenter[1];
         const dz = p.pos[2] - impactCenter[2];
@@ -1116,18 +1211,19 @@ export class WorldV2 implements World {
     for (let i = 0; i < fracTargets.length; i++) {
       const localId = fracTargets[i];
       const p = entry.data.pieces[localId];
-      const fracRes = fracturePiece(p, {
+      const fracRes = this.fractureAny(entry, localId, {
         impactCenter,
         impactDir: opts.ramDir,
         impactRadius: opts.impactRadius,
         strength: opts.strength,
-        hullCount: this.hulls.templates.length,
+        hullCount: this.hulls.genericCount,
         seed: (++this.rngSeq * 6151 + localId * 197 + entry.id * 31) >>> 0,
         rebar: entry.rebar,
         mode: opts.mode === 'ram' ? 'impact' : opts.mode,
       });
 
-      const extraBroken = entry.sim.markPieceFractured(localId, false);
+      // (a released concrete column breaking into its fragments takes its element with it)
+      const extraBroken = entry.sim.markPieceFractured(localId, p.kind === 'steel-column');
       for (let k = 0; k < extraBroken.length; k++) {
         globalBrokenBonds.push(entry.bondOffset + extraBroken[k]);
       }
@@ -1146,7 +1242,10 @@ export class WorldV2 implements World {
         opts.ramSpeed,
         opts.exitConeSpread,
       );
-      for (let k = 0; k < dynChunks.length; k++) voronoiChunks.push(dynChunks[k]);
+      for (let k = 0; k < dynChunks.length; k++) {
+        voronoiChunks.push(dynChunks[k]);
+        voronoiParents.push(globalId);
+      }
       for (let k = 0; k < fracRes.debris.length; k++) allDebris.push(fracRes.debris[k]);
       if (fracRes.exposedRebarCount > 0) {
         this.rebarDirty = true;
@@ -1197,9 +1296,10 @@ export class WorldV2 implements World {
 
     if (globalPatches.length > 0) {
       this.solver.setBodiesDynamic(globalPatches);
+      this.groundWatch = GROUND_BREAK.watchFrames;
     }
     if (voronoiChunks.length > 0) {
-      this.spawnVoronoiChunks(voronoiChunks);
+      this.spawnVoronoiChunks(voronoiChunks, voronoiParents);
     }
     this.releaseUnsupportedChunks(entry);
 
@@ -1243,6 +1343,7 @@ export class WorldV2 implements World {
     }
     if (res.dynamicPatches.length > 0) {
       this.solver.setBodiesDynamic(res.dynamicPatches);
+      this.groundWatch = GROUND_BREAK.watchFrames;
       for (const p of res.dynamicPatches) {
         this.districtV2.sweepGrid.removeBody(p.index);
       }
@@ -1615,6 +1716,7 @@ export class WorldV2 implements World {
       const extraParked: number[] = [];
       const extraDynamic: DynamicBodyPatch[] = [];
       const extraVoronoi: BodySpawn[] = [];
+      const extraParents: number[] = [];
       const extraDebris: MicroDebrisSpawn[] = [];
       const extraReleasedLocal: number[] = [];
 
@@ -1626,12 +1728,12 @@ export class WorldV2 implements World {
         const globalId = entry.bodyOffset + localId;
 
         if (canFracturePiece(p) && entry.sim.fractured[localId] === 0 && this.solver.bodyCount + extraVoronoi.length < this.solver.maxBodies - 128) {
-          const fracRes = fracturePiece(p, {
+          const fracRes = this.fractureAny(entry, localId, {
             impactCenter: onChord,
             impactDir: dir,
             impactRadius: safeRadius * 1.5,
             strength: ramStrength,
-            hullCount: this.hulls.templates.length,
+            hullCount: this.hulls.genericCount,
             seed: (++this.rngSeq * 7127 + localId * 131 + entry.id * 17) >>> 0,
             rebar: entry.rebar,
             mode: 'impact',
@@ -1650,7 +1752,10 @@ export class WorldV2 implements World {
             speed,
             response.exitConeSpread,
           );
-          for (let k = 0; k < dynChunks.length; k++) extraVoronoi.push(dynChunks[k]);
+          for (let k = 0; k < dynChunks.length; k++) {
+            extraVoronoi.push(dynChunks[k]);
+            extraParents.push(globalId);
+          }
           for (let k = 0; k < fracRes.debris.length; k++) extraDebris.push(fracRes.debris[k]);
           if (fracRes.exposedRebarCount > 0) this.rebarDirty = true;
         } else {
@@ -1685,7 +1790,8 @@ export class WorldV2 implements World {
       if (extraBrokenBonds.length > 0) this.solver.breakBonds(extraBrokenBonds);
       if (extraParked.length > 0) this.solver.parkBodies(extraParked);
       if (extraDynamic.length > 0) this.solver.setBodiesDynamic(extraDynamic);
-      if (extraVoronoi.length > 0) this.spawnVoronoiChunks(extraVoronoi);
+      if (extraDynamic.length > 0 || extraVoronoi.length > 0) this.groundWatch = GROUND_BREAK.watchFrames;
+      if (extraVoronoi.length > 0) this.spawnVoronoiChunks(extraVoronoi, extraParents);
       this.releaseUnsupportedChunks(entry);
 
       if (extraReleasedLocal.length > 0) {
@@ -1724,12 +1830,13 @@ export class WorldV2 implements World {
 
     // 4. Directional exit-cone concrete chips & billowing dust wake
     if (totalPieces > 0 || totalGlass > 0) {
-      const chipCount = clamp(18 + totalPieces * 6, 18, 72);
+      // (small chips of broken precast: CHIP_FRACTURE_TONE, half as many as before, which read as confetti)
+      const chipCount = clamp(10 + totalPieces * 3, 10, 36);
       const exitChips = generateImpactChips(
         to,
         dir,
         chipCount,
-        [0.48, 0.45, 0.41],
+        CHIP_FRACTURE_TONE,
         clamp(speed * 0.28, 8, 22),
         (++this.rngSeq * 2971) >>> 0,
       );
@@ -1766,7 +1873,7 @@ export class WorldV2 implements World {
     // 1. Physically carve a real 3D crater into DeformableHeightfield (depth 1.8..4.5 m)
     const depth = clamp(1.8 + safeRadius * 0.14 + power * 0.72, 1.8, 4.5);
     const crater = this.heightfield.carveCrater(cx, cy, safeRadius, depth, {
-      hullTemplates: this.hulls.templates,
+      hullTemplates: this.hulls.templates.slice(0, this.hulls.genericCount),
       slabCount: clamp(Math.round(safeRadius * 2.6), 18, 36),
     });
     if (crater.minZ < this.craterMinZ) {
@@ -2081,7 +2188,7 @@ export class WorldV2 implements World {
         sim: entry.sim,
         glass: entry.glass,
         rebar: entry.rebar,
-        hullCount: this.hulls.templates.length,
+        hullCount: this.hulls.genericCount,
       });
 
       if (res.hitKind === 'none' && res.fractured.length === 0 && !res.damage && res.heatUpdates.length === 0) {
@@ -2103,15 +2210,29 @@ export class WorldV2 implements World {
       if (res.fractured.length > 0) {
         const parkedGlobal: number[] = [];
         for (let i = 0; i < res.fractured.length; i++) {
-          const fr = res.fractured[i];
+          let fr = res.fractured[i];
           const globalId = entry.bodyOffset + fr.originalBodyId;
+          const kit = this.kitShapesFor(globalId);
+          if (kit) {
+            // A kit-drawn piece gouged by the beams breaks along its authored layout (the beam
+            // controller already emitted the chips and exposed the rebar).
+            const k = fractureKitPiece(entry.data.pieces[fr.originalBodyId], kit.shapes, kit.nominal, {
+              impactCenter: res.hitPoint ?? at,
+              impactDir: unitDir,
+              impactRadius: 1.35,
+              strength: 14,
+              mode: 'beam',
+              seed: (++this.rngSeq * 6007 + globalId) >>> 0,
+            });
+            fr = { ...fr, chunks: k.chunks, clingingLocalIndices: k.clingingLocalIndices, clingingCount: k.clingingCount };
+          }
           parkedGlobal.push(globalId);
           this.fracturedPiecesCount++;
           if (this.markBodyDestroyed(globalId, res.hitPoint ?? at)) {
             totalPieces++;
           }
           const firstId = this.solver.bodyCount;
-          const added = this.spawnVoronoiChunks(fr.chunks);
+          const added = this.spawnVoronoiChunks(fr.chunks, fr.chunks.map(() => globalId));
           this.fractureAttachments.track(entry.sim, fr, firstId, added);
           if (fr.exposedRebarCount > 0) {
             this.rebarDirty = true;
@@ -2426,7 +2547,9 @@ export class WorldV2 implements World {
       if (this.buildingImpactCooldown[b] > 0) this.buildingImpactCooldown[b]--;
       if (this.buildingDynamicActive[b] === 1) anyBuildingActive = true;
     }
-    if (!anyBuildingActive && !this.streetPropsActive) return;
+    // (a building piece was released lately: it may still be falling, ground-break.ts)
+    if (this.groundWatch > 0) this.groundWatch--;
+    if (!anyBuildingActive && !this.streetPropsActive && this.groundWatch <= 0) return;
 
     this.impactReadCounter++;
     if (this.impactReadCounter < 12) return;
@@ -2505,6 +2628,12 @@ export class WorldV2 implements World {
           if (impactEmitters.length > 0 || impactPuffs.length > 0) {
             this.emitFluid(impactEmitters, impactPuffs);
           }
+        }
+
+        // 2b. Released kit pieces that landed hard break into their fragments where they lie
+        if (this.solver.bodyCount < this.solver.maxBodies - GROUND_BREAK.headroom) {
+          const breaks = findGroundBreaks(bodiesData, Math.min(nBodies, this.districtV2.bodies.length), this.prevVz, this.prevZ, (i) => this.groundBreakable(i));
+          if (breaks.length > 0) this.applyGroundBreaks(breaks);
         }
 
         // 3. Per-building progressive lower-storey crush-down (3x3 towers with 16-node levels)
@@ -2872,6 +3001,11 @@ export class WorldV2 implements World {
     this.peakLoose = 0;
     this.fracturedPiecesCount = 0;
     this.spawnedVoronoiChunksCount = 0;
+    this.groundBreaksCount = 0;
+    this.prevVz.fill(0);
+    this.prevZ.fill(NaN);
+    this.groundWatch = 0;
+    this.v2Renderer.clearKitFragments();
     this.compactedChunksCount = 0;
     this.moundMaxZ = 0;
     this.craterMinZ = 0;
@@ -2951,6 +3085,7 @@ export class WorldV2 implements World {
       yieldedBonds: s.yieldedBondCount ?? 0,
       fracturedPieces: this.fracturedPiecesCount,
       spawnedVoronoiChunks: this.spawnedVoronoiChunksCount,
+      groundBreaks: this.groundBreaksCount,
       exposedRebarCount,
       visibleRebarCount: this.exposedRebarCache.length,
       glassTotal: this.districtV2.totalGlassPanes,

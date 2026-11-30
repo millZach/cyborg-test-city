@@ -5,6 +5,7 @@
 
 import {
   BODY_HEAT_MASK,
+  BODY_PAINT_SHIFT,
   BodyFlag,
   DebrisKind,
   StructuralMaterialId,
@@ -15,6 +16,7 @@ import {
   type Quat,
   type Vec3,
 } from '../physics/types.ts';
+import type { KitFragmentShape } from './kit-fragments.ts';
 import type { RebarCageStore } from './rebar.ts';
 
 export type FractureMode = 'blast' | 'beam' | 'impact';
@@ -74,23 +76,30 @@ function quatFromAxisAngle(axis: Vec3, angleRad: number): Quat {
 }
 
 /**
- * Architectural linear-RGB base color for Level-2 concrete/brick/drywall chips,
- * matching the zero-copy renderer's palette.
+ * The pale precast greys of the kit look (linear RGB), by each building's paint id mod 3: the same
+ * three as render/scanned-textures.ts PRECAST_TONES (a test keeps them equal).
  */
-function pieceChipColor(piece: HeroPieceMeta): Vec3 {
-  if (piece.kind === 'partition' || piece.material === StructuralMaterialId.Drywall) {
-    return [0.72, 0.68, 0.62];
-  }
-  if (piece.kind === 'facade' && piece.material === StructuralMaterialId.Brick) {
-    return [0.46, 0.27, 0.16];
-  }
-  if (piece.kind === 'facade') {
-    return [0.44, 0.36, 0.27];
-  }
-  if (piece.kind === 'core-wall') {
-    return [0.22, 0.20, 0.18];
-  }
-  return [0.39, 0.36, 0.31]; // slab / generic concrete
+export const CHIP_PRECAST_TONES: readonly Vec3[] = [[0.6, 0.575, 0.53], [0.57, 0.55, 0.51], [0.62, 0.59, 0.545]];
+/** The broken interior of precast: the cement paste and aggregate of the fracture faces, greyer and darker than the skin. */
+export const CHIP_FRACTURE_TONE: Vec3 = [0.4, 0.39, 0.37];
+/** Board-marked core concrete (kit-meshes.ts concrete_cast). */
+const CHIP_CAST_TONE: Vec3 = [0.5, 0.48, 0.45];
+const CHIP_DRYWALL_TONE: Vec3 = [0.72, 0.7, 0.66];
+
+/**
+ * A chip's colour, taking its parent piece's material: drywall for a partition; otherwise mostly
+ * the darker broken interior, and a third of the time a flake of the finished skin (the building's
+ * precast grey, or cast concrete for a core wall). Linear RGB, as the debris pass draws it.
+ */
+function chipColor(piece: HeroPieceMeta, rng: () => number): Vec3 {
+  if (piece.kind === 'partition' || piece.material === StructuralMaterialId.Drywall) return varyColor(CHIP_DRYWALL_TONE, rng);
+  const skin = piece.kind === 'core-wall' ? CHIP_CAST_TONE : CHIP_PRECAST_TONES[((piece.flags >>> BODY_PAINT_SHIFT) & 0x0f) % 3];
+  return varyColor(rng() < 0.34 ? skin : CHIP_FRACTURE_TONE, rng);
+}
+
+/** Chip size (m): gravel to a thumb, 2 to 6 cm. */
+function chipSize(rng: () => number): number {
+  return 0.02 + rng() * 0.04;
 }
 
 function varyColor(base: Vec3, rng: () => number): Vec3 {
@@ -437,35 +446,68 @@ export function fracturePiece(
   }
 
   // Level-2 Micro-Chips / Gravel Burst (18-45 ConcreteChip particles)
-  const detachedFrac = detachedCount / Math.max(1, rawChunks.length);
-  const chipCount = clamp(
+  const debris = burstChips(piece, rng, detachedCenters, detachedCount / Math.max(1, rawChunks.length), strength, impactCenter, normImpactDir, 0.6);
+
+  // Expose embedded rebar cage for reinforced concrete pieces
+  let exposedRebarCount = 0;
+  if (piece.hasRebar && opts.rebar) {
+    const bendStrength = clamp(strength / 18, 0.45, 1.25);
+    exposedRebarCount = opts.rebar.exposeForBody(
+      piece.bodyId,
+      impactCenter,
+      bendStrength,
+    );
+  }
+
+  return {
+    originalBodyId: piece.bodyId,
+    chunks,
+    clingingLocalIndices,
+    clingingCount: clingingLocalIndices.length,
+    debris,
+    exposedRebarCount,
+  };
+}
+
+/** The Level-2 chip burst of a fracture: 18-45 ConcreteChip particles around the detached chunks, times `scale` (at least 4). */
+function burstChips(
+  piece: HeroPieceMeta,
+  rng: () => number,
+  detachedCenters: Vec3[],
+  detachedFrac: number,
+  strength: number,
+  impactCenter: Vec3,
+  normImpactDir: Vec3 | null,
+  scale = 1,
+  center: Vec3 = piece.pos,
+): MicroDebrisSpawn[] {
+  const chipCount = Math.max(4, Math.round(scale * clamp(
     Math.round(18 + clamp(detachedFrac * 0.65 + clamp(strength, 0, 30) / 85, 0, 1) * 27),
     18,
     45,
-  );
-  const baseColor = pieceChipColor(piece);
+  )));
   const debris: MicroDebrisSpawn[] = new Array(chipCount);
 
   for (let i = 0; i < chipCount; i++) {
     const anchor =
       detachedCenters.length > 0
         ? detachedCenters[i % detachedCenters.length]
-        : piece.pos;
+        : center;
 
     const px = clamp(
       anchor[0] + (rng() - 0.5) * Math.min(0.8, piece.halfExtents[0] * 0.9),
-      piece.pos[0] - piece.halfExtents[0],
-      piece.pos[0] + piece.halfExtents[0],
+      center[0] - piece.halfExtents[0],
+      center[0] + piece.halfExtents[0],
     );
     const py = clamp(
       anchor[1] + (rng() - 0.5) * Math.min(0.8, piece.halfExtents[1] * 0.9),
-      piece.pos[1] - piece.halfExtents[1],
-      piece.pos[1] + piece.halfExtents[1],
+      center[1] - piece.halfExtents[1],
+      center[1] + piece.halfExtents[1],
     );
     const pz = clamp(
       anchor[2] + (rng() - 0.5) * Math.min(0.8, piece.halfExtents[2] * 0.9),
-      piece.pos[2] - piece.halfExtents[2],
-      piece.pos[2] + piece.halfExtents[2],
+      center[2] - piece.halfExtents[2],
+      center[2] + piece.halfExtents[2],
     );
 
     const outRad = normalize3(
@@ -496,34 +538,16 @@ export function fracturePiece(
         sprayDir[1] * chipSpeed,
         sprayDir[2] * chipSpeed + 1.2 + rng() * 2.4,
       ],
-      size: 0.05 + rng() * 0.09, // 0.05..0.14 m
+      size: chipSize(rng),
       kind: DebrisKind.ConcreteChip,
-      color: varyColor(baseColor, rng),
+      color: chipColor(piece, rng),
       life: 26 + rng() * 16,
       heat: 0,
       angSpeed: 6 + rng() * 14,
     };
   }
 
-  // Expose embedded rebar cage for reinforced concrete pieces
-  let exposedRebarCount = 0;
-  if (piece.hasRebar && opts.rebar) {
-    const bendStrength = clamp(strength / 18, 0.45, 1.25);
-    exposedRebarCount = opts.rebar.exposeForBody(
-      piece.bodyId,
-      impactCenter,
-      bendStrength,
-    );
-  }
-
-  return {
-    originalBodyId: piece.bodyId,
-    chunks,
-    clingingLocalIndices,
-    clingingCount: clingingLocalIndices.length,
-    debris,
-    exposedRebarCount,
-  };
+  return debris;
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +603,7 @@ export function generateImpactChips(
         sprayDir[1] * spd,
         sprayDir[2] * spd + 0.8 + rng() * 1.8,
       ],
-      size: 0.05 + rng() * 0.09, // 0.05..0.14 m
+      size: chipSize(rng),
       kind: DebrisKind.ConcreteChip,
       color: varyColor(color, rng),
       life: 22 + rng() * 16,
@@ -589,4 +613,148 @@ export function generateImpactChips(
   }
 
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Authored kit fragments (fragment-layout.ts, kit-fragments.ts)
+// ---------------------------------------------------------------------------
+
+/** A body's live pose, for a piece that breaks where it has fallen rather than where it stood. */
+export interface PiecePose {
+  pos: Vec3;
+  quat: Quat;
+  vel?: Vec3;
+  angVel?: Vec3;
+}
+
+export type KitFractureMode = FractureMode | 'ground';
+
+export interface KitFracturePieceOptions extends Omit<FracturePieceOptions, 'hullCount' | 'mode'> {
+  mode?: KitFractureMode;
+  /** The piece's live pose; its rest place and upright if absent. */
+  pose?: PiecePose;
+}
+
+function rotateByQuat(q: Quat, v: Vec3): Vec3 {
+  const [qx, qy, qz, qw] = q;
+  const tx = 2 * (qy * v[2] - qz * v[1]);
+  const ty = 2 * (qz * v[0] - qx * v[2]);
+  const tz = 2 * (qx * v[1] - qy * v[0]);
+  return [
+    v[0] + qw * tx + (qy * tz - qz * ty),
+    v[1] + qw * ty + (qz * tx - qx * tz),
+    v[2] + qw * tz + (qx * ty - qy * tx),
+  ];
+}
+
+/**
+ * Break a kit-drawn piece into its authored fragments: the cells of its layout, stretched to the
+ * piece as the kit mesh is and placed at its pose, so they fill exactly the box the piece filled
+ * and the drawn fragments line up with the panel they came from. Mass is shared by volume.
+ *
+ * Modes as fracturePiece: a blast, beam or ram detaches the fragments near the hit with the same
+ * exit cone and leaves the rest clinging (Static), and the chips and exposed rebar are the same.
+ * `'ground'` is a piece that has hit the ground or rubble hard after falling: every fragment comes
+ * free, carrying the piece's own velocity with a small spread away from its centre, and the
+ * piece's rebar cage stays as it is (the fragments carry their own stubs).
+ */
+export function fractureKitPiece(
+  piece: HeroPieceMeta,
+  shapes: readonly KitFragmentShape[],
+  nominal: Vec3,
+  opts: KitFracturePieceOptions,
+): FracturePieceResult {
+  const mode: KitFractureMode = opts.mode ?? 'blast';
+  const ground = mode === 'ground';
+  const impactCenter = opts.impactCenter;
+  const impactRadius = Math.max(0.05, opts.impactRadius);
+  const strength = Math.max(0, opts.strength);
+  const rng = createRng(opts.seed !== undefined ? opts.seed >>> 0 : hashSeed(piece.bodyId + 7, shapes.length, Math.round(impactCenter[2] * 100)));
+  const quarter = shapes[0]?.quarter ?? 0;
+  const tn: Vec3 = quarter & 1 ? [nominal[1], nominal[0], nominal[2]] : [nominal[0], nominal[1], nominal[2]];
+  const k: Vec3 = [piece.halfExtents[0] / tn[0], piece.halfExtents[1] / tn[1], piece.halfExtents[2] / tn[2]];
+  const pose: PiecePose = opts.pose ?? { pos: piece.pos, quat: [0, 0, 0, 1] };
+
+  const hasDir = opts.impactDir !== undefined && Math.hypot(opts.impactDir[0], opts.impactDir[1], opts.impactDir[2]) > 1e-5;
+  const dir: Vec3 | null = hasDir ? normalize3(opts.impactDir![0], opts.impactDir![1], opts.impactDir![2]) : null;
+
+  const clearMask = BodyFlag.Static | BodyFlag.Sleeping | BodyFlag.WakePending | BodyFlag.Parked | BODY_HEAT_MASK;
+  const baseFlags = ((piece.flags & ~clearMask) | BodyFlag.FracturedChunk) >>> 0;
+  const totalMass = Math.max(piece.dynamicMass, 1e-3);
+
+  const placed = shapes.map((s) => {
+    const local: Vec3 = [s.com[0] * k[0], s.com[1] * k[1], s.com[2] * k[2]];
+    const off = rotateByQuat(pose.quat, local);
+    const pos: Vec3 = [pose.pos[0] + off[0], pose.pos[1] + off[1], pose.pos[2] + off[2]];
+    const dx = pos[0] - impactCenter[0];
+    const dy = pos[1] - impactCenter[1];
+    const dz = pos[2] - impactCenter[2];
+    const dist = Math.hypot(dx, dy, dz);
+    let effDist = dist;
+    if (mode === 'beam' && dir) {
+      const along = dx * dir[0] + dy * dir[1] + dz * dir[2];
+      const perp = Math.hypot(dx - dir[0] * along, dy - dir[1] * along, dz - dir[2] * along);
+      if (Math.abs(along) <= impactRadius * 2.2) effDist = Math.min(dist, perp);
+    }
+    return { s, pos, off, effDist };
+  });
+
+  // Which fragments come free: all of them on the ground; near the hit otherwise (at least one).
+  const detached = placed.map((p) => ground || p.effDist <= impactRadius * (0.92 + rng() * 0.16));
+  if (!detached.some(Boolean) && placed.length > 0) {
+    let best = 0;
+    for (let i = 1; i < placed.length; i++) if (placed[i].effDist < placed[best].effDist) best = i;
+    detached[best] = true;
+  }
+
+  const chunks: BodySpawn[] = [];
+  const clingingLocalIndices: number[] = [];
+  const detachedCenters: Vec3[] = [];
+  const baseVel: Vec3 = pose.vel ?? [0, 0, 0];
+  const baseAng: Vec3 = pose.angVel ?? [0, 0, 0];
+  for (let i = 0; i < placed.length; i++) {
+    const { s, pos, off } = placed[i];
+    const halfExtents: Vec3 = [s.half[0] * k[0], s.half[1] * k[1], s.half[2] * k[2]];
+    const mass = totalMass * s.share;
+    if (!detached[i]) {
+      clingingLocalIndices.push(i);
+      chunks.push({ pos, quat: pose.quat, vel: [0, 0, 0], angVel: [0, 0, 0], halfExtents, mass, shapeId: s.shapeId, friction: 0.72, restitution: 0.05, flags: (baseFlags | BodyFlag.Static) >>> 0 });
+      continue;
+    }
+    detachedCenters.push(pos);
+    let vel: Vec3;
+    let angVel: Vec3;
+    if (ground) {
+      // Thrown apart by the landing: the piece's velocity, the energy of the hit spread outwards.
+      const out = normalize3(off[0], off[1], off[2] * 0.3, randomUnitVec(rng));
+      const kick = clamp(0.35 + strength * 0.07, 0.4, 2.6) * (0.7 + rng() * 0.6);
+      vel = [baseVel[0] + out[0] * kick, baseVel[1] + out[1] * kick, Math.max(baseVel[2], 0) + kick * (0.35 + rng() * 0.5)];
+      const spin = randomUnitVec(rng);
+      const rate = 0.8 + rng() * 2.2;
+      angVel = [baseAng[0] * 0.5 + spin[0] * rate, baseAng[1] * 0.5 + spin[1] * rate, baseAng[2] * 0.5 + spin[2] * rate];
+    } else {
+      const rad = normalize3(pos[0] - impactCenter[0], pos[1] - impactCenter[1], pos[2] - impactCenter[2], randomUnitVec(rng));
+      const cone = dir
+        ? normalize3(dir[0] * 0.65 + rad[0] * 0.35 + (rng() - 0.5) * 0.42, dir[1] * 0.65 + rad[1] * 0.35 + (rng() - 0.5) * 0.42, dir[2] * 0.65 + rad[2] * 0.35 + (rng() - 0.5) * 0.32 + 0.16, rad)
+        : normalize3(rad[0] + (rng() - 0.5) * 0.38, rad[1] + (rng() - 0.5) * 0.38, rad[2] + (rng() - 0.5) * 0.28 + 0.18, rad);
+      const proximity = clamp(1.15 - 0.45 * (placed[i].effDist / impactRadius), 0.58, 1.15);
+      const strengthScale = 0.68 + 0.62 * clamp(strength / 22, 0, 1.2);
+      // (big authored pieces leave slower than the small grid cells did)
+      const speed = strength <= 0 ? 0 : clamp((5.2 + rng() * 4.8) * proximity * strengthScale, 4.0, 13.0);
+      vel = [cone[0] * speed, cone[1] * speed, cone[2] * speed];
+      const spin = randomUnitVec(rng);
+      const rate = 1.5 + rng() * 3.5;
+      angVel = [spin[0] * rate, spin[1] * rate, spin[2] * rate];
+    }
+    chunks.push({ pos, quat: pose.quat, vel, angVel, halfExtents, mass, shapeId: s.shapeId, friction: 0.68, restitution: 0.06, flags: baseFlags });
+  }
+
+  const debris = burstChips(piece, rng, detachedCenters, detachedCenters.length / Math.max(1, placed.length), strength, impactCenter, dir,
+    ground ? 0.15 : 0.5, pose.pos);
+
+  let exposedRebarCount = 0;
+  if (!ground && piece.hasRebar && opts.rebar) {
+    exposedRebarCount = opts.rebar.exposeForBody(piece.bodyId, impactCenter, clamp(strength / 18, 0.45, 1.25));
+  }
+  return { originalBodyId: piece.bodyId, chunks, clingingLocalIndices, clingingCount: clingingLocalIndices.length, debris, exposedRebarCount };
 }

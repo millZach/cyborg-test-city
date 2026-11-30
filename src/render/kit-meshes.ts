@@ -18,6 +18,8 @@ import {
   max,
   mix,
   mx_fractal_noise_float,
+  mx_noise_float,
+  mx_worley_noise_float,
   normalGeometry,
   normalize,
   positionGeometry,
@@ -31,6 +33,7 @@ import {
   transformNormalToView,
   uint,
   uniform,
+  uniformArray,
   varying,
   vec2,
   vec3,
@@ -51,13 +54,15 @@ import {
   listKitInstances,
   viewConeHalfAngle,
   WINDOW_PIER,
+  type KitGeometryData,
   type KitMaterialName,
   type KitMeshName,
 } from './building-kit.ts';
-import type { LoadedKit } from './building-kit-glb.ts';
+import { fragmentNodeName, type LoadedKit } from './building-kit-glb.ts';
+import { kitFragmentShape, type KitHullLibrary } from '../destruction/kit-fragments.ts';
 import { skyColor } from './golden-hour.ts';
 import { AO_PREPASS_SKIP } from './post-pipeline.ts';
-import { boxProject, precastToneNode, toneGrey, toneKeepHue, type ScannedTextures } from './scanned-textures.ts';
+import { boxProject, precastToneNode, toneGrey, toneKeepHue, triplanar, type ScannedTextures } from './scanned-textures.ts';
 import { rotateByQuat, stencilInkNode, type N } from './tsl-helpers.ts';
 
 /** district-v2.ts BRICK_TONE_START: rc-concrete buildings with a tone from 3 up have punched windows. */
@@ -265,6 +270,11 @@ export class KitMeshes {
     this.listedAttr.needsUpdate = true;
   }
 
+  /** Each body's painted-number placement (world-v2-render.ts syncBuildingNumbers), once built. */
+  inkArrays(): { a: Float32Array; b: Float32Array } | null {
+    return this.ink;
+  }
+
   /** What the kit drew from, its triangles per node and its instance counts, for the tools. */
   report(): { summary: string; glassTowers: number[]; from: Record<string, string>; triangles: Record<string, number>; listed: Record<string, number>; total: Record<string, number> } {
     const listed: Record<string, number> = {};
@@ -305,7 +315,7 @@ export class KitMeshes {
    * the beams' heat.
    */
   private createMaterial(name: KitMeshName, dressing: boolean, standingOnly: boolean): THREE.MeshStandardNodeMaterial {
-    const { bodyNode, textures: T } = this.opts;
+    const { bodyNode } = this.opts;
     const spec = KIT_NODES[name];
     const inst: N = attribute('aKitInst', 'vec4');
     const bodyId: N = uint(inst.x);
@@ -355,38 +365,74 @@ export class KitMeshes {
 
     const material = new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(show, worldPos, vec3(0, 0, -5000));
-    const vLocal: N = varying(local);
-    const vN: N = varying(nLocal);
-    const vQuat: N = varying(quat);
-    const paintU: N = bitAnd(shiftRight(flagsU, uint(BODY_PAINT_SHIFT)), uint(0x0f));
-    const heatF: N = float(bitAnd(shiftRight(flagsU, uint(BODY_HEAT_SHIFT)), uint(0xff))).div(255.0);
-    const vBody: N = varying(vec4(float(paintU), heatF, fract(sin(float(bodyId).mul(12.9898).add(78.233)).mul(43758.5453)), 0));
-    const vMat: N = varying(attribute('aKitMat', 'float'));
-    const vCol: N = varying(attribute('aKitCol', 'vec3'));
-    const is = (slot: KitMaterialName): N => abs(vMat.sub(KIT_MATERIALS.indexOf(slot))).lessThan(0.5);
+    shadeKit(material, this.opts, name, { local, nLocal, quat, flagsU, hashId: bodyId });
+    return material;
+  }
+}
 
-    const pc = boxProject(T.precast, vLocal, vN);
-    const st = boxProject(T.steel, vLocal, vN);
-    const dw = boxProject(T.drywall, vLocal, vN);
-    const pcMod: N = toneKeepHue(T.precast, pc.albedo, vec3(1, 1, 1));
-    const vary: N = float(0.95).add(vBody.z.mul(0.1));
-    let col: N = precastToneNode(vBody.x).mul(pcMod).mul(vary);
-    let rough: N = float(0.84);
-    let metal: N = float(0.02);
-    col = select(is('sealant'), vec3(0.075, 0.075, 0.08), col);
-    col = select(is('concrete_cast'), vec3(0.5, 0.48, 0.45).mul(pcMod).mul(vary), col);
+/** What the kit shading reads from a vertex stage: the piece-frame position and normal, the pose and the body. */
+interface KitStage {
+  /** Position in the piece's own frame at its live size (m). */
+  local: N;
+  /** Normal in the piece's own frame. */
+  nLocal: N;
+  /** The piece's orientation. */
+  quat: N;
+  /** The body's flags (paint tone, heat). */
+  flagsU: N;
+  /** The body the wear and staining noise is seeded from (a fragment uses its parent's). */
+  hashId: N;
+}
+
+/**
+ * One kit node's surface: the slot's material from the scans, the baked occlusion, wear and grime,
+ * water staining, the painted number, the beams' heat, and the broken faces and rebar of the
+ * pre-broken fragments. Shared by the kit meshes and their fragments, so a panel and the pieces it
+ * breaks into wear the same surface in the same place.
+ */
+function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptions, name: KitMeshName | 'fragment', stage: KitStage): void {
+  const { textures: T } = opts;
+  const { flagsU } = stage;
+  const vLocal: N = varying(stage.local);
+  const vN: N = varying(stage.nLocal);
+  const vQuat: N = varying(stage.quat);
+  const paintU: N = bitAnd(shiftRight(flagsU, uint(BODY_PAINT_SHIFT)), uint(0x0f));
+  const heatF: N = float(bitAnd(shiftRight(flagsU, uint(BODY_HEAT_SHIFT)), uint(0xff))).div(255.0);
+  const vBody: N = varying(vec4(float(paintU), heatF, fract(sin(float(stage.hashId).mul(12.9898).add(78.233)).mul(43758.5453)), 0));
+  const vMat: N = varying(attribute('aKitMat', 'float'));
+  const vCol: N = varying(attribute('aKitCol', 'vec3'));
+  const is = (slot: KitMaterialName): N => abs(vMat.sub(KIT_MATERIALS.indexOf(slot))).lessThan(0.5);
+
+  // A fragment carries only precast, sealant, cast concrete, broken faces and rebar: its shader
+  // leaves out the kit's steel, drywall, ceiling, plant, louvre, wood, aluminium and spandrel glass,
+  // and the kit's own nodes leave out the broken faces. Both stay small to compile: a big fragment
+  // shader still compiling as the flight began doubled the hitch there (fly:time, measured).
+  const frag = name === 'fragment';
+  const pc = boxProject(T.precast, vLocal, vN);
+  const st = frag ? null : boxProject(T.steel, vLocal, vN);
+  const dw = frag ? null : boxProject(T.drywall, vLocal, vN);
+  const broken = frag ? triplanar(T.broken, vLocal, vN) : null;
+  const pcMod: N = toneKeepHue(T.precast, pc.albedo, vec3(1, 1, 1));
+  const vary: N = float(0.95).add(vBody.z.mul(0.1));
+  let col: N = precastToneNode(vBody.x).mul(pcMod).mul(vary);
+  let rough: N = float(0.84);
+  let metal: N = float(0.02);
+  col = select(is('sealant'), vec3(0.075, 0.075, 0.08), col);
+  col = select(is('concrete_cast'), vec3(0.5, 0.48, 0.45).mul(pcMod).mul(vary), col);
+  rough = select(is('sealant'), float(0.6), rough);
+  // (in the ceiling, `louvre` is the troffer and diffuser faces: a soft office light, kit author's note)
+  const lamp: N = name === 'slab_ceiling' ? is('louvre') : float(0).greaterThan(1);
+  let bump: N = select(is('precast').or(is('concrete_cast')), pc.bump.mul(0.55), vec3(0, 0, 0));
+  if (st && dw) {
     // (structural steel is painted: a grey dielectric coat, not bare metal)
     col = select(is('steel'), vec3(0.3, 0.31, 0.32).mul(toneGrey(T.steel, st.albedo, vec3(1, 1, 1))), col);
     col = select(is('drywall'), vec3(0.78, 0.76, 0.72).mul(toneGrey(T.drywall, dw.albedo, vec3(1, 1, 1))), col);
     col = select(is('ceiling'), vec3(0.8, 0.8, 0.78), col);
     col = select(is('plant_metal'), vec3(0.5, 0.52, 0.53), col);
-    // (in the ceiling, `louvre` is the troffer and diffuser faces: a soft office light, kit author's note)
-    const lamp: N = name === 'slab_ceiling' ? is('louvre') : float(0).greaterThan(1);
     col = select(is('louvre'), select(lamp, vec3(0.55, 0.55, 0.53), vec3(0.1, 0.105, 0.11)), col);
     col = select(is('wood'), vec3(0.42, 0.3, 0.2), col);
     // Anodised aluminium: a satin mid-grey that catches the low sun, not a mirror (no environment map).
     col = select(is('aluminium'), vec3(0.4, 0.42, 0.44), col);
-    rough = select(is('sealant'), float(0.6), rough);
     rough = select(is('steel'), float(0.5), rough);
     rough = select(is('drywall').or(is('ceiling')), float(0.9), rough);
     rough = select(is('plant_metal'), float(0.45), rough);
@@ -397,54 +443,440 @@ export class KitMeshes {
     metal = select(is('plant_metal'), float(0.6), metal);
     metal = select(is('louvre'), float(0.4), metal);
     metal = select(is('aluminium'), float(0.35), metal);
-    const bump: N = select(is('steel'), st.bump.mul(0.3), select(is('drywall'), dw.bump.mul(0.25),
-      select(is('precast').or(is('concrete_cast')), pc.bump.mul(0.55), vec3(0, 0, 0))));
+    bump = select(is('steel'), st.bump.mul(0.3), select(is('drywall'), dw.bump.mul(0.25), bump));
+  }
 
-    // The baked vertex colours: occlusion, chipped edges a touch paler, grime washed down from sills.
-    col = col.mul(mix(float(1), vCol.x, 0.85));
-    col = mix(col, col.mul(1.18).add(0.03), vCol.y.mul(0.5));
-    // Water staining: the baked grime mask (B) gates a vertical streak noise run in the piece's own
-    // frame (narrow across, long down the face), over a broad mottle across whole panels (kit author's note).
-    const across: N = vLocal.x.add(vLocal.y);
-    const streakN: N = mx_fractal_noise_float(vec3(across.mul(3.2), vLocal.z.mul(0.35), vBody.z.mul(31.0)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
-    const mottle: N = mx_fractal_noise_float(vec3(across.mul(0.45), vLocal.z.mul(0.6), vBody.z.mul(17.0).add(5.0)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
-    const concrete: N = is('precast').or(is('concrete_cast'));
-    const stain: N = clamp(vCol.z.mul(smoothstep(0.35, 0.75, streakN).mul(1.1).add(0.25)).add(smoothstep(0.45, 0.8, mottle).mul(0.32)), 0, 1)
-      .mul(select(concrete, float(1), float(0.5)));
-    col = mix(col, col.mul(vec3(0.6, 0.55, 0.47)), stain.mul(0.75));
+  // The broken faces of the pre-broken fragments (building-kit/build_fragments.py): the gravel
+  // concrete scan, greyer and paler than the weathered skin, with aggregate picked out, and rusted
+  // rebar stubs. Their vertex colours carry occlusion only.
+  if (broken) {
+    const agg: N = mx_worley_noise_float(vLocal.mul(26.0));
+    const stone: N = smoothstep(0.34, 0.18, agg);
+    const stoneTone: N = mx_noise_float(vLocal.mul(11.0)).mul(0.5).add(0.5);
+    const paste: N = toneGrey(T.broken, broken.albedo, vec3(0.62, 0.6, 0.56));
+    const fractureCol: N = mix(paste, mix(vec3(0.27, 0.25, 0.22), vec3(0.6, 0.56, 0.5), stoneTone), stone.mul(0.55));
+    col = select(is('fracture'), fractureCol, col);
+    const rust: N = mx_noise_float(vLocal.mul(40.0)).mul(0.5).add(0.5);
+    col = select(is('rebar'), mix(vec3(0.16, 0.08, 0.045), vec3(0.34, 0.17, 0.07), rust), col);
+    bump = select(is('fracture'), broken.bump.mul(0.9), bump);
+    rough = select(is('fracture'), float(0.96), rough);
+    rough = select(is('rebar'), float(0.7), rough);
+    metal = select(is('rebar'), float(0.3), metal);
+  }
 
-    // The building's painted number, as on the boxes: each body's ink placement read in the piece's frame.
-    const inkA: N = varying(attribute('aInkA', 'vec4'));
-    const inkB: N = varying(attribute('aInkB', 'vec4'));
-    const inkRight: N = inkA.zw;
-    const facesOut: N = dot(vN.xy, vec2(inkRight.y, inkRight.x.negate())).greaterThan(0.5);
-    const ink: N = stencilInkNode(this.opts.digitAtlas, inkA.x.add(dot(vLocal.xy, inkRight)), inkA.y.add(vLocal.z), inkB.y, inkB.x.sub(1.0))
-      .mul(select(inkB.x.greaterThan(0.5).and(facesOut).and(concrete), float(1), float(0)));
-    col = mix(col, vec3(0.05, 0.05, 0.055), ink.mul(0.92));
-    rough = mix(rough, float(0.9), ink);
+  // The baked vertex colours: occlusion, chipped edges a touch paler, grime washed down from sills.
+  col = col.mul(mix(float(1), vCol.x, 0.85));
+  col = mix(col, col.mul(1.18).add(0.03), vCol.y.mul(0.5));
+  // Water staining: the baked grime mask (B) gates a vertical streak noise run in the piece's own
+  // frame (narrow across, long down the face), over a broad mottle across whole panels (kit author's note).
+  const across: N = vLocal.x.add(vLocal.y);
+  const streakN: N = mx_fractal_noise_float(vec3(across.mul(3.2), vLocal.z.mul(0.35), vBody.z.mul(31.0)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
+  const mottle: N = mx_fractal_noise_float(vec3(across.mul(0.45), vLocal.z.mul(0.6), vBody.z.mul(17.0).add(5.0)), 3, 2, 0.5, 1).mul(0.5).add(0.5);
+  const concrete: N = is('precast').or(is('concrete_cast'));
+  const stain: N = clamp(vCol.z.mul(smoothstep(0.35, 0.75, streakN).mul(1.1).add(0.25)).add(smoothstep(0.45, 0.8, mottle).mul(0.32)), 0, 1)
+    .mul(select(concrete, float(1), float(0.5)));
+  col = mix(col, col.mul(vec3(0.6, 0.55, 0.47)), stain.mul(0.75));
 
-    const nWorld: N = normalize(rotateByQuat(vQuat, normalize(vN.add(bump))));
-    // Spandrel glass: opaque back-painted glass, dark, reflecting the sky as the windows do.
+  // The building's painted number, as on the boxes: each body's ink placement read in the piece's frame.
+  const inkA: N = varying(attribute('aInkA', 'vec4'));
+  const inkB: N = varying(attribute('aInkB', 'vec4'));
+  const inkRight: N = inkA.zw;
+  const facesOut: N = dot(vN.xy, vec2(inkRight.y, inkRight.x.negate())).greaterThan(0.5);
+  const ink: N = stencilInkNode(opts.digitAtlas, inkA.x.add(dot(vLocal.xy, inkRight)), inkA.y.add(vLocal.z), inkB.y, inkB.x.sub(1.0))
+    .mul(select(inkB.x.greaterThan(0.5).and(facesOut).and(concrete), float(1), float(0)));
+  col = mix(col, vec3(0.05, 0.05, 0.055), ink.mul(0.92));
+  rough = mix(rough, float(0.9), ink);
+
+  const nWorld: N = normalize(rotateByQuat(vQuat, normalize(vN.add(bump))));
+  // Spandrel glass: opaque back-painted glass, dark, reflecting the sky as the windows do.
+  let glassEmissive: N = vec3(0, 0, 0);
+  if (!frag) {
     const spandrel: N = is('spandrel_glass');
     const eye: N = normalize(cameraPosition.sub(positionWorld));
     const ndv: N = clamp(dot(nWorld, eye), 0, 1);
     const fres: N = float(0.04).add(float(0.96).mul(pow(float(1).sub(ndv), 5)));
     const rDir: N = reflect(eye.negate(), nWorld);
-    const glassRefl: N = mix(vec3(0.12, 0.12, 0.115), skyColor(rDir, this.opts.sunDir, false), smoothstep(-0.06, 0.28, rDir.z));
+    const glassRefl: N = mix(vec3(0.12, 0.12, 0.115), skyColor(rDir, opts.sunDir, false), smoothstep(-0.06, 0.28, rDir.z));
     col = select(spandrel, vec3(0.025, 0.035, 0.04), col);
     rough = select(spandrel, float(0.08), rough);
+    glassEmissive = select(spandrel, glassRefl.mul(vec3(0.62, 0.72, 0.78)).mul(fres.mul(0.8).add(0.12)), vec3(0, 0, 0));
+  }
 
-    // Heated by the beams: the same blackbody ramp as the boxes, simplified.
-    const heat: N = vBody.y;
-    const glow: N = mix(mix(vec3(0.55, 0.02, 0.0), vec3(2.8, 0.48, 0.03), smoothstep(0.02, 0.48, heat)), vec3(4.8, 1.85, 0.2), smoothstep(0.48, 0.84, heat));
+  // Heated by the beams: the same blackbody ramp as the boxes, simplified.
+  const heat: N = vBody.y;
+  const glow: N = mix(mix(vec3(0.55, 0.02, 0.0), vec3(2.8, 0.48, 0.03), smoothstep(0.02, 0.48, heat)), vec3(4.8, 1.85, 0.2), smoothstep(0.48, 0.84, heat));
 
-    material.colorNode = col;
-    material.roughnessNode = rough;
-    material.metalnessNode = metal;
-    material.emissiveNode = glow.mul(smoothstep(0.02, 0.08, heat))
-      .add(select(lamp, vec3(0.2, 0.19, 0.17), vec3(0, 0, 0)))
-      .add(select(spandrel, glassRefl.mul(vec3(0.62, 0.72, 0.78)).mul(fres.mul(0.8).add(0.12)), vec3(0, 0, 0)));
-    material.normalNode = transformNormalToView(nWorld);
+  material.colorNode = col;
+  material.roughnessNode = rough;
+  material.metalnessNode = metal;
+  material.emissiveNode = glow.mul(smoothstep(0.02, 0.08, heat))
+    .add(select(lamp, vec3(0.2, 0.19, 0.17), vec3(0, 0, 0)))
+    .add(glassEmissive);
+  material.normalNode = transformNormalToView(nWorld);
+}
+
+// ---------------------------------------------------------------------------
+// The pre-broken fragments (destruction/kit-fragments.ts, precast-fragments.glb)
+// ---------------------------------------------------------------------------
+
+/** The fragments' meshes and the physics shapes they are drawn on. */
+export interface KitFragmentSource {
+  lib: KitHullLibrary;
+  /** Per `<node>__<i>`: the fragment's mesh in the kit node's nominal frame. */
+  meshes: Map<string, KitGeometryData>;
+}
+
+/** Fragments farther than this (m) from the eye are drawn as their planar physics cell, not their detailed mesh. */
+export const FRAGMENT_DETAIL_DISTANCE = 60;
+/** How far (m) beyond the cut a fragment's spawn place may lie and still be listed for detail: it may have flown nearer. */
+const FRAGMENT_LIST_MARGIN = 30;
+
+/** One drawn list: a mesh and its per-instance attributes (body, parent, quarter, shape; the parent's ink). */
+interface FragmentDraw {
+  geometry: THREE.InstancedBufferGeometry;
+  mesh: THREE.Mesh;
+  a: THREE.InstancedBufferAttribute;
+  inkA: THREE.InstancedBufferAttribute;
+  inkB: THREE.InstancedBufferAttribute;
+  count: number;
+}
+
+/** Every body of one fragment: drawn as the planar cell (all of them) and the detailed mesh (those near). */
+interface FragmentList {
+  far: FragmentDraw;
+  near: FragmentDraw;
+  /** Per instance, 12 floats: body, parent, quarter, shape, ink A (4), ink B (4); and its spawn place. */
+  rows: number[];
+  at: number[];
+}
+
+/**
+ * A fragment's planar physics cell as a kit-frame mesh: the far drawing of every fragment, and the
+ * near one of a fragment the GLB lacks. Faces on the part's own box keep the precast surface; faces
+ * on a cut are broken concrete.
+ */
+function cellGeometry(lib: KitHullLibrary, shapeId: number): KitGeometryData {
+  const shape = kitFragmentShape(lib, shapeId)!;
+  const t = lib.hulls.templates[shapeId - 1];
+  const p: number[] = [], n: number[] = [], m: number[] = [];
+  const fracture = KIT_MATERIALS.indexOf('fracture');
+  for (const f of t.faces) {
+    const onBox = Math.max(Math.abs(f.normal[0]), Math.abs(f.normal[1]), Math.abs(f.normal[2])) > 0.9999;
+    for (let i = 1; i < f.verts.length - 1; i++) {
+      for (const k of [f.verts[0], f.verts[i], f.verts[i + 1]]) {
+        const v = t.verts[k];
+        p.push(shape.com[0] + v[0] * shape.half[0], shape.com[1] + v[1] * shape.half[1], shape.com[2] + v[2] * shape.half[2]);
+        n.push(f.normal[0] / shape.half[0], f.normal[1] / shape.half[1], f.normal[2] / shape.half[2]);
+        m.push(onBox ? 0 : fracture);
+      }
+    }
+  }
+  for (let i = 0; i < n.length; i += 3) {
+    const l = Math.hypot(n[i], n[i + 1], n[i + 2]) || 1;
+    n[i] /= l; n[i + 1] /= l; n[i + 2] /= l;
+  }
+  const count = p.length / 3;
+  return {
+    positions: new Float32Array(p),
+    normals: new Float32Array(n),
+    uvs: new Float32Array(count * 2),
+    colors: new Float32Array(count * 3).map((_, i) => (i % 3 === 0 ? 0.9 : 0)),
+    materials: new Float32Array(m),
+    index: null,
+  };
+}
+
+/**
+ * Draws every authored fragment body: near the eye with its fragment's detailed mesh (the kit's
+ * outer surface where the part was finished, jagged broken concrete and rebar where it was cut),
+ * farther than FRAGMENT_DETAIL_DISTANCE as its planar physics cell. Per fragment (its four
+ * quarter-turn shapes together) one list for each, holding only the bodies of that fragment
+ * (world-v2.ts tells it which, as they spawn). The near lists are rebuilt as the eye moves, from
+ * the fragments' spawn places; the shaders make the exact cut on the live position, so a fragment
+ * is drawn once. Every list shares one material per drawing, warmed at load, so a break
+ * mid-collapse never compiles a pipeline.
+ *
+ * The vertex stage stretches the mesh as the kit stretches its node (k = the body's live half
+ * extents over the fragment's nominal ones) about the fragment's centre of mass, and poses it by
+ * the body. The surface is shaded in the parent piece's frame and seeded by the parent body, so a
+ * fragment wears exactly the texture, wear, staining and number the panel had where it came from.
+ */
+export class KitFragmentMeshes {
+  /** Every fragment mesh, in the scene: world-v2-render.ts compiles it while the city loads. */
+  readonly group = new THREE.Group();
+  private readonly lists = new Map<string, FragmentList>();
+  private readonly geometries = new Map<string, Record<string, THREE.BufferAttribute | null>>();
+  /** One material for both drawings (fewer pipelines to compile): a far instance stores its parent as -(parent + 1). */
+  private material: THREE.MeshStandardNodeMaterial | null = null;
+  private total = 0;
+  private readonly listedAt = new THREE.Vector3(1e9, 1e9, 1e9);
+  /** Frames left in which every list is drawn (its one hidden instance), so each sets up while the city loads. */
+  private warmFrames = 8;
+
+  constructor(
+    private readonly opts: KitMeshesOptions,
+    private readonly source: KitFragmentSource,
+    private readonly ink: () => { a: Float32Array; b: Float32Array } | null,
+    /** The eye the detail cut is measured from (KitMeshes.uEye, set every frame). */
+    private readonly uEye: N,
+  ) {
+    this.opts.scene.add(this.group);
+    // (?fragwarm=0 skips the warm-up, for measuring)
+    if (new URLSearchParams(location.search).get('fragwarm') !== '0') this.warm();
+    else this.warmFrames = 0;
+  }
+
+  /**
+   * Every list is made now, each with one permanent hidden instance in slot 0 (body 0, the
+   * kinematic proxy, never drawn: its shape id cannot match), and all are drawn for the first few
+   * frames: the materials, their shadow pipelines and every mesh's bindings are set up while the
+   * city loads, not on the frame a piece first breaks (hitches of 0.1 to 1.5 s, measured).
+   */
+  private warm(): void {
+    for (const node of Object.keys(this.source.lib.sets) as (keyof KitHullLibrary['sets'])[]) {
+      for (const shape of this.source.lib.sets[node][0]) {
+        const l = this.list(shape.shapeId);
+        if (!l) continue;
+        for (const d of [l.far, l.near]) {
+          (d.a.array as Float32Array).set([0, 0, 0, 65535], 0);
+          d.count = 1;
+          d.geometry.instanceCount = 1;
+          d.mesh.visible = true;
+        }
+      }
+    }
+  }
+
+  /** Bodies that have just spawned as fragments, each with the body it broke from and where. */
+  add(frags: readonly { body: number; shapeId: number; parent: number; pos: readonly [number, number, number] }[]): void {
+    const ink = this.ink();
+    const eye = this.listedAt;
+    const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
+    const touched = new Map<FragmentDraw, number>();
+    const push = (d: FragmentDraw, row: ArrayLike<number>, far: boolean) => {
+      if (d.count >= d.a.count) this.grow(d);
+      const i = d.count++;
+      if (!touched.has(d)) touched.set(d, i);
+      (d.a.array as Float32Array).set([row[0], far ? -row[1] - 1 : row[1], row[2], row[3]], i * 4);
+      (d.inkA.array as Float32Array).set([row[4], row[5], row[6], row[7]], i * 4);
+      (d.inkB.array as Float32Array).set([row[8], row[9], row[10], row[11]], i * 4);
+    };
+    for (const f of frags) {
+      const shape = kitFragmentShape(this.source.lib, f.shapeId);
+      const l = shape ? this.list(f.shapeId) : null;
+      if (!shape || !l) continue;
+      const row = [f.body, f.parent, shape.quarter, f.shapeId, 0, 0, 0, 0, 0, 0, 0, 0];
+      if (ink) {
+        for (let c = 0; c < 4; c++) {
+          row[4 + c] = ink.a[f.parent * 4 + c];
+          row[8 + c] = ink.b[f.parent * 4 + c];
+        }
+      }
+      l.rows.push(...row);
+      l.at.push(f.pos[0], f.pos[1], f.pos[2]);
+      push(l.far, row, true);
+      const dx = f.pos[0] - eye.x, dy = f.pos[1] - eye.y, dz = f.pos[2] - eye.z;
+      if (dx * dx + dy * dy + dz * dz <= reach2) push(l.near, row, false);
+      this.total++;
+    }
+    for (const [d, from] of touched) this.upload(d, from);
+  }
+
+  /** Relist the detailed fragments near the eye once it has moved far enough (as KitMeshes.update). */
+  update(eye: THREE.Vector3): void {
+    if (this.warmFrames > 0 && --this.warmFrames === 0) {
+      for (const l of this.lists.values()) for (const d of [l.far, l.near]) d.mesh.visible = d.count > 1;
+    }
+    if (eye.distanceToSquared(this.listedAt) < KIT_RELIST_STEP * KIT_RELIST_STEP) return;
+    this.listedAt.copy(eye);
+    const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
+    for (const l of this.lists.values()) {
+      const d = l.near;
+      // (a fragment no body is drawing has nothing to relist: no upload, every 6 m of flight)
+      if (l.at.length === 0 && d.count <= 1) continue;
+      d.count = 1;
+      const n = l.at.length / 3;
+      for (let i = 0; i < n; i++) {
+        const dx = l.at[i * 3] - eye.x, dy = l.at[i * 3 + 1] - eye.y, dz = l.at[i * 3 + 2] - eye.z;
+        if (dx * dx + dy * dy + dz * dz > reach2) continue;
+        if (d.count >= d.a.count) this.grow(d);
+        const k = d.count++;
+        const r = i * 12;
+        (d.a.array as Float32Array).set(l.rows.slice(r, r + 4), k * 4);
+        (d.inkA.array as Float32Array).set(l.rows.slice(r + 4, r + 8), k * 4);
+        (d.inkB.array as Float32Array).set(l.rows.slice(r + 8, r + 12), k * 4);
+      }
+      this.upload(d, 0);
+    }
+  }
+
+  /** Forget every fragment (the world was reset). */
+  clear(): void {
+    for (const l of this.lists.values()) {
+      l.rows.length = 0;
+      l.at.length = 0;
+      for (const d of [l.far, l.near]) {
+        d.count = 1;
+        d.geometry.instanceCount = 1;
+        d.mesh.visible = this.warmFrames > 0;
+      }
+    }
+    this.total = 0;
+  }
+
+  /** Fragment bodies, how many are listed for detail, and how many lists draw them. */
+  report(): { bodies: number; near: number; lists: number; fromGlb: number } {
+    let near = 0, lists = 0;
+    for (const l of this.lists.values()) {
+      near += l.near.count - 1;
+      if (l.far.count > 1) lists++;
+    }
+    return { bodies: this.total, near, lists, fromGlb: this.source.meshes.size };
+  }
+
+  dispose(): void {
+    for (const l of this.lists.values()) {
+      for (const d of [l.far, l.near]) {
+        this.group.remove(d.mesh);
+        d.geometry.dispose();
+      }
+    }
+    this.lists.clear();
+    this.material?.dispose();
+  }
+
+  private upload(d: FragmentDraw, from: number): void {
+    for (const attr of [d.a, d.inkA, d.inkB]) {
+      attr.clearUpdateRanges();
+      attr.addUpdateRange(from * 4, Math.max(0, d.count - from) * 4);
+      attr.needsUpdate = true;
+    }
+    d.geometry.instanceCount = d.count;
+    d.mesh.visible = d.count > 1 || this.warmFrames > 0;
+  }
+
+  private vertexAttributes(shapeId: number, detail: boolean): Record<string, THREE.BufferAttribute | null> {
+    const shape = kitFragmentShape(this.source.lib, shapeId)!;
+    const name = fragmentNodeName(shape.node, shape.fragment);
+    const key = (detail ? 'near:' : 'far:') + name;
+    let attrs = this.geometries.get(key);
+    if (!attrs) {
+      // (the GLB's mesh is in the unturned kit frame; the cell is built from the unturned shape)
+      const unturned = this.source.lib.sets[shape.node][0][shape.fragment].shapeId;
+      const data = (detail ? this.source.meshes.get(name) : undefined) ?? cellGeometry(this.source.lib, unturned);
+      attrs = {
+        position: new THREE.BufferAttribute(data.positions, 3),
+        normal: new THREE.BufferAttribute(data.normals, 3),
+        aKitCol: new THREE.BufferAttribute(data.colors, 3),
+        aKitMat: new THREE.BufferAttribute(data.materials, 1),
+        index: data.index ? new THREE.BufferAttribute(data.index, 1) : null,
+      };
+      this.geometries.set(key, attrs);
+    }
+    return attrs;
+  }
+
+  private draw(shapeId: number, detail: boolean): FragmentDraw {
+    const geometry = new THREE.InstancedBufferGeometry();
+    for (const [name, attr] of Object.entries(this.vertexAttributes(shapeId, detail))) {
+      if (name === 'index') {
+        if (attr) geometry.setIndex(attr);
+      } else if (attr) geometry.setAttribute(name, attr);
+    }
+    const make = () => {
+      const x = new THREE.InstancedBufferAttribute(new Float32Array(32 * 4), 4);
+      x.setUsage(THREE.DynamicDrawUsage);
+      return x;
+    };
+    // (WebGPU allows 8 vertex buffers: 4 per vertex, these 3 per instance; each shape's centre and
+    // half extents come from a uniform array instead)
+    const [a, inkA, inkB] = [make(), make(), make()];
+    geometry.setAttribute('aFragA', a);
+    geometry.setAttribute('aInkA', inkA);
+    geometry.setAttribute('aInkB', inkB);
+    geometry.instanceCount = 0;
+    const mesh = new THREE.Mesh(geometry, this.sharedMaterial());
+    mesh.frustumCulled = false;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.visible = false;
+    this.group.add(mesh);
+    return { geometry, mesh, a, inkA, inkB, count: 0 };
+  }
+
+  /** The lists that draw `shapeId`: one pair per fragment, holding all four quarter turns (aFragA.z). */
+  private list(shapeId: number): FragmentList | null {
+    const shape = kitFragmentShape(this.source.lib, shapeId);
+    if (!shape) return null;
+    const key = shape.node + '/' + shape.fragment;
+    let l = this.lists.get(key);
+    if (l) return l;
+    l = { far: this.draw(shapeId, false), near: this.draw(shapeId, true), rows: [], at: [] };
+    this.lists.set(key, l);
+    return l;
+  }
+
+  /** Double a drawing's instance buffers (new GPU buffers, the old contents copied). */
+  private grow(d: FragmentDraw): void {
+    const names = ['aFragA', 'aInkA', 'aInkB'] as const;
+    const keys = ['a', 'inkA', 'inkB'] as const;
+    keys.forEach((k, i) => {
+      const old = d[k];
+      const arr = new Float32Array(old.array.length * 2);
+      arr.set(old.array as Float32Array);
+      const next = new THREE.InstancedBufferAttribute(arr, 4);
+      next.setUsage(THREE.DynamicDrawUsage);
+      d.geometry.setAttribute(names[i], next);
+      d[k] = next;
+      next.needsUpdate = true;
+    });
+  }
+
+  private sharedMaterial(): THREE.MeshStandardNodeMaterial {
+    if (this.material) return this.material;
+    const { bodyNode } = this.opts;
+    const fa: N = attribute('aFragA', 'vec4');
+    // Per shape id: centre of mass and half extents at nominal size, in the piece's frame.
+    const n = this.source.lib.hulls.templates.length + 1;
+    const coms = Array.from({ length: n }, () => new THREE.Vector4());
+    const halves = Array.from({ length: n }, () => new THREE.Vector4(1, 1, 1, 0));
+    for (const sh of this.source.lib.shapes) {
+      coms[sh.shapeId].set(sh.com[0], sh.com[1], sh.com[2], 0);
+      halves[sh.shapeId].set(sh.half[0], sh.half[1], sh.half[2], 0);
+    }
+    const shapeIndex: N = uint(fa.w);
+    const com: N = (uniformArray(coms, 'vec4').element(shapeIndex) as N).xyz;
+    const half: N = (uniformArray(halves, 'vec4').element(shapeIndex) as N).xyz;
+    const bodyId: N = uint(fa.x);
+    const quarter: N = fa.z;
+    const at = bodyId.mul(BODY_VEC4_COUNT);
+    const pos: N = bodyNode.element(at).xyz;
+    const quat: N = bodyNode.element(at.add(1));
+    const flagsU: N = floatBitsToUint(bodyNode.element(at.add(3)).w);
+    const halfAndShape: N = bodyNode.element(at.add(5));
+    const h: N = halfAndShape.xyz;
+    const hidden: N = bitAnd(flagsU, uint(BodyFlag.Parked | BodyFlag.Kinematic)).notEqual(uint(0));
+    // (a stale entry, a body id reused after a reset the list missed, is not drawn)
+    const shapeU: N = floatBitsToUint(halfAndShape.w);
+    const near: N = length(pos.sub(this.uEye)).lessThanEqual(FRAGMENT_DETAIL_DISTANCE);
+    const far: N = fa.y.lessThan(-0.5);
+    const parent: N = select(far, fa.y.negate().sub(1), fa.y);
+    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not()).and(select(far, near.not(), near));
+    const turn = (v: N): N => {
+      const q1: N = abs(quarter.sub(1)).lessThan(0.5);
+      const q2: N = abs(quarter.sub(2)).lessThan(0.5);
+      const q3: N = abs(quarter.sub(3)).lessThan(0.5);
+      return select(q1, vec3(v.y.negate(), v.x, v.z), select(q2, vec3(v.x.negate(), v.y.negate(), v.z), select(q3, vec3(v.y, v.x.negate(), v.z), v)));
+    };
+    const k: N = h.div(max(half, vec3(1e-4)));
+    const t: N = turn(positionGeometry);
+    const local: N = t.sub(com).mul(k);
+    const worldPos: N = rotateByQuat(quat, local).add(pos);
+    const nLocal: N = normalize(turn(normalGeometry).div(max(k, vec3(1e-4))));
+    const material = new THREE.MeshStandardNodeMaterial();
+    material.positionNode = select(show, worldPos, vec3(0, 0, -5000));
+    shadeKit(material, this.opts, 'fragment', { local: t.mul(k), nLocal, quat, flagsU, hashId: uint(parent) });
+    this.material = material;
     return material;
   }
 }
