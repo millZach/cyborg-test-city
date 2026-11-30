@@ -1029,6 +1029,7 @@ export class WorldV2 implements World {
       }
       if (frags.length > 0) this.v2Renderer.addKitFragments(frags);
     }
+    this.v2Renderer.setChunkParents(first, toSpawn.length, parents);
     this.v2Renderer.setBodyCount(this.solver.bodyCount);
     this.spawnedVoronoiChunksCount += toSpawn.length;
     return toSpawn.length;

@@ -18,9 +18,18 @@ export interface KitNodeSpec {
   z: FitMode;
   /** Hard triangle cap from the contract. */
   budget: number;
+  /**
+   * A part drawn on another piece's body (it adds no body): its long axis (X) is stretched to the
+   * piece's drawn half length, Y and Z are kept in metres, and the mesh is moved by `offset`
+   * (m, in the kit frame, before turning) from the piece's centre. Overrides `xy` and `z`.
+   */
+  ride?: { offset: Vec3 };
 }
 
-/** The nodes precast-kit.glb holds: the 15 of contract.md, then the 2 curtain-wall parts of contract-cw.md. */
+/**
+ * The nodes precast-kit.glb holds: the 15 of contract.md, the 2 curtain-wall parts of contract-cw.md,
+ * then the inside-corner pilaster and the roof upstand of the Downtown shapes.
+ */
 export const KIT_NODE_NAMES = [
   'facade_sill',
   'facade_sill_ground',
@@ -39,6 +48,8 @@ export const KIT_NODE_NAMES = [
   'mast',
   'cw_head',
   'cw_pilaster',
+  'facade_pilaster_inner',
+  'roof_upstand',
 ] as const;
 export type KitNodeName = (typeof KIT_NODE_NAMES)[number];
 
@@ -49,6 +60,14 @@ export type KitNodeName = (typeof KIT_NODE_NAMES)[number];
 export const WINDOW_PIER = 'window_pier';
 /** Every mesh the kit look draws: the GLB's nodes and the window pier. */
 export type KitMeshName = KitNodeName | typeof WINDOW_PIER;
+
+/**
+ * Where the roof upstand sits in its sill panel's frame (m, kit frame: outward -Y, Z up). The sill
+ * stands 0.02 m above its floor line with a 0.47 m half height, and the lower roof's slab top is
+ * 0.01 m under that line (massed-building.ts), so the upstand's foot is 0.50 m under the sill's
+ * centre; its 0.25 m depth runs from the panel's back face (+0.09) to 0.16 m in front.
+ */
+export const ROOF_UPSTAND_OFFSET: Vec3 = [0, -0.035, -0.35];
 
 export const KIT_NODES: Record<KitMeshName, KitNodeSpec> = {
   facade_sill: { name: 'facade_sill', nominal: [2.75, 0.09, 0.47], xy: 'scale', z: 'scale', budget: 400 },
@@ -68,6 +87,10 @@ export const KIT_NODES: Record<KitMeshName, KitNodeSpec> = {
   mast: { name: 'mast', nominal: [0.18, 0.18, 2.0], xy: 'scale', z: 'scale', budget: 400 },
   cw_head: { name: 'cw_head', nominal: [2.75, 0.07, 0.3], xy: 'scale', z: 'scale', budget: 250 },
   cw_pilaster: { name: 'cw_pilaster', nominal: [0.16, 0.16, 1.78], xy: 'scale', z: 'scale', budget: 160 },
+  // (the outer pilaster's box: the L-section's open quadrant is -X -Y, turned toward the missing bay)
+  facade_pilaster_inner: { name: 'facade_pilaster_inner', nominal: [0.16, 0.16, 1.78], xy: 'scale', z: 'scale', budget: 200 },
+  // (rides on the tier wall's lowest panel, ROOF_UPSTAND_OFFSET from its centre)
+  roof_upstand: { name: 'roof_upstand', nominal: [3.0, 0.125, 0.15], xy: 'metres', z: 'metres', budget: 200, ride: { offset: ROOF_UPSTAND_OFFSET } },
   // (in the sill's own frame, in metres: it is drawn only while the sill stands, at its rest size)
   window_pier: { name: 'window_pier', nominal: [1, 1, 1], xy: 'metres', z: 'metres', budget: 200 },
 };
@@ -94,6 +117,7 @@ export type KitMaterialName = (typeof KIT_MATERIALS)[number];
 /** Long walls are authored long along X with their outward face to -Y: they are turned to face out. */
 const FACING: ReadonlySet<KitNodeName> = new Set<KitNodeName>([
   'facade_sill', 'facade_sill_ground', 'facade_head', 'cw_head', 'parapet', 'core_wall', 'partition', 'plant_wall',
+  'roof_upstand',
 ]);
 
 export interface KitPieceInput {
@@ -117,6 +141,77 @@ export interface KitBuildingInfo {
   bays?: { nx: number; ny: number; h: readonly number[] };
 }
 
+/** A height-map building's grid: the bay (bx, by) under (x, y), unclamped (it may lie outside the building). */
+function bayIndex(b: NonNullable<KitBuildingInfo['bays']>, center: readonly [number, number], x: number, y: number): [number, number] {
+  return [Math.floor((x - center[0]) / (BAY_HALF * 2) + b.nx * 0.5), Math.floor((y - center[1]) / (BAY_HALF * 2) + b.ny * 0.5)];
+}
+
+/** The storeys standing on bay (bx, by) of a height-map building: 0 outside it. */
+function bayStoreys(b: NonNullable<KitBuildingInfo['bays']>, bx: number, by: number): number {
+  return bx < 0 || by < 0 || bx >= b.nx || by >= b.ny ? 0 : b.h[bx * b.ny + by];
+}
+
+/** The quarter turn that takes the kit's (-1, -1) diagonal to (dx, dy): turnQuarter's one, two and three turns. */
+function diagonalQuarter(dx: number, dy: number): number {
+  return dx < 0 ? (dy < 0 ? 0 : 3) : dy < 0 ? 1 : 2;
+}
+
+/**
+ * A corner pilaster's outside diagonal: from its building's centre for a box building, and from
+ * its grid node for a height-map building (massed-building.ts stands it 0.34 m off the node toward
+ * the open diagonal), as the quarter turn that points the kit's (-X, -Y) diagonal along it. The
+ * curtain-wall mullion's fin is authored on that diagonal (contract-cw.md).
+ */
+export function cornerQuarter(piece: KitPieceInput, building: KitBuildingInfo): number {
+  const b = building.bays;
+  let ox = building.center[0], oy = building.center[1];
+  if (b) {
+    const gx = Math.round((piece.pos[0] - building.center[0]) / (BAY_HALF * 2) + b.nx * 0.5);
+    const gy = Math.round((piece.pos[1] - building.center[1]) / (BAY_HALF * 2) + b.ny * 0.5);
+    ox = building.center[0] + (gx - b.nx * 0.5) * BAY_HALF * 2;
+    oy = building.center[1] + (gy - b.ny * 0.5) * BAY_HALF * 2;
+  }
+  return diagonalQuarter(piece.pos[0] < ox ? -1 : 1, piece.pos[1] < oy ? -1 : 1);
+}
+
+/**
+ * A pilaster of a height-map building at a re-entrant corner (three of the four bays round its grid
+ * node stand at its storey): the quarter turn that points the inside pilaster's open quadrant (-X -Y
+ * in the kit frame) at the missing bay, or null for an outside corner or a box building.
+ * massed-building.ts stands every corner pilaster 0.34 m off its node toward the open diagonal.
+ */
+export function reentrantQuarter(piece: KitPieceInput, building: KitBuildingInfo): number | null {
+  const b = building.bays;
+  if (!b) return null;
+  const gx = Math.round((piece.pos[0] - building.center[0]) / (BAY_HALF * 2) + b.nx * 0.5);
+  const gy = Math.round((piece.pos[1] - building.center[1]) / (BAY_HALF * 2) + b.ny * 0.5);
+  const nodeX = building.center[0] + (gx - b.nx * 0.5) * BAY_HALF * 2;
+  const nodeY = building.center[1] + (gy - b.ny * 0.5) * BAY_HALF * 2;
+  const dx = piece.pos[0] < nodeX ? -1 : 1;
+  const dy = piece.pos[1] < nodeY ? -1 : 1;
+  let standing = 0;
+  for (const bx of [gx - 1, gx]) for (const by of [gy - 1, gy]) if (bayStoreys(b, bx, by) > piece.storey) standing++;
+  const openStands = bayStoreys(b, dx < 0 ? gx - 1 : gx, dy < 0 ? gy - 1 : gy) > piece.storey;
+  if (standing !== 3 || openStands) return null;
+  return diagonalQuarter(dx, dy);
+}
+
+/** Outward unit vectors of the four quarter turns (KitAssignment.quarter). */
+const OUTWARD: readonly (readonly [number, number])[] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+/**
+ * A tier wall's lowest panel rising out of a lower roof: the bay on its open side is a roof at this
+ * storey's floor (it stands exactly `storey` storeys, and at least one). A courtyard at ground level
+ * and the outer walls are not.
+ */
+export function risesOutOfRoof(piece: KitPieceInput, building: KitBuildingInfo): boolean {
+  const b = building.bays;
+  if (!b || piece.face === undefined || piece.storey < 1) return false;
+  const [ox, oy] = OUTWARD[piece.face & 3];
+  const [bx, by] = bayIndex(b, building.center, piece.pos[0] + ox * 1.0, piece.pos[1] + oy * 1.0);
+  return bayStoreys(b, bx, by) === piece.storey;
+}
+
 /** The storeys standing on the bay under (x, y), or the building's own storeys for a box. */
 export function storeysAt(building: KitBuildingInfo, x: number, y: number): number {
   const b = building.bays;
@@ -136,6 +231,14 @@ export interface KitAssignment {
   desks: boolean;
   /** Window piers stand on it while it stands (a sill panel of a punched-window building). */
   piers: boolean;
+  /** A roof upstand rides on it (the lowest panel of a tier wall rising out of a lower roof): risesOutOfRoof. */
+  upstand: boolean;
+  /**
+   * Metres from the piece's centre to its bay's centre along its long axis, in the kit frame (+X):
+   * the window piers are drawn about the bay's centre, where the panes hang, not the panel's (a
+   * panel with one end set back at a re-entrant corner is off its bay's centre by half the setback).
+   */
+  pierShift: number;
   /**
    * Metres added to each end of the piece's long axis while it stands (drawing only; the solver's
    * box is unchanged): facade panels widen to leave the kit's 90 mm reveal at each 6 m grid line,
@@ -189,7 +292,7 @@ export function classifyKitPiece(piece: KitPieceInput, building: KitBuildingInfo
       desks = piece.storey < storeysAt(building, piece.pos[0], piece.pos[1]) - 1 && thin >= 0.9;
       break;
     case 'facade':
-      if (long < 0.3 && hz > 1.0) node = building.glassTower ? 'cw_pilaster' : 'facade_pilaster';
+      if (long < 0.3 && hz > 1.0) node = building.glassTower ? 'cw_pilaster' : reentrantQuarter(piece, building) !== null ? 'facade_pilaster_inner' : 'facade_pilaster';
       else if (hz >= 0.4) node = piece.storey === 0 ? 'facade_sill_ground' : 'facade_sill';
       else node = building.glassTower ? 'cw_head' : 'facade_head';
       break;
@@ -219,12 +322,35 @@ export function classifyKitPiece(piece: KitPieceInput, building: KitBuildingInfo
     const alongX = hx >= hy;
     const out = alongX ? piece.pos[1] - building.center[1] : piece.pos[0] - building.center[0];
     quarter = alongX ? (out > 0 ? 2 : 0) : out > 0 ? 1 : 3;
+  } else if (node === 'facade_pilaster_inner') {
+    quarter = reentrantQuarter(piece, building) ?? 0;
+  } else if (node === 'cw_pilaster') {
+    quarter = cornerQuarter(piece, building);
   } else if (node === 'girder' || node === 'hvac') {
     // (authored long along X: a piece long along Y takes a quarter turn)
     quarter = hy > hx ? 1 : 0;
   }
   const piers = building.punched && (node === 'facade_sill' || node === 'facade_sill_ground');
-  return { node, quarter, ceiling, desks, piers, extend };
+  const upstand = node === 'facade_sill' && risesOutOfRoof(piece, building);
+  const pierShift = piers ? bayCentreShift(piece, building, quarter) : 0;
+  return { node, quarter, ceiling, desks, piers, upstand, pierShift, extend };
+}
+
+/**
+ * A height-map wall piece's offset to its bay's centre along its long axis, in the kit frame
+ * (KitAssignment.pierShift). A box building's panels are centred on their bays.
+ */
+function bayCentreShift(piece: KitPieceInput, building: KitBuildingInfo, quarter: number): number {
+  const b = building.bays;
+  if (!b || piece.face === undefined) return 0;
+  const alongX = (quarter & 1) === 0;
+  const p = alongX ? piece.pos[0] : piece.pos[1];
+  const c = alongX ? building.center[0] : building.center[1];
+  const n = alongX ? b.nx : b.ny;
+  const k = Math.floor((p - c) / (BAY_HALF * 2) + n * 0.5);
+  const world = c + (k + 0.5 - n * 0.5) * BAY_HALF * 2 - p;
+  // (kit +X is world +X on no turn, +Y on one, -X on two, -Y on three)
+  return quarter === 2 || quarter === 3 ? -world : world;
 }
 
 /** Turn (x, y) by `quarter` quarter turns anticlockwise about Z. */
@@ -249,6 +375,13 @@ export function turnQuarter(x: number, y: number, quarter: number): [number, num
  */
 export function kitToPiece(v: Vec3, spec: KitNodeSpec, quarter: number, h: Vec3): Vec3 {
   const [n0, n1, n2] = spec.nominal;
+  if (spec.ride) {
+    // (the piece's long half length, read in the kit frame: on odd turns it is the piece's Y)
+    const long = quarter & 1 ? h[1] : h[0];
+    const o = spec.ride.offset;
+    const [rx, ry] = turnQuarter((v[0] / n0) * long + o[0], v[1] + o[1], quarter);
+    return [rx, ry, v[2] + o[2]];
+  }
   const ux = spec.xy === 'scale' ? v[0] / n0 : v[0];
   const uy = spec.xy === 'scale' ? v[1] / n1 : v[1];
   const [rx, ry] = turnQuarter(ux, uy, quarter);
@@ -329,13 +462,21 @@ export const KIT_RELIST_STEP = 6;
 export const KIT_RELIST_TURN = 7;
 
 /**
- * Which mesh draws a building piece this frame. The kit mesh draws it while it is listed (its rest
- * place within reach, listKitInstances), an intact box (not a fracture chunk) and within
- * `kitDistance` of the eye; the textured box draws it otherwise. The box and kit shaders make
- * exactly this test against the same eye, so a piece is never drawn twice or not at all.
+ * The one rule for which drawing shows a body this frame, shared by the kit pieces and the
+ * fragments: its detailed mesh while it is listed (the CPU's list, built from rest or spawn places,
+ * holds it), intact and within `cut` of the eye; its coarse drawing (the textured box, or the
+ * fragment's planar cell) otherwise. The shaders make exactly this test with detailDrawnNode
+ * (kit-meshes.ts), reading the same list flag, against the same eye: the list only decides which
+ * bodies may be detailed, the live distance decides when, and a body the list missed keeps its
+ * coarse drawing. So a body is never drawn twice or not at all.
  */
+export function detailDrawn(body: { listed: boolean; intact: boolean; distance: number }, cut: number): boolean {
+  return body.listed && body.intact && body.distance <= cut;
+}
+
+/** Which mesh draws a building piece this frame (detailDrawn, at the kit's cut). */
 export function drawnBy(piece: { listed: boolean; fractured: boolean; distance: number }, kitDistance = KIT_DISTANCE): 'kit' | 'box' {
-  return piece.listed && !piece.fractured && piece.distance <= kitDistance ? 'kit' : 'box';
+  return detailDrawn({ listed: piece.listed, intact: !piece.fractured, distance: piece.distance }, kitDistance) ? 'kit' : 'box';
 }
 
 /**

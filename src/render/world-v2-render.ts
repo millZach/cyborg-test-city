@@ -98,7 +98,7 @@ import type { Building } from '../world/types.ts';
 import { loadFragments, loadKit } from './building-kit-glb.ts';
 import { pickGlassTowers } from './glass-towers.ts';
 import { FILL_INTENSITY, GROUND_BOUNCE, skyColor, SKY_FILL, SUN_COLOR, SUN_DIR, SUN_INTENSITY } from './golden-hour.ts';
-import { KitFragmentMeshes, KitMeshes, type KitBuildingSource } from './kit-meshes.ts';
+import { detailDrawnNode, KitFragmentMeshes, KitMeshes, type KitBuildingSource } from './kit-meshes.ts';
 import { buildKitHullLibrary } from '../destruction/kit-fragments.ts';
 import { AO_PREPASS_SKIP, createPostPipeline, type PostPipeline } from './post-pipeline.ts';
 import { boxProject, loadScannedTextures, precastToneNode, toneGrey, toneKeepHue, triplanar, type ScannedTextures } from './scanned-textures.ts';
@@ -481,6 +481,15 @@ export class WorldV2Renderer {
 
   private readonly uSunDir = uniform(SUN_DIR.clone());
   private bodiesAttr!: THREE.StorageInstancedBufferAttribute;
+  /**
+   * Per body: the thin axis (0 x, 1 y, 2 z, in its own frame) of the piece a fracture chunk broke
+   * from, or 3 where it is not known (setChunkParents). fracture.ts cuts a piece across its two long
+   * axes in the piece's own frame, so a chunk face along this axis is the parent's finished surface.
+   */
+  private chunkThinAttr!: THREE.StorageInstancedBufferAttribute;
+  private chunkThinNode!: N;
+  /** The district's spawn bodies (their rest half extents give a chunk's parent's thin axis). */
+  private restBodies: readonly BodySpawn[] = [];
   private debrisAttr!: THREE.StorageInstancedBufferAttribute;
   private puffAttr!: THREE.StorageInstancedBufferAttribute;
   private bodyNode!: N;
@@ -619,6 +628,8 @@ export class WorldV2Renderer {
       4,
     );
     this.bodyNode = storage(this.bodiesAttr, 'vec4', this.maxBodies * BODY_VEC4_COUNT).toReadOnly();
+    this.chunkThinAttr = new THREE.StorageInstancedBufferAttribute(new Float32Array(this.maxBodies).fill(3), 1);
+    this.chunkThinNode = storage(this.chunkThinAttr, 'float', this.maxBodies).toReadOnly();
     backend.createStorageAttribute(this.bodiesAttr);
     const gpuBodyBuf = backend.get(this.bodiesAttr)?.buffer as GPUBuffer | undefined;
     if (!gpuBodyBuf) {
@@ -799,9 +810,8 @@ export class WorldV2Renderer {
     // instead (the same test, against the same eye, as kit-meshes.ts makes; building-kit.ts drawnBy).
     if (!vehicle && !glazing && targetShapeId === SHAPE_OBB) {
       const listed: N = attribute('aKitListed', 'float').greaterThan(0.5);
-      const near: N = length(pos.sub(this.kit.uEye)).lessThanEqual(this.kit.kitDistance);
       const intact: N = bitAnd(flagsU, uint(BodyFlag.FracturedChunk)).equal(uint(0));
-      match = match.and(listed.and(near).and(intact).not());
+      match = match.and(detailDrawnNode(listed, intact, length(pos.sub(this.kit.uEye)), this.kit.kitDistance).not());
     }
     let localScaled: N = positionGeometry.mul(halfExtents);
     if (vehicle) {
@@ -855,6 +865,7 @@ export class WorldV2Renderer {
     // Building pieces wear the scanned textures, mapped in the body's own frame.
     const textured = !vehicle && !glazing;
     const vBodyNormal: N = textured ? varying(localNormal) : null;
+    const vThinAxis: N = textured ? varying(this.chunkThinNode.element(bodyId)) : null;
     const vBodyQuat: N = textured ? varying(quat) : null;
 
     const material = vehicle ? new THREE.MeshPhysicalNodeMaterial() : new THREE.MeshStandardNodeMaterial();
@@ -1201,10 +1212,15 @@ export class WorldV2Renderer {
     // Fracture faces. A chunk keeps its parent's thin axis (fracture.ts splits a piece across its
     // two long axes), so a hull face whose normal lies along that axis is the parent's own surface,
     // and every other face is broken: concrete shows its aggregate, drywall its pale gypsum core.
+    // The axis is the parent's (setChunkParents), not guessed from the chunk's own size: a chunk cut
+    // short along one of the parent's long axes can be thinner that way than through the panel.
     let fractureFace: N = vFracChunk.mul(0.55);
     if (scans?.broken) {
-      const thinX: N = vHalf.x.lessThanEqual(vHalf.y).and(vHalf.x.lessThanEqual(vHalf.z));
-      const thinY: N = thinX.not().and(vHalf.y.lessThanEqual(vHalf.z));
+      const known: N = vThinAxis.lessThan(2.5);
+      const guessX: N = vHalf.x.lessThanEqual(vHalf.y).and(vHalf.x.lessThanEqual(vHalf.z));
+      const guessY: N = guessX.not().and(vHalf.y.lessThanEqual(vHalf.z));
+      const thinX: N = select(known, vThinAxis.lessThan(0.5), guessX);
+      const thinY: N = select(known, vThinAxis.greaterThan(0.5).and(vThinAxis.lessThan(1.5)), guessY);
       const nThin: N = abs(select(thinX, vBodyNormal.x, select(thinY, vBodyNormal.y, vBodyNormal.z)));
       fractureFace = vFracChunk.mul(float(1).sub(smoothstep(0.72, 0.82, nThin)));
       const brokenTone: N = select(isPartition, vec3(0.8, 0.78, 0.74).mul(dot(scans.broken, vec3(0.3333)).mul(0.5).add(0.5)),
@@ -2183,6 +2199,20 @@ export class WorldV2Renderer {
     }
   }
 
+  /**
+   * Fracture chunks just spawned as bodies first .. first + count - 1, each with the body it broke
+   * from (world-v2.ts spawnVoronoiChunks): its parent's thin axis, for the broken-face shading.
+   */
+  setChunkParents(first: number, count: number, parents?: readonly number[]): void {
+    if (!this.chunkThinAttr) return;
+    const thin = this.chunkThinAttr.array as Float32Array;
+    for (let i = 0; i < count && first + i < this.maxBodies; i++) {
+      const h = parents && parents[i] !== undefined ? this.restBodies[parents[i]]?.halfExtents : undefined;
+      thin[first + i] = h ? (h[0] <= h[1] && h[0] <= h[2] ? 0 : h[1] <= h[2] ? 1 : 2) : 3;
+    }
+    this.chunkThinAttr.needsUpdate = true;
+  }
+
   setBodyCount(n: number): void {
     this.bodyCount = Math.max(0, Math.min(n | 0, this.maxBodies));
     this.shapeGeometries.forEach((geom, shape) => {
@@ -2289,6 +2319,7 @@ export class WorldV2Renderer {
     this.inkAttrA.needsUpdate = true;
     this.inkAttrB.needsUpdate = true;
     this.uFirstChunkBody.value = source.bodies.length;
+    this.restBodies = source.bodies;
     this.setBodyCount(this.bodyCount);
     const towers = pickGlassTowers(source.buildings.map((b) => ({ ...b.spec, center: b.data.center })), source.seed);
     this.kit.build(source.buildings, towers, source.bodies, inkA, inkB);
