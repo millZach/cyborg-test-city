@@ -222,7 +222,7 @@ describe('Material-Specific Thermal Eye Beam Controller (thermal-beam.ts)', () =
     expect(res.hitTarget).toBe(coreWall.bodyId);
   });
 
-  it('heats steel girders gradually (0 -> 0.5, a dull glow) and no longer severs them', () => {
+  it('heats steel girders gradually (0 -> 0.3, a dull glow) and no longer severs them', () => {
     const hero = buildHeroBuilding();
     const sim = new HeroBuildingSim(hero);
     const glass = new HeroGlassSystem(hero, 19);
@@ -246,21 +246,21 @@ describe('Material-Specific Thermal Eye Beam Controller (thermal-beam.ts)', () =
       expect(r.hitBodyId).toBe(girder.bodyId);
       expect(r.heatUpdates.some((u) => u.index === girder.bodyId && u.heat > 0)).toBe(true);
     }
-    expect(beam.heat[girder.bodyId]).toBeGreaterThan(0.4);
-    expect(beam.heat[girder.bodyId]).toBeLessThanOrEqual(0.5);
+    expect(beam.heat[girder.bodyId]).toBeGreaterThan(0.25);
+    expect(beam.heat[girder.bodyId]).toBeLessThanOrEqual(0.3 + 1e-6);
 
     for (let step = 0; step < 10; step++) {
       const r = beam.stepBeam({ origin, dir, dt: 0.05, sim, glass, rebar, hullCount: 12 });
       expect(r.steelSevered).toBe(false);
       expect(r.damage).toBeNull();
     }
-    expect(beam.heat[girder.bodyId]).toBe(0.5);
+    expect(beam.heat[girder.bodyId]).toBeCloseTo(0.3, 5);
     expect(sim.standing[girder.bodyId]).toBe(1);
 
     // Cooling reduces steel heat smoothly back toward 0
     const coolUpdates = beam.cool(1.0);
     expect(coolUpdates.some((u) => u.index === girder.bodyId)).toBe(true);
-    expect(beam.heat[girder.bodyId]).toBeLessThan(0.5);
+    expect(beam.heat[girder.bodyId]).toBeLessThan(0.3);
   });
 
   it('breaks the glass it crosses on a front-face sweep, releases nothing, and scars the ground', () => {

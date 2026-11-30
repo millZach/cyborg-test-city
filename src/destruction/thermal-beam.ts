@@ -64,8 +64,8 @@ const MAX_SCARS = 64;
 const SCAR_LIFETIME = 4.5; // seconds from heat 1.0 -> 0.0
 const STEEL_HEAT_RATE = 2.65; // ~0.38-0.40 s to reach 1.0 on direct steel hit
 const STEEL_COOL_RATE = 0.22; // cools slowly over ~4.5 s when beam moves away
-/** Steel struck or grazed glows no hotter than a dull orange: the white heat is the cut's own (melt-marks.ts). */
-const STEEL_MAX_HEAT = 0.5;
+/** Steel struck or grazed glows no hotter than a dull red: the white heat is the cut's own (melt-marks.ts). */
+const STEEL_MAX_HEAT = 0.3;
 const HOT_SPOT_RADIUS = 0.3; // the incandescent spot where the beam strikes a piece (m)
 const BEAM_PLASMA_RADIUS = 0.72; // finite twin-beam plasma envelope radius for grazing steel girders/columns
 
