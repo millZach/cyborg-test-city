@@ -403,10 +403,15 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
   const vCol: N = varying(attribute('aKitCol', 'vec3'));
   const is = (slot: KitMaterialName): N => abs(vMat.sub(KIT_MATERIALS.indexOf(slot))).lessThan(0.5);
 
+  // A fragment carries only precast, sealant, cast concrete, broken faces and rebar: its shader
+  // leaves out the kit's steel, drywall, ceiling, plant, louvre, wood, aluminium and spandrel glass,
+  // and the kit's own nodes leave out the broken faces. Both stay small to compile: a big fragment
+  // shader still compiling as the flight began doubled the hitch there (fly:time, measured).
+  const frag = name === 'fragment';
   const pc = boxProject(T.precast, vLocal, vN);
-  const st = boxProject(T.steel, vLocal, vN);
-  const dw = boxProject(T.drywall, vLocal, vN);
-  const broken = triplanar(T.broken, vLocal, vN);
+  const st = frag ? null : boxProject(T.steel, vLocal, vN);
+  const dw = frag ? null : boxProject(T.drywall, vLocal, vN);
+  const broken = frag ? triplanar(T.broken, vLocal, vN) : null;
   const pcMod: N = toneKeepHue(T.precast, pc.albedo, vec3(1, 1, 1));
   const vary: N = float(0.95).add(vBody.z.mul(0.1));
   let col: N = precastToneNode(vBody.x).mul(pcMod).mul(vary);
@@ -414,45 +419,50 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
   let metal: N = float(0.02);
   col = select(is('sealant'), vec3(0.075, 0.075, 0.08), col);
   col = select(is('concrete_cast'), vec3(0.5, 0.48, 0.45).mul(pcMod).mul(vary), col);
-  // (structural steel is painted: a grey dielectric coat, not bare metal)
-  col = select(is('steel'), vec3(0.3, 0.31, 0.32).mul(toneGrey(T.steel, st.albedo, vec3(1, 1, 1))), col);
-  col = select(is('drywall'), vec3(0.78, 0.76, 0.72).mul(toneGrey(T.drywall, dw.albedo, vec3(1, 1, 1))), col);
-  col = select(is('ceiling'), vec3(0.8, 0.8, 0.78), col);
-  col = select(is('plant_metal'), vec3(0.5, 0.52, 0.53), col);
+  rough = select(is('sealant'), float(0.6), rough);
   // (in the ceiling, `louvre` is the troffer and diffuser faces: a soft office light, kit author's note)
   const lamp: N = name === 'slab_ceiling' ? is('louvre') : float(0).greaterThan(1);
-  col = select(is('louvre'), select(lamp, vec3(0.55, 0.55, 0.53), vec3(0.1, 0.105, 0.11)), col);
-  col = select(is('wood'), vec3(0.42, 0.3, 0.2), col);
-  // Anodised aluminium: a satin mid-grey that catches the low sun, not a mirror (no environment map).
-  col = select(is('aluminium'), vec3(0.4, 0.42, 0.44), col);
-  rough = select(is('sealant'), float(0.6), rough);
-  rough = select(is('steel'), float(0.5), rough);
-  rough = select(is('drywall').or(is('ceiling')), float(0.9), rough);
-  rough = select(is('plant_metal'), float(0.45), rough);
-  rough = select(is('louvre'), float(0.55), rough);
-  rough = select(is('wood'), float(0.6), rough);
-  rough = select(is('aluminium'), float(0.38), rough);
-  metal = select(is('steel'), float(0.05), metal);
-  metal = select(is('plant_metal'), float(0.6), metal);
-  metal = select(is('louvre'), float(0.4), metal);
-  metal = select(is('aluminium'), float(0.35), metal);
-  const bump: N = select(is('steel'), st.bump.mul(0.3), select(is('drywall'), dw.bump.mul(0.25),
-    select(is('precast').or(is('concrete_cast')), pc.bump.mul(0.55), select(is('fracture'), broken.bump.mul(0.9), vec3(0, 0, 0)))));
+  let bump: N = select(is('precast').or(is('concrete_cast')), pc.bump.mul(0.55), vec3(0, 0, 0));
+  if (st && dw) {
+    // (structural steel is painted: a grey dielectric coat, not bare metal)
+    col = select(is('steel'), vec3(0.3, 0.31, 0.32).mul(toneGrey(T.steel, st.albedo, vec3(1, 1, 1))), col);
+    col = select(is('drywall'), vec3(0.78, 0.76, 0.72).mul(toneGrey(T.drywall, dw.albedo, vec3(1, 1, 1))), col);
+    col = select(is('ceiling'), vec3(0.8, 0.8, 0.78), col);
+    col = select(is('plant_metal'), vec3(0.5, 0.52, 0.53), col);
+    col = select(is('louvre'), select(lamp, vec3(0.55, 0.55, 0.53), vec3(0.1, 0.105, 0.11)), col);
+    col = select(is('wood'), vec3(0.42, 0.3, 0.2), col);
+    // Anodised aluminium: a satin mid-grey that catches the low sun, not a mirror (no environment map).
+    col = select(is('aluminium'), vec3(0.4, 0.42, 0.44), col);
+    rough = select(is('steel'), float(0.5), rough);
+    rough = select(is('drywall').or(is('ceiling')), float(0.9), rough);
+    rough = select(is('plant_metal'), float(0.45), rough);
+    rough = select(is('louvre'), float(0.55), rough);
+    rough = select(is('wood'), float(0.6), rough);
+    rough = select(is('aluminium'), float(0.38), rough);
+    metal = select(is('steel'), float(0.05), metal);
+    metal = select(is('plant_metal'), float(0.6), metal);
+    metal = select(is('louvre'), float(0.4), metal);
+    metal = select(is('aluminium'), float(0.35), metal);
+    bump = select(is('steel'), st.bump.mul(0.3), select(is('drywall'), dw.bump.mul(0.25), bump));
+  }
 
   // The broken faces of the pre-broken fragments (building-kit/build_fragments.py): the gravel
   // concrete scan, greyer and paler than the weathered skin, with aggregate picked out, and rusted
   // rebar stubs. Their vertex colours carry occlusion only.
-  const agg: N = mx_worley_noise_float(vLocal.mul(26.0));
-  const stone: N = smoothstep(0.34, 0.18, agg);
-  const stoneTone: N = mx_noise_float(vLocal.mul(11.0)).mul(0.5).add(0.5);
-  const paste: N = toneGrey(T.broken, broken.albedo, vec3(0.62, 0.6, 0.56));
-  const fractureCol: N = mix(paste, mix(vec3(0.27, 0.25, 0.22), vec3(0.6, 0.56, 0.5), stoneTone), stone.mul(0.55));
-  col = select(is('fracture'), fractureCol, col);
-  const rust: N = mx_noise_float(vLocal.mul(40.0)).mul(0.5).add(0.5);
-  col = select(is('rebar'), mix(vec3(0.16, 0.08, 0.045), vec3(0.34, 0.17, 0.07), rust), col);
-  rough = select(is('fracture'), float(0.96), rough);
-  rough = select(is('rebar'), float(0.7), rough);
-  metal = select(is('rebar'), float(0.3), metal);
+  if (broken) {
+    const agg: N = mx_worley_noise_float(vLocal.mul(26.0));
+    const stone: N = smoothstep(0.34, 0.18, agg);
+    const stoneTone: N = mx_noise_float(vLocal.mul(11.0)).mul(0.5).add(0.5);
+    const paste: N = toneGrey(T.broken, broken.albedo, vec3(0.62, 0.6, 0.56));
+    const fractureCol: N = mix(paste, mix(vec3(0.27, 0.25, 0.22), vec3(0.6, 0.56, 0.5), stoneTone), stone.mul(0.55));
+    col = select(is('fracture'), fractureCol, col);
+    const rust: N = mx_noise_float(vLocal.mul(40.0)).mul(0.5).add(0.5);
+    col = select(is('rebar'), mix(vec3(0.16, 0.08, 0.045), vec3(0.34, 0.17, 0.07), rust), col);
+    bump = select(is('fracture'), broken.bump.mul(0.9), bump);
+    rough = select(is('fracture'), float(0.96), rough);
+    rough = select(is('rebar'), float(0.7), rough);
+    metal = select(is('rebar'), float(0.3), metal);
+  }
 
   // The baked vertex colours: occlusion, chipped edges a touch paler, grime washed down from sills.
   col = col.mul(mix(float(1), vCol.x, 0.85));
@@ -479,14 +489,18 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
 
   const nWorld: N = normalize(rotateByQuat(vQuat, normalize(vN.add(bump))));
   // Spandrel glass: opaque back-painted glass, dark, reflecting the sky as the windows do.
-  const spandrel: N = is('spandrel_glass');
-  const eye: N = normalize(cameraPosition.sub(positionWorld));
-  const ndv: N = clamp(dot(nWorld, eye), 0, 1);
-  const fres: N = float(0.04).add(float(0.96).mul(pow(float(1).sub(ndv), 5)));
-  const rDir: N = reflect(eye.negate(), nWorld);
-  const glassRefl: N = mix(vec3(0.12, 0.12, 0.115), skyColor(rDir, opts.sunDir, false), smoothstep(-0.06, 0.28, rDir.z));
-  col = select(spandrel, vec3(0.025, 0.035, 0.04), col);
-  rough = select(spandrel, float(0.08), rough);
+  let glassEmissive: N = vec3(0, 0, 0);
+  if (!frag) {
+    const spandrel: N = is('spandrel_glass');
+    const eye: N = normalize(cameraPosition.sub(positionWorld));
+    const ndv: N = clamp(dot(nWorld, eye), 0, 1);
+    const fres: N = float(0.04).add(float(0.96).mul(pow(float(1).sub(ndv), 5)));
+    const rDir: N = reflect(eye.negate(), nWorld);
+    const glassRefl: N = mix(vec3(0.12, 0.12, 0.115), skyColor(rDir, opts.sunDir, false), smoothstep(-0.06, 0.28, rDir.z));
+    col = select(spandrel, vec3(0.025, 0.035, 0.04), col);
+    rough = select(spandrel, float(0.08), rough);
+    glassEmissive = select(spandrel, glassRefl.mul(vec3(0.62, 0.72, 0.78)).mul(fres.mul(0.8).add(0.12)), vec3(0, 0, 0));
+  }
 
   // Heated by the beams: the same blackbody ramp as the boxes, simplified.
   const heat: N = vBody.y;
@@ -497,7 +511,7 @@ function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptio
   material.metalnessNode = metal;
   material.emissiveNode = glow.mul(smoothstep(0.02, 0.08, heat))
     .add(select(lamp, vec3(0.2, 0.19, 0.17), vec3(0, 0, 0)))
-    .add(select(spandrel, glassRefl.mul(vec3(0.62, 0.72, 0.78)).mul(fres.mul(0.8).add(0.12)), vec3(0, 0, 0)));
+    .add(glassEmissive);
   material.normalNode = transformNormalToView(nWorld);
 }
 
@@ -588,9 +602,12 @@ function cellGeometry(lib: KitHullLibrary, shapeId: number): KitGeometryData {
  * fragment wears exactly the texture, wear, staining and number the panel had where it came from.
  */
 export class KitFragmentMeshes {
+  /** Every fragment mesh, in the scene: world-v2-render.ts compiles it while the city loads. */
+  readonly group = new THREE.Group();
   private readonly lists = new Map<string, FragmentList>();
   private readonly geometries = new Map<string, Record<string, THREE.BufferAttribute | null>>();
-  private readonly materials: { near: THREE.MeshStandardNodeMaterial | null; far: THREE.MeshStandardNodeMaterial | null } = { near: null, far: null };
+  /** One material for both drawings (fewer pipelines to compile): a far instance stores its parent as -(parent + 1). */
+  private material: THREE.MeshStandardNodeMaterial | null = null;
   private total = 0;
   private readonly listedAt = new THREE.Vector3(1e9, 1e9, 1e9);
   /** Frames left in which every list is drawn (its one hidden instance), so each sets up while the city loads. */
@@ -603,7 +620,10 @@ export class KitFragmentMeshes {
     /** The eye the detail cut is measured from (KitMeshes.uEye, set every frame). */
     private readonly uEye: N,
   ) {
-    this.warm();
+    this.opts.scene.add(this.group);
+    // (?fragwarm=0 skips the warm-up, for measuring)
+    if (new URLSearchParams(location.search).get('fragwarm') !== '0') this.warm();
+    else this.warmFrames = 0;
   }
 
   /**
@@ -633,11 +653,11 @@ export class KitFragmentMeshes {
     const eye = this.listedAt;
     const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
     const touched = new Map<FragmentDraw, number>();
-    const push = (d: FragmentDraw, row: ArrayLike<number>) => {
+    const push = (d: FragmentDraw, row: ArrayLike<number>, far: boolean) => {
       if (d.count >= d.a.count) this.grow(d);
       const i = d.count++;
       if (!touched.has(d)) touched.set(d, i);
-      (d.a.array as Float32Array).set([row[0], row[1], row[2], row[3]], i * 4);
+      (d.a.array as Float32Array).set([row[0], far ? -row[1] - 1 : row[1], row[2], row[3]], i * 4);
       (d.inkA.array as Float32Array).set([row[4], row[5], row[6], row[7]], i * 4);
       (d.inkB.array as Float32Array).set([row[8], row[9], row[10], row[11]], i * 4);
     };
@@ -654,9 +674,9 @@ export class KitFragmentMeshes {
       }
       l.rows.push(...row);
       l.at.push(f.pos[0], f.pos[1], f.pos[2]);
-      push(l.far, row);
+      push(l.far, row, true);
       const dx = f.pos[0] - eye.x, dy = f.pos[1] - eye.y, dz = f.pos[2] - eye.z;
-      if (dx * dx + dy * dy + dz * dz <= reach2) push(l.near, row);
+      if (dx * dx + dy * dy + dz * dz <= reach2) push(l.near, row, false);
       this.total++;
     }
     for (const [d, from] of touched) this.upload(d, from);
@@ -672,6 +692,8 @@ export class KitFragmentMeshes {
     const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
     for (const l of this.lists.values()) {
       const d = l.near;
+      // (a fragment no body is drawing has nothing to relist: no upload, every 6 m of flight)
+      if (l.at.length === 0 && d.count <= 1) continue;
       d.count = 1;
       const n = l.at.length / 3;
       for (let i = 0; i < n; i++) {
@@ -715,13 +737,12 @@ export class KitFragmentMeshes {
   dispose(): void {
     for (const l of this.lists.values()) {
       for (const d of [l.far, l.near]) {
-        this.opts.scene.remove(d.mesh);
+        this.group.remove(d.mesh);
         d.geometry.dispose();
       }
     }
     this.lists.clear();
-    this.materials.near?.dispose();
-    this.materials.far?.dispose();
+    this.material?.dispose();
   }
 
   private upload(d: FragmentDraw, from: number): void {
@@ -774,12 +795,12 @@ export class KitFragmentMeshes {
     geometry.setAttribute('aInkA', inkA);
     geometry.setAttribute('aInkB', inkB);
     geometry.instanceCount = 0;
-    const mesh = new THREE.Mesh(geometry, this.sharedMaterial(detail));
+    const mesh = new THREE.Mesh(geometry, this.sharedMaterial());
     mesh.frustumCulled = false;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.visible = false;
-    this.opts.scene.add(mesh);
+    this.group.add(mesh);
     return { geometry, mesh, a, inkA, inkB, count: 0 };
   }
 
@@ -811,9 +832,8 @@ export class KitFragmentMeshes {
     });
   }
 
-  private sharedMaterial(detail: boolean): THREE.MeshStandardNodeMaterial {
-    const cached = detail ? this.materials.near : this.materials.far;
-    if (cached) return cached;
+  private sharedMaterial(): THREE.MeshStandardNodeMaterial {
+    if (this.material) return this.material;
     const { bodyNode } = this.opts;
     const fa: N = attribute('aFragA', 'vec4');
     // Per shape id: centre of mass and half extents at nominal size, in the piece's frame.
@@ -839,7 +859,9 @@ export class KitFragmentMeshes {
     // (a stale entry, a body id reused after a reset the list missed, is not drawn)
     const shapeU: N = floatBitsToUint(halfAndShape.w);
     const near: N = length(pos.sub(this.uEye)).lessThanEqual(FRAGMENT_DETAIL_DISTANCE);
-    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not()).and(detail ? near : near.not());
+    const far: N = fa.y.lessThan(-0.5);
+    const parent: N = select(far, fa.y.negate().sub(1), fa.y);
+    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not()).and(select(far, near.not(), near));
     const turn = (v: N): N => {
       const q1: N = abs(quarter.sub(1)).lessThan(0.5);
       const q2: N = abs(quarter.sub(2)).lessThan(0.5);
@@ -853,9 +875,8 @@ export class KitFragmentMeshes {
     const nLocal: N = normalize(turn(normalGeometry).div(max(k, vec3(1e-4))));
     const material = new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(show, worldPos, vec3(0, 0, -5000));
-    shadeKit(material, this.opts, 'fragment', { local: t.mul(k), nLocal, quat, flagsU, hashId: uint(fa.y) });
-    if (detail) this.materials.near = material;
-    else this.materials.far = material;
+    shadeKit(material, this.opts, 'fragment', { local: t.mul(k), nLocal, quat, flagsU, hashId: uint(parent) });
+    this.material = material;
     return material;
   }
 }
