@@ -188,7 +188,7 @@ export interface World {
    * orange and dull red, and end scorched dark over 7 s; slag drips from it. Most of the way
    * through, the piece becomes two bodies along the trench, still standing, and the side that will
    * lose its support sags (a column's upper half leans and settles, the halves of a girder, slab or
-   * panel droop). Melted through, they part: a gap opens along the cut, each cut face is a molten
+   * panel droop). Melted through (all but the last twelfth of the section, which tears), they part: a gap opens along the cut, each cut face is a molten
    * cap that cools like the trench, the piece leaves the building's frame, and a half nothing holds
    * drops (it is never thrown); what loses its support then goes by the building's own rules. When
    * the district is short of bodies the piece is not split: melted through, it drops whole. On the

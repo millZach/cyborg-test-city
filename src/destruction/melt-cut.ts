@@ -42,6 +42,8 @@ export const MELT = {
   rate: { concrete: 0.17, brick: 0.2, steel: 0.26, drywall: 0.9 },
   /** Share of the section melted at which the member becomes two bodies and starts to sag. */
   split: 0.7,
+  /** Share melted at which it parts: the last of the section tears under its own load (and a cell behind a neighbour need not be reached). */
+  through: 0.92,
   /** How far (rad) the sagging side has turned by the time it parts, and how far (m) a column's upper half settles. */
   sagAngle: 0.045,
   sagDrop: 0.035,
@@ -493,7 +495,7 @@ export class MeltCutter {
   sagPoses(cut: MeltCut): PoseUpdate[] {
     if (cut.stage !== 'split') return [];
     this.syncReleased(cut);
-    const angle = MELT.sagAngle * smoothstep(MELT.split, 1, cut.progress);
+    const angle = MELT.sagAngle * smoothstep(MELT.split, MELT.through, cut.progress);
     if (Math.abs(angle - cut.sagged) < 1e-4) return [];
     cut.sagged = angle;
     const out: PoseUpdate[] = [];

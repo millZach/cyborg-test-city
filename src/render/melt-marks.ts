@@ -226,8 +226,8 @@ export class MeltMarks {
     const heat: N = s.heat;
     const beads: N = mx_noise_float(vec3(p2.x.mul(14.0), p2.y.mul(14.0), s.seed.add(3.0))).mul(0.5).add(0.5);
     const glow: N = meltRamp(heat).mul(slot.mul(float(1.1).add(s.depth.mul(0.9))))
-      .add(meltRamp(heat.mul(float(0.82).add(beads.mul(0.18)))).mul(rim.mul(0.85)))
-      .add(meltRamp(heat.mul(0.5)).mul(halo.mul(0.3)));
+      .add(meltRamp(heat.mul(float(0.6).add(beads.mul(0.2)))).mul(rim.mul(0.8)))
+      .add(meltRamp(heat.mul(0.38)).mul(halo.mul(0.22)));
     const base: N = vec3(0.018, 0.016, 0.014).mul(slot)
       .add(mix(vec3(0.05, 0.045, 0.04), vec3(0.1, 0.085, 0.07), beads).mul(rim))
       .add(vec3(0.075, 0.062, 0.05).mul(halo));

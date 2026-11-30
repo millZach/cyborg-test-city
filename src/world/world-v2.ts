@@ -2285,7 +2285,7 @@ export class WorldV2 implements World {
       // Two bodies for the halves, gated on free slots as fracture is. With no room the member stays
       // whole: its trench still deepens and, melted through, it drops whole out of the frame.
       if (this.solver.bodyCount + 2 <= this.solver.maxBodies - MELT_HEADROOM) this.splitMember(entry, cut);
-      else if (cut.progress >= 1) return this.partWhole(entry, cut, hit, dir);
+      else if (cut.progress >= MELT.through) return this.partWhole(entry, cut, hit, dir);
     }
     if (cut.stage === 'split') {
       if (this.melt.syncReleased(cut)) {
@@ -2296,7 +2296,7 @@ export class WorldV2 implements World {
       }
       const poses = this.melt.sagPoses(cut);
       if (poses.length > 0) this.solver.setStaticPoses(poses);
-      if (cut.progress >= 1) return this.partMember(entry, cut, hit, dir);
+      if (cut.progress >= MELT.through) return this.partMember(entry, cut, hit, dir);
     }
     return { pieces: 0, glass: 0 };
   }
