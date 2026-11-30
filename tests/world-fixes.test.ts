@@ -6,7 +6,7 @@ import { SweepGridV2 } from '../src/destruction/district-v2.ts';
 import { HeroGlassSystem } from '../src/destruction/glass.ts';
 import { buildHeroBuilding } from '../src/destruction/hero-building.ts';
 import {
-  B_FLAGS, B_HALF_X, B_HALF_Y, B_HALF_Z, B_INV_MASS, B_POS_X, B_POS_Y, B_POS_Z, B_QUAT_W, B_VEL_X, BODY_STRIDE_FLOATS, BodyFlag,
+  B_FLAGS, B_HALF_X, B_INV_MASS, B_POS_X, B_QUAT_W, B_VEL_X, BODY_STRIDE_FLOATS, BodyFlag,
 } from '../src/physics/types.ts';
 import type { Vec3 } from '../src/world/api.ts';
 import { SHOVE } from '../src/world/shove.ts';

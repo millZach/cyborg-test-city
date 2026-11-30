@@ -237,7 +237,7 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
     expect(detonatedAtSec).toBeLessThanOrEqual(0.42);
   });
 
-  it('detonates car 0 with full explosion payload, burnt flags, detached panels/wheels, and chains adjacent cars within 0.6 s', () => {
+  it('detonates car 0 with full explosion payload, burnt flags and detached panels/wheels, and sets off no neighbour parked 5 m away', () => {
     const build = buildStreetCarsAndProps({ startBodyId: 100, startBondId: 200, seed: 101 });
     const mgr = new StreetPropsManager(build, 101);
 
@@ -284,35 +284,46 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
     expect(det.carBlasts[0].radius).toBeCloseTo(5.5, 2);
     expect(det.carBlasts[0].strength).toBeCloseTo(16, 2);
 
-    // Adjacent car 1 (5.0 m away along front street) should already have its chain fuse lit
-    expect(mgr.cars[1].fuseTimer).toBeGreaterThan(0);
-    expect(mgr.cars[1].chained).toBe(true);
+    // Car 1, parked 5.0 m along the street, has its tank 5 m from car 0's: no fuse (CAR_RULES.chainReach)
+    expect(mgr.cars[1].fuseTimer).toBeLessThan(0);
 
-    // Step another 0.60 s -> Car 1 MUST chain-detonate within 0.6 s!
-    let chainedIds: number[] = [];
+    // The wreck burns on; six seconds later it is still the only car that has gone up
     let wreckFirePuffs = 0;
     let wreckSootPuffs = 0;
-    for (let f = 0; f < 36; f++) {
+    const later: number[] = [];
+    for (let f = 0; f < 360; f++) {
       const s = mgr.step(1 / 60);
-      chainedIds.push(...s.detonatedCarIds);
+      later.push(...s.detonatedCarIds);
       wreckFirePuffs += s.fluidPuffs.filter((p) => p.kind === FluidPuffKind.Fire).length;
       wreckSootPuffs += s.fluidPuffs.filter((p) => p.kind === FluidPuffKind.Soot).length;
     }
-
-    expect(chainedIds).toContain(1);
-    expect(mgr.cars[1].exploded).toBe(true);
-    expect(mgr.cars[1].chained).toBe(true);
+    expect(later).toEqual([]);
     expect(wreckFirePuffs).toBeGreaterThan(0);
     expect(wreckSootPuffs).toBeGreaterThan(0);
-
-    // Step 2.5 s more -> full front row chain reaction (cars 0..4)
-    for (let f = 0; f < 150; f++) {
-      mgr.step(1 / 60);
-    }
     const stats = mgr.getStats();
-    expect(stats.carsExploded).toBeGreaterThanOrEqual(4);
-    expect(stats.carsChainExploded).toBeGreaterThanOrEqual(3);
-    expect(stats.carPartsDetached).toBeGreaterThanOrEqual(24);
+    expect(stats.carsExploded).toBe(1);
+    expect(stats.carsChainExploded).toBe(0);
+  });
+
+  it('sets off a neighbour whose tank is right beside the exploding one, seconds later, as a chain', () => {
+    const mgr = new StreetPropsManager(buildStreetCarsAndProps({ seed: 101 }), 101);
+    // car 1 thrown up against car 0, turned end to end so the two tanks are 1.8 m apart
+    const t0 = mgr.tankPosition(0);
+    mgr.cars[1].center = [t0[0] + 1.8 - 0.95, t0[1], mgr.cars[0].center[2]];
+    Reflect.get(mgr, 'carQuat').set([0, 0, 1, 0], 4); // car 1 faces the other way
+    const t1 = mgr.tankPosition(1);
+    expect(Math.hypot(t1[0] - t0[0], t1[1] - t0[1], t1[2] - t0[2])).toBeCloseTo(1.8, 1);
+
+    mgr.igniteCar(0, 0);
+    mgr.step(1 / 60);
+    expect(mgr.cars[1].chained).toBe(true);
+    expect(mgr.cars[1].fuseTimer).toBeGreaterThanOrEqual(2.5);
+    expect(mgr.cars[1].fuseTimer).toBeLessThanOrEqual(4.5);
+    let at = -1;
+    for (let f = 1; f <= 300 && at < 0; f++) if (mgr.step(1 / 60).detonatedCarIds.includes(1)) at = f / 60;
+    expect(at).toBeGreaterThanOrEqual(2.5);
+    expect(at).toBeLessThanOrEqual(4.6);
+    expect(mgr.getStats().carsChainExploded).toBe(1);
   });
 
   it('keeps the welded frame moving together and cools the scorched metal after its fuel ignites', () => {
@@ -352,7 +363,10 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
       expect(patch.vel![1] - chassis.vel![1]).toBeCloseTo(ry);
       expect(patch.vel![2] - chassis.vel![2]).toBeCloseTo(rz);
     }
-    expect(blast.brokenBondIds.filter((id) => car.bondIds.includes(id))).toEqual(car.bondIds.slice(1, 7));
+    // (big hits only: the panels nearest the blast come off, held by the panel bonds 1..6 only)
+    const broken = blast.brokenBondIds.filter((id) => car.bondIds.includes(id));
+    expect(broken.length).toBeGreaterThan(0);
+    for (const id of broken) expect(car.bondIds.slice(1, 7)).toContain(id);
   });
 
   it('gives the shell and axle joints matching landing capacity in Fly and Sandbox', () => {
@@ -481,7 +495,7 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
     chassis.dispose();
   });
 
-  it('detects heavy falling rubble crushing a parked car, flattens cabin roof, shatters windshield & ignites fuel', () => {
+  it('detects heavy falling rubble crushing a parked car, flattens cabin roof and breaks its glass, and does not set it off', () => {
     const startBodyId = 20;
     const startBondId = 10;
     const build = buildStreetCarsAndProps({ startBodyId, startBondId, seed: 77 });
@@ -515,8 +529,10 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
 
     expect(targetCar.crushed).toBe(true);
     expect(res.carsCrushed).toEqual([3]);
-    expect(res.carsIgnited).toEqual([3]);
-    expect(targetCar.fuseTimer).toBeGreaterThan(0);
+    expect(res.carsIgnited).toEqual([]);
+    expect(targetCar.fuseTimer).toBeLessThan(0);
+    expect(res.flagSets.map((f) => f.index).sort((a, b) => a - b)).toEqual([...targetCar.bodyIds].sort((a, b) => a - b));
+    expect(res.flagSets.every((f) => f.setMask === BodyFlag.GlassOut)).toBe(true);
 
     // Cabin roof half-extent flattened dramatically
     expect(res.crushPatches).toHaveLength(1);
@@ -548,10 +564,11 @@ describe('Milestone 4: Multi-Part GPU-Bonded Cars & Plastically Bending Lamp Pos
     expect(occludedRes.propsBent).toHaveLength(0);
     expect(occludedRes.dynamicPatches).toHaveLength(0);
 
-    // 2. Unoccluded corner blast near (+9, +9, 4.5) wakes nearby car & bends corner lamp post 5
-    const cornerRes = mgr.applyBlastToCarsAndProps([9, 9, 4.5], 8.5, 22, () => 1.0);
+    // 2. Unoccluded corner blast near (+9, +9, 4.5) wakes nearby car & bends corner lamp post 5 (sets nothing off: no car within 1.5 m)
+    const cornerRes = mgr.applyBlastToCarsAndProps([9, 9, 4.5], 8.5, 22, () => 1.0, undefined, undefined, { ignite: 'direct' });
     expect(cornerRes.propsBent.length).toBeGreaterThanOrEqual(1);
-    expect(cornerRes.carsIgnited.length).toBeGreaterThanOrEqual(1);
+    expect(cornerRes.dynamicPatches.some((p) => mgr.getCarPart(p.index))).toBe(true);
+    expect(cornerRes.carsIgnited).toEqual([]);
     expect(mgr.getStats().lampPostsBent).toBeGreaterThanOrEqual(1);
 
     // 3. Bond readback with BondFlag.Yielded / BondFlag.Broken updates prop.bent & prop.snapped

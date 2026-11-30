@@ -1415,6 +1415,9 @@ export class WorldV2 implements World {
     if (res.brokenBondIds.length > 0) {
       this.solver.breakBonds(res.brokenBondIds);
     }
+    if (res.flagSets.length > 0) {
+      this.solver.markBodiesFlags(res.flagSets);
+    }
     if (res.crushPatches.length > 0) {
       this.solver.scaleBodyHalfExtents(
         res.crushPatches.map((cp) => ({ index: cp.bodyId, halfExtents: cp.newHalfExtents })),
@@ -1657,7 +1660,8 @@ export class WorldV2 implements World {
 
     // Multi-part cars & bending lamp posts
     const occFn = (target: Vec3) => computeWallOcclusion(at, target, this.cachedOccluders);
-    const streetRes = this.districtV2.streetProps.applyBlastToCarsAndProps(at, safeRadius, strength, occFn);
+    // (a blast sets off only a car it lands on or right beside: cars-props.ts CAR_RULES.directBlast)
+    const streetRes = this.districtV2.streetProps.applyBlastToCarsAndProps(at, safeRadius, strength, occFn, undefined, undefined, { ignite: 'direct' });
     this.applyStreetInteraction(streetRes);
 
     return {
@@ -1889,22 +1893,22 @@ export class WorldV2 implements World {
       }
     }
 
-    // 3. Check street cars & lamp posts along the ram segment
-    const mid: Vec3 = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5, (from[2] + to[2]) * 0.5];
-    const streetHitCars = this.districtV2.streetProps.cars.some(
-      (c) => segmentDistance(c.center, from, to).d <= safeRadius + 2.6,
-    );
-    const streetHitLamps = this.districtV2.streetProps.props.some(
-      (lp) => segmentDistance([lp.basePos[0], lp.basePos[1], 3.2], from, to).d <= safeRadius + 2.2,
-    );
-    if (streetHitCars || streetHitLamps) {
-      const stRes = this.districtV2.streetProps.applyBlastToCarsAndProps(
-        mid,
-        safeRadius + 2.5,
-        clamp(speed * 0.35, 10, 24),
-      );
-      this.applyStreetInteraction(stRes);
-      totalPieces += stRes.dynamicPatches.length > 0 ? 1 : 0;
+    // 3. Street cars & lamp posts along the ram segment, each struck where the segment passes
+    // nearest it (not round its midpoint, which missed things near either end). A ram never sets
+    // a car off: it crumples it and throws it along her way (cars-props.ts CAR_RULES).
+    const carRes = this.districtV2.streetProps.ramCars(from, to, safeRadius, speed);
+    if (carRes.carsCrushed.length > 0) {
+      this.applyStreetInteraction(carRes);
+      totalPieces += carRes.carsCrushed.length;
+    }
+    for (const lp of this.districtV2.streetProps.props) {
+      const probe: Vec3 = [lp.basePos[0], lp.basePos[1], 3.2];
+      const near = segmentDistance(probe, from, to);
+      if (near.d > safeRadius + 2.2) continue;
+      const at: Vec3 = [from[0] + (to[0] - from[0]) * near.t, from[1] + (to[1] - from[1]) * near.t, from[2] + (to[2] - from[2]) * near.t];
+      const lampRes = this.districtV2.streetProps.applyBlastToCarsAndProps(at, safeRadius + 2.5, clamp(speed * 0.35, 10, 24), undefined, undefined, undefined, { cars: false });
+      this.applyStreetInteraction(lampRes);
+      if (lampRes.dynamicPatches.length > 0) totalPieces++;
     }
 
     // 4. Directional exit-cone concrete chips & billowing dust wake
@@ -2020,20 +2024,7 @@ export class WorldV2 implements World {
       occFn,
     );
     this.applyStreetInteraction(streetRes);
-
-    // Explicitly arm short staggered fuses on cars within 1.6x slam radius for reliable chain detonation
-    const igniteR = safeRadius * 1.6;
-    const igniteR2 = igniteR * igniteR;
-    for (const car of this.districtV2.streetProps.cars) {
-      if (car.exploded) continue;
-      const d2 = (car.center[0] - cx) ** 2 + (car.center[1] - cy) ** 2;
-      if (d2 <= igniteR2) {
-        const dist = Math.sqrt(d2);
-        const delay = 0.06 + (dist / igniteR) * 0.28;
-        this.districtV2.streetProps.igniteCar(car.id, delay, dist > safeRadius * 0.65);
-        this.streetPropsActive = true;
-      }
-    }
+    // (a ground shock lifts, crumples and throws cars; it sets none off: cars-props.ts CAR_RULES)
 
     // 4. GPU blast lift + occluded shockwave + giant street-rolling pyroclastic dust surge
     this.solver.applyBlast({
@@ -2228,22 +2219,23 @@ export class WorldV2 implements World {
     let totalGlass = 0;
     let hitSomething = false;
 
-    // 1. Check multi-part parked cars (raycast OR proximity to beam impact point -> ~0.3 s fuel-tank cookoff!)
-    const carHit = this.districtV2.streetProps.raycastCar(origin, unitDir, maxDist + 3.5);
+    // 1. Multi-part parked cars. A beam into the fuel tank sets the car off in about 0.3 s; anywhere
+    // else on the car it scorches it and breaks its glass, and does not (cars-props.ts CAR_RULES).
+    const streetProps = this.districtV2.streetProps;
+    const carHit = streetProps.raycastCar(origin, unitDir, maxDist + 3.5);
     let heatedCarId = carHit ? carHit.carId : -1;
     let carSparkPos: Vec3 | null = carHit ? carHit.point : null;
     let carSparkNorm: Vec3 = carHit ? carHit.normal : [0, 0, 1];
 
     if (heatedCarId < 0) {
-      let bestDistSq = (safeRadius + 2.8) ** 2;
-      for (const car of this.districtV2.streetProps.cars) {
+      // (a thrown car is turned since it was parked, and the ray's box is the parked one: the
+      // beam's end on, or just off, the car's live body)
+      let best = safeRadius + 0.3;
+      for (const car of streetProps.cars) {
         if (car.exploded) continue;
-        const d2 =
-          (car.center[0] - at[0]) ** 2 +
-          (car.center[1] - at[1]) ** 2 +
-          (car.center[2] - at[2]) ** 2;
-        if (d2 < bestDistSq) {
-          bestDistSq = d2;
+        const d = streetProps.carBoxDistance(car.id, at);
+        if (d < best) {
+          best = d;
           heatedCarId = car.id;
           carSparkPos = [at[0], at[1], Math.max(0.6, at[2])];
           carSparkNorm = [-unitDir[0], -unitDir[1], Math.max(0.2, -unitDir[2])];
@@ -2253,7 +2245,10 @@ export class WorldV2 implements World {
 
     if (heatedCarId >= 0) {
       hitSomething = true;
-      this.districtV2.streetProps.heatCar(heatedCarId, BEAM_STEP_DT);
+      // the cut: from where the beam meets the car, `depth` on into it (a hand's depth at least)
+      const cutFrom = carSparkPos ?? at;
+      const cut = streetProps.beamCar(heatedCarId, cutFrom, unitDir, Math.max(depth, 1.2), safeRadius, BEAM_STEP_DT);
+      this.applyStreetInteraction(cut.result);
       this.streetPropsActive = true;
       const sp = carSparkPos ?? at;
       this.addGroundScar(sp, carSparkNorm, 0.55);
