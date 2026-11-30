@@ -20,7 +20,7 @@ import {
   type BuildingV2Entry,
   type DistrictV2Data,
 } from '../destruction/district-v2.ts';
-import { canFracturePiece, fractureKitPiece, fracturePiece, generateImpactChips, type FracturePieceOptions } from '../destruction/fracture.ts';
+import { canFracturePiece, CHIP_FRACTURE_TONE, fractureKitPiece, fracturePiece, generateImpactChips, type FracturePieceOptions } from '../destruction/fracture.ts';
 import { FRAGMENT_LAYOUTS, FRAGMENT_NODES } from '../destruction/fragment-layout.ts';
 import { findGroundBreaks, GROUND_BREAK, type GroundBreak } from '../destruction/ground-break.ts';
 import { assignKitFragments, buildKitHullLibrary, type KitFragmentAssignment, type KitFragmentShape, type KitHullLibrary } from '../destruction/kit-fragments.ts';
@@ -713,6 +713,10 @@ export class WorldV2 implements World {
   private kitAssign!: KitFragmentAssignment;
   /** Per body: its vertical velocity at the last impact readback (ground-break.ts). */
   private readonly prevVz = new Float32Array(MAX_BODIES);
+  /** Per body: its height at the last impact readback (NaN: not watched yet). */
+  private readonly prevZ = new Float32Array(MAX_BODIES).fill(NaN);
+  /** Impact readbacks keep running this many more checks after a building piece was released. */
+  private groundWatch = 0;
   private groundBreaksCount = 0;
 
   static async create(options: WorldOptions): Promise<WorldV2> {
@@ -1092,6 +1096,7 @@ export class WorldV2 implements World {
     if (entry.rebar.exposedCount > 0) this.rebarDirty = true;
     if (patches.length === 0) return;
     this.solver.setBodiesDynamic(patches);
+    this.groundWatch = GROUND_BREAK.watchFrames;
   }
 
   private forceChunksDynamic(
@@ -1291,6 +1296,7 @@ export class WorldV2 implements World {
 
     if (globalPatches.length > 0) {
       this.solver.setBodiesDynamic(globalPatches);
+      this.groundWatch = GROUND_BREAK.watchFrames;
     }
     if (voronoiChunks.length > 0) {
       this.spawnVoronoiChunks(voronoiChunks, voronoiParents);
@@ -1337,6 +1343,7 @@ export class WorldV2 implements World {
     }
     if (res.dynamicPatches.length > 0) {
       this.solver.setBodiesDynamic(res.dynamicPatches);
+      this.groundWatch = GROUND_BREAK.watchFrames;
       for (const p of res.dynamicPatches) {
         this.districtV2.sweepGrid.removeBody(p.index);
       }
@@ -1783,6 +1790,7 @@ export class WorldV2 implements World {
       if (extraBrokenBonds.length > 0) this.solver.breakBonds(extraBrokenBonds);
       if (extraParked.length > 0) this.solver.parkBodies(extraParked);
       if (extraDynamic.length > 0) this.solver.setBodiesDynamic(extraDynamic);
+      if (extraDynamic.length > 0 || extraVoronoi.length > 0) this.groundWatch = GROUND_BREAK.watchFrames;
       if (extraVoronoi.length > 0) this.spawnVoronoiChunks(extraVoronoi, extraParents);
       this.releaseUnsupportedChunks(entry);
 
@@ -1822,12 +1830,13 @@ export class WorldV2 implements World {
 
     // 4. Directional exit-cone concrete chips & billowing dust wake
     if (totalPieces > 0 || totalGlass > 0) {
-      const chipCount = clamp(18 + totalPieces * 6, 18, 72);
+      // (small chips of broken precast: CHIP_FRACTURE_TONE, half as many as before, which read as confetti)
+      const chipCount = clamp(10 + totalPieces * 3, 10, 36);
       const exitChips = generateImpactChips(
         to,
         dir,
         chipCount,
-        [0.48, 0.45, 0.41],
+        CHIP_FRACTURE_TONE,
         clamp(speed * 0.28, 8, 22),
         (++this.rngSeq * 2971) >>> 0,
       );
@@ -2538,9 +2547,9 @@ export class WorldV2 implements World {
       if (this.buildingImpactCooldown[b] > 0) this.buildingImpactCooldown[b]--;
       if (this.buildingDynamicActive[b] === 1) anyBuildingActive = true;
     }
-    // (loose rubble awake anywhere: a released piece may still be falling, ground-break.ts)
-    const looseAwake = this.cachedSolverStats.activeCount > 0;
-    if (!anyBuildingActive && !this.streetPropsActive && !looseAwake) return;
+    // (a building piece was released lately: it may still be falling, ground-break.ts)
+    if (this.groundWatch > 0) this.groundWatch--;
+    if (!anyBuildingActive && !this.streetPropsActive && this.groundWatch <= 0) return;
 
     this.impactReadCounter++;
     if (this.impactReadCounter < 12) return;
@@ -2623,7 +2632,7 @@ export class WorldV2 implements World {
 
         // 2b. Released kit pieces that landed hard break into their fragments where they lie
         if (this.solver.bodyCount < this.solver.maxBodies - GROUND_BREAK.headroom) {
-          const breaks = findGroundBreaks(bodiesData, Math.min(nBodies, this.districtV2.bodies.length), this.prevVz, (i) => this.groundBreakable(i));
+          const breaks = findGroundBreaks(bodiesData, Math.min(nBodies, this.districtV2.bodies.length), this.prevVz, this.prevZ, (i) => this.groundBreakable(i));
           if (breaks.length > 0) this.applyGroundBreaks(breaks);
         }
 
@@ -2994,6 +3003,8 @@ export class WorldV2 implements World {
     this.spawnedVoronoiChunksCount = 0;
     this.groundBreaksCount = 0;
     this.prevVz.fill(0);
+    this.prevZ.fill(NaN);
+    this.groundWatch = 0;
     this.v2Renderer.clearKitFragments();
     this.compactedChunksCount = 0;
     this.moundMaxZ = 0;

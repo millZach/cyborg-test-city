@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { fractureKitPiece } from '../src/destruction/fracture.ts';
+import { CHIP_PRECAST_TONES, fractureKitPiece } from '../src/destruction/fracture.ts';
 import { FRAGMENT_LAYOUTS } from '../src/destruction/fragment-layout.ts';
 import { findGroundBreaks } from '../src/destruction/ground-break.ts';
 import { buildKitHullLibrary } from '../src/destruction/kit-fragments.ts';
-import { B_FLAGS, B_INV_MASS, B_POS_Z, B_QUAT_W, B_VEL_Z, BODY_STRIDE_FLOATS, BodyFlag, StructuralMaterialId, type HeroPieceMeta, type Vec3 } from '../src/physics/types.ts';
+import { PRECAST_TONES } from '../src/render/scanned-textures.ts';
+import { B_FLAGS, B_INV_MASS, B_POS_Z, B_QUAT_W, B_VEL_Z, BODY_PAINT_SHIFT, BODY_STRIDE_FLOATS, BodyFlag, StructuralMaterialId, type HeroPieceMeta, type Vec3 } from '../src/physics/types.ts';
 
 const lib = buildKitHullLibrary();
 
@@ -67,36 +68,69 @@ describe('fractureKitPiece', () => {
 });
 
 describe('findGroundBreaks', () => {
-  function bodies(rows: { vz: number; dynamic?: boolean; parked?: boolean }[]): Float32Array {
+  function bodies(rows: { vz: number; z?: number; dynamic?: boolean; parked?: boolean }[]): Float32Array {
     const data = new Float32Array(rows.length * BODY_STRIDE_FLOATS);
     const u32 = new Uint32Array(data.buffer);
     rows.forEach((r, i) => {
       const o = i * BODY_STRIDE_FLOATS;
       data[o + B_INV_MASS] = r.dynamic === false ? 0 : 0.4;
       data[o + B_VEL_Z] = r.vz;
-      data[o + B_POS_Z] = 1;
+      data[o + B_POS_Z] = r.z ?? 1;
       data[o + B_QUAT_W] = 1;
       u32[o + B_FLAGS] = r.parked ? BodyFlag.Parked : 0;
     });
     return data;
   }
+  const fresh = (n: number) => [new Float32Array(n), new Float32Array(n).fill(NaN)] as const;
 
   it('finds the pieces that were falling fast and have stopped, fastest first', () => {
-    const prev = new Float32Array(5);
-    findGroundBreaks(bodies([{ vz: -12 }, { vz: -9 }, { vz: -3 }, { vz: -12 }, { vz: -12 }]), 5, prev, () => true);
+    const [vz, z] = fresh(5);
+    findGroundBreaks(bodies([{ vz: -12 }, { vz: -9 }, { vz: -3 }, { vz: -12 }, { vz: -12 }]), 5, vz, z, () => true);
     const now = bodies([{ vz: -0.5 }, { vz: 0.2 }, { vz: 0 }, { vz: -11 }, { vz: 0, parked: true }]);
-    const hits = findGroundBreaks(now, 5, prev, () => true);
+    const hits = findGroundBreaks(now, 5, vz, z, () => true);
     expect(hits.map((h) => h.body)).toEqual([0, 1]);
     expect(hits[0].speed).toBeCloseTo(12, 5);
     // a body still falling keeps its speed for the next readback; a parked one is forgotten
-    expect(prev[3]).toBeCloseTo(-11, 5);
-    expect(prev[4]).toBe(0);
+    expect(vz[3]).toBeCloseTo(-11, 5);
+    expect(vz[4]).toBe(0);
+    expect(Number.isNaN(z[4])).toBe(true);
+  });
+
+  it('catches a landing between two readbacks from the drop since the last one', () => {
+    const [vz, z] = fresh(3);
+    // 0: standing (static) at 5 m, then released and landed on the floor below (3.3 m down) between readbacks
+    // 1: falling slowly at 4 m/s, then 2.5 m lower and stopped: hit at about 8 m/s
+    // 2: settling 0.1 m: no break
+    findGroundBreaks(bodies([{ vz: 0, z: 5, dynamic: false }, { vz: -4, z: 6 }, { vz: -0.5, z: 2 }]), 3, vz, z, (i) => i !== 0);
+    const hits = findGroundBreaks(bodies([{ vz: 0.1, z: 1.7 }, { vz: 0.2, z: 3.5 }, { vz: 0, z: 1.9 }]), 3, vz, z, () => true);
+    expect(hits.map((h) => h.body).sort()).toEqual([0, 1]);
+    expect(hits.find((h) => h.body === 0)!.speed).toBeCloseTo(Math.sqrt(2 * 9.81 * 3.3), 3);
+    expect(hits.find((h) => h.body === 1)!.speed).toBeCloseTo(Math.sqrt(16 + 2 * 9.81 * 2.5), 3);
   });
 
   it('ignores bodies that are not candidates and caps the count', () => {
-    const prev = new Float32Array(30).fill(-10);
-    const hits = findGroundBreaks(bodies(Array.from({ length: 30 }, () => ({ vz: 0 }))), 30, prev, (i) => i % 2 === 0, { minFallSpeed: 7, keep: 0.45, maxPerCheck: 4 });
+    const vz = new Float32Array(30).fill(-10);
+    const z = new Float32Array(30).fill(1);
+    const hits = findGroundBreaks(bodies(Array.from({ length: 30 }, () => ({ vz: 0 }))), 30, vz, z, (i) => i % 2 === 0, { minFallSpeed: 7, keep: 0.45, maxPerCheck: 4 });
     expect(hits).toHaveLength(4);
     expect(hits.every((h) => h.body % 2 === 0)).toBe(true);
+  });
+});
+
+describe('chips from a concrete break', () => {
+  it('are small chips of the parent precast, greys rather than tan, fewer than before', () => {
+    const p = { ...panel([2.7, 0.09, 0.47]), flags: BodyFlag.Facade | (1 << BODY_PAINT_SHIFT) };
+    const res = fractureKitPiece(p, lib.sets.facade_sill[0], FRAGMENT_LAYOUTS.facade_sill.nominal, { impactCenter: [10, 19, 5], impactRadius: 3, strength: 14, seed: 4 });
+    expect(res.debris.length).toBeGreaterThanOrEqual(4);
+    expect(res.debris.length).toBeLessThanOrEqual(23);
+    for (const d of res.debris) {
+      expect(d.size).toBeGreaterThanOrEqual(0.02);
+      expect(d.size).toBeLessThanOrEqual(0.06);
+      const [r, g, b] = d.color;
+      // a warm grey: red at most 20% over blue (the old facade chip was 63% over)
+      expect(r / b).toBeLessThan(1.2);
+      expect(g).toBeGreaterThan(0.3);
+    }
+    expect(CHIP_PRECAST_TONES).toEqual(PRECAST_TONES);
   });
 });
