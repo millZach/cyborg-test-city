@@ -371,8 +371,8 @@ export function buildMassedBuildingV2(spec: DistrictBuildingV2Spec, opts: Massed
       addElement({ nodeA: nA, nodeB: nB, material: girderProps.material, area: girderProps.area, Iy: girderProps.Iy, Iz: girderProps.Iz, J: girderProps.J, Wy: girderProps.Wy, Wz: girderProps.Wz, bodyId: bid, kind: 'steel-girder', storey: s });
     };
     const virtualTie = (nA: number, nB: number): void => {
-      // a flat-plate strip: the slab carries the frame action where there is no beam (backed by the slabs it touches)
-      addElement({ nodeA: nA, nodeB: nB, material: StructuralMaterialId.Concrete, area: 0.3, Iy: 0.0009, Iz: 0.03, J: 0.0005, Wy: 0.012, Wz: 0.05, bodyId: -1, kind: 'slab', storey: s });
+      // a flat-plate strip (3 m wide, 240 mm deep, cracked: soft in bending so it sheds moment to the columns): the slab carries the frame action where there is no beam (backed by the slabs it touches)
+      addElement({ nodeA: nA, nodeB: nB, material: StructuralMaterialId.Concrete, area: 0.72, Iy: 0.0009, Iz: 0.54, J: 0.004, Wy: 0.04, Wz: 0.36, bodyId: -1, kind: 'slab', storey: s });
     };
     for (let iy = 0; iy <= ny; iy++) {
       for (let ix = 0; ix < nx; ix++) {

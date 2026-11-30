@@ -3280,8 +3280,17 @@ export interface DistrictV2Options {
 }
 
 /** The trims and piece choices the city ships with (shapes-build.result.md has the measured steps). */
-export const DISTRICT_V2_TRIMS: MassingTrims = { ...MASSING_UNTRIMMED };
-export const DISTRICT_V2_PIECES: MassedPieceOptions = { ...MASSED_PIECES_DEFAULT };
+export const DISTRICT_V2_TRIMS: MassingTrims = {
+  ...MASSING_UNTRIMMED,
+  outerMaxStoreys: 7,
+  uMaxBays: 5,
+  lMaxBays: 4,
+  podiumMaxBays: 5,
+  podiumMaxStoreys: 2,
+  outerLuMax: 4,
+};
+/** One piece trim: no beams on interior grid lines (flat-plate floors on columns); perimeter spandrels stay. */
+export const DISTRICT_V2_PIECES: MassedPieceOptions = { ...MASSED_PIECES_DEFAULT, interiorGirders: false, partitionEvery: 8 };
 export const DISTRICT_V2_OPTIONS: DistrictV2Options = { massing: 'downtown', trims: DISTRICT_V2_TRIMS, pieces: DISTRICT_V2_PIECES };
 
 /** The usable rectangle of a lot (2 m of pavement to the kerb, 1 m each side of a split block's middle line). */
