@@ -256,10 +256,9 @@ describe('3-Level Voronoi Sub-Fracture (src/destruction/fracture.ts)', () => {
       } else {
         expect(isStatic).toBe(false);
         expect(c.mass).toBeGreaterThan(0);
-        const speed = vecLen(c.vel ?? [0, 0, 0]);
-        expect(speed).toBeGreaterThanOrEqual(5.9);
-        expect(speed).toBeLessThanOrEqual(16.1);
-        expect(vecLen(c.angVel ?? [0, 0, 0])).toBeGreaterThan(1.0);
+        // (a beam melts its fragments out: they drop, at rest and barely turning, never thrown)
+        expect(vecLen(c.vel ?? [0, 0, 0])).toBe(0);
+        expect(vecLen(c.angVel ?? [0, 0, 0])).toBeLessThan(1.0);
       }
     }
 

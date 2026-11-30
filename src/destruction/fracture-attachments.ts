@@ -80,17 +80,68 @@ function rebarAtJoint(rod: RebarSegment, tip: Vec3, other: Vec3, concrete: BodyS
   return { ...rod, a: embedded, b: torn, bendOffset: [bx * 0.35, by * 0.35, bz * 0.35] };
 }
 
+/**
+ * One half of a member the beams have cut (destruction/melt-cut.ts): a body of its own, Static while
+ * it is held. `body` is the spawn, kept current by the cutter (its pose sags, its size shrinks as the
+ * kerf opens). `released` is set once it has been let go, with `vel` and `angVel`.
+ */
+export interface CutHalfHold {
+  index: number;
+  body: BodySpawn;
+  anchors: number[];
+  released: boolean;
+  vel: Vec3;
+  angVel: Vec3;
+}
+
+/** The two halves of one cut member. Until it has melted through they hold each other up. */
+export interface CutHold {
+  halves: CutHalfHold[];
+  joined: boolean;
+}
+
 /** Static beam fragments inherit the actual nearby joints of their replaced host. */
 export class FractureAttachments {
   private readonly byBuilding = new Map<HeroBuildingSim, Map<number, AttachedChunk[]>>();
+  private readonly cutsByBuilding = new Map<HeroBuildingSim, Map<number, CutHold>>();
 
   supportsScar(sim: HeroBuildingSim, scar: ThermalScar): boolean {
     if (scar.piece === undefined || sim.standing[scar.piece] === 1) return true;
+    if (this.cutsByBuilding.get(sim)?.get(scar.piece)?.halves.some((h) => !h.released)) return true;
     return this.byBuilding.get(sim)?.get(scar.piece)?.some(({ body }) =>
       scar.pos.every((value, axis) => Math.abs(value - body.pos[axis]) <= body.halfExtents[axis] + scar.radius),
     ) ?? false;
   }
   version = 0;
+
+  /**
+   * The beams have split `host` into two bodies (`halves`, in the solver at `indices`): each is held
+   * by the standing pieces its host was joined to and that it touches, and, while `joined`, by the
+   * other half. releaseUnsupported lets a half go once nothing holds it.
+   */
+  trackCut(sim: HeroBuildingSim, host: number, halves: readonly { index: number; body: BodySpawn }[]): CutHold {
+    const { bodies, bonds, bodyToBonds } = sim.data;
+    const neighbors = bodyToBonds[host].map((id) => {
+      const bond = bonds[id];
+      return bond.bodyA === host ? bond.bodyB : bond.bodyA;
+    });
+    const hold: CutHold = {
+      joined: true,
+      halves: halves.map(({ index, body }) => ({
+        index,
+        body,
+        anchors: neighbors.filter((id) => sim.standing[id] === 1 && touches(body, bodies[id])),
+        released: false,
+        vel: [0, 0, -0.3],
+        angVel: [0, 0, 0],
+      })),
+    };
+    let cuts = this.cutsByBuilding.get(sim);
+    if (!cuts) this.cutsByBuilding.set(sim, (cuts = new Map()));
+    cuts.set(host, hold);
+    this.version++;
+    return hold;
+  }
 
   track(sim: HeroBuildingSim, fracture: FracturePieceResult, firstIndex: number, added: number): void {
     const host = fracture.originalBodyId;
@@ -121,6 +172,7 @@ export class FractureAttachments {
     this.version++;
     const hosts = this.byBuilding.get(sim);
     const patches: DynamicBodyPatch[] = [];
+    this.releaseCutHalves(sim, patches);
     if (!hosts) return patches;
     for (const [host, chunks] of hosts) {
       const grounded = new Set(chunks.filter((chunk) => chunk.anchors.some((id) => sim.standing[id] === 1)));
@@ -149,6 +201,32 @@ export class FractureAttachments {
     }
     if (hosts.size === 0) this.byBuilding.delete(sim);
     return patches;
+  }
+
+  /** Let go the cut halves nothing holds any more: they drop (the cutter set how), never thrown. */
+  private releaseCutHalves(sim: HeroBuildingSim, patches: DynamicBodyPatch[]): void {
+    const cuts = this.cutsByBuilding.get(sim);
+    if (!cuts) return;
+    for (const [host, hold] of cuts) {
+      const held = hold.halves.map((h) => !h.released && h.anchors.some((id) => sim.standing[id] === 1));
+      const either = held.some(Boolean);
+      for (let k = 0; k < hold.halves.length; k++) {
+        const h = hold.halves[k];
+        if (h.released || held[k] || (hold.joined && either)) continue;
+        h.released = true;
+        patches.push({
+          index: h.index,
+          mass: h.body.mass,
+          halfExtents: h.body.halfExtents,
+          shapeId: h.body.shapeId ?? SHAPE_OBB,
+          vel: h.vel,
+          angVel: h.angVel,
+          flags: (h.body.flags ?? 0) & ~(BodyFlag.Static | BodyFlag.Sleeping),
+        });
+      }
+      if (hold.halves.every((h) => h.released)) cuts.delete(host);
+    }
+    if (cuts.size === 0) this.cutsByBuilding.delete(sim);
   }
 
   getVisibleRebar(sim: HeroBuildingSim, rebar: RebarCageStore): RebarSegment[] {
@@ -183,6 +261,7 @@ export class FractureAttachments {
 
   clear(): void {
     this.byBuilding.clear();
+    this.cutsByBuilding.clear();
     this.version++;
   }
 }
