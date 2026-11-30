@@ -38,15 +38,13 @@ const CORNER_SETBACK = 0.25 + (3.0 - 2.75 - 0.045);
 
 /** Piece-level choices: the trims that come after the massing trims (shapes-build.md). */
 export interface MassedPieceOptions {
-  /** Slab panels per bay: 2 (6 x 3 m, staggered joints, as the box buildings) or 1 (6 x 6 m). */
-  slabsPerBay: 1 | 2;
   /** Girders on interior grid lines too (true, as the box buildings), or only on the perimeter (flat-plate interior). */
   interiorGirders: boolean;
   /** One drywall partition in about every `partitionEvery` bays a storey (0 = none). */
   partitionEvery: number;
 }
 
-export const MASSED_PIECES_DEFAULT: MassedPieceOptions = { slabsPerBay: 2, interiorGirders: true, partitionEvery: 3 };
+export const MASSED_PIECES_DEFAULT: MassedPieceOptions = { interiorGirders: true, partitionEvery: 3 };
 
 // ---------------------------------------------------------------------------
 // Small quaternion helpers (Z-up)
@@ -147,6 +145,37 @@ interface SlabRec {
   supportTargets: number[];
 }
 
+/**
+ * Where a height-map building's lift core stands: the 3 x 3 m RC shaft goes round the interior grid
+ * node (ix, iy) whose four bays reach highest (`top` storeys), nearest the centroid of the tallest bays.
+ * Null when no interior node has all four bays standing (a 1-bay-deep arm, some courtyard blocks):
+ * such a building has no shaft. Heights are indexed `h[x * ny + y]`.
+ */
+export function liftCoreNode(nx: number, ny: number, h: readonly number[]): { ix: number; iy: number; top: number } | null {
+  const hAt = (x: number, y: number): number => (x < 0 || y < 0 || x >= nx || y >= ny ? 0 : h[x * ny + y]);
+  const storeys = Math.max(1, ...h);
+  let core: { ix: number; iy: number; top: number } | null = null;
+  let best = -1;
+  let bestD = Infinity;
+  // centroid of the tallest bays
+  let sx = 0, sy = 0, n = 0;
+  for (let x = 0; x < nx; x++) for (let y = 0; y < ny; y++) if (hAt(x, y) === storeys) { sx += x + 0.5; sy += y + 0.5; n++; }
+  const mx = sx / Math.max(1, n), my = sy / Math.max(1, n);
+  for (let ix = 1; ix < nx; ix++) {
+    for (let iy = 1; iy < ny; iy++) {
+      const low = Math.min(hAt(ix - 1, iy - 1), hAt(ix, iy - 1), hAt(ix - 1, iy), hAt(ix, iy));
+      if (low <= 0) continue;
+      const d = (ix - mx) ** 2 + (iy - my) ** 2;
+      if (low > best || (low === best && d < bestD)) {
+        best = low;
+        bestD = d;
+        core = { ix, iy, top: low };
+      }
+    }
+  }
+  return core;
+}
+
 export function buildMassedBuildingV2(spec: DistrictBuildingV2Spec, opts: MassedPieceOptions = MASSED_PIECES_DEFAULT): HeroBuildingData {
   const [nx, ny] = spec.bays;
   const hmap = specHeights(spec);
@@ -189,27 +218,7 @@ export function buildMassedBuildingV2(spec: DistrictBuildingV2Spec, opts: Massed
   }
 
   // 2. The lift core: a 3 x 3 m RC shaft round the interior node with all four bays tallest.
-  let core: { ix: number; iy: number; top: number } | null = null;
-  {
-    let best = -1;
-    let bestD = Infinity;
-    // centroid of the tallest bays
-    let sx = 0, sy = 0, n = 0;
-    for (let x = 0; x < nx; x++) for (let y = 0; y < ny; y++) if (hAt(x, y) === storeys) { sx += x + 0.5; sy += y + 0.5; n++; }
-    const mx = sx / Math.max(1, n), my = sy / Math.max(1, n);
-    for (let ix = 1; ix < nx; ix++) {
-      for (let iy = 1; iy < ny; iy++) {
-        const low = Math.min(hAt(ix - 1, iy - 1), hAt(ix, iy - 1), hAt(ix - 1, iy), hAt(ix, iy));
-        if (low <= 0) continue;
-        const d = (ix - mx) ** 2 + (iy - my) ** 2;
-        if (low > best || (low === best && d < bestD)) {
-          best = low;
-          bestD = d;
-          core = { ix, iy, top: low };
-        }
-      }
-    }
-  }
+  const core = liftCoreNode(nx, ny, hmap);
   const coreAt = (ix: number, iy: number, s: number): boolean => !!core && core.ix === ix && core.iy === iy && s < core.top;
   const CORE_HALF = 1.5;
 
@@ -462,8 +471,6 @@ export function buildMassedBuildingV2(spec: DistrictBuildingV2Spec, opts: Massed
             addSlabRect(bx, by, x0, x1, y0, yCut, [nBL, nBR], [...sBot, ...sLeft, ...sRight, wallY] as number[]);
             addSlabRect(bx, by, cornerX < 0 ? xCut : x0, cornerX < 0 ? x1 : xCut, yCut, y1, cornerX < 0 ? [nTR] : [nTL], [...sTop, cornerX < 0 ? sRight : sLeft, wallX].flat() as number[]);
           }
-        } else if (opts.slabsPerBay === 1) {
-          addSlabRect(bx, by, x0, x1, y0, y1, [nBL, nBR, nTL, nTR], [...sBot, ...sTop, ...sLeft, ...sRight] as number[]);
         } else if ((s + bx + by) % 2 === 0) {
           const xm = (x0 + x1) * 0.5;
           addSlabRect(bx, by, x0, xm, y0, y1, [nBL, nTL], [...sBot, ...sTop, ...sLeft] as number[]);

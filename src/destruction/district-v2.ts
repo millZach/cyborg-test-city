@@ -44,7 +44,7 @@ import {
 import { HeroBuildingSim } from './hero-building.ts';
 import { HeroGlassSystem, glassShardColor, glassShardSize } from './glass.ts';
 import { RebarCageStore } from './rebar.ts';
-import { buildMassedBuildingV2, MASSED_PIECES_DEFAULT, type MassedPieceOptions } from './massed-building.ts';
+import { buildMassedBuildingV2, liftCoreNode, MASSED_PIECES_DEFAULT, type MassedPieceOptions } from './massed-building.ts';
 import { MASSING_UNTRIMMED, planDowntownMassing, type LotMassing, type MassingLot, type MassingTrims } from './massing.ts';
 import {
   CAR_AXLE_WELD,
@@ -3307,10 +3307,11 @@ function lotRect(l: LotPlan): [number, number, number, number] {
 }
 
 /** The middle of a height-map building's tallest tier (where its lift core stands). */
-function massedCore(m: LotMassing, storeys: number): [number, number] {
-  let sx = 0, sy = 0, n = 0;
-  for (let x = 0; x < m.nx; x++) for (let y = 0; y < m.ny; y++) if (m.heights[x * m.ny + y] === storeys) { sx += x + 0.5; sy += y + 0.5; n++; }
-  return [m.center[0] + (sx / n - m.nx * 0.5) * BAY_SPACING, m.center[1] + (sy / n - m.ny * 0.5) * BAY_SPACING];
+/** The centre of a height-map building's lift shaft (the generator's own `liftCoreNode`), or null if it has none. */
+function massedCore(m: LotMassing): [number, number] | null {
+  const node = liftCoreNode(m.nx, m.ny, m.heights);
+  if (!node) return null;
+  return [m.center[0] + (node.ix - m.nx * 0.5) * BAY_SPACING, m.center[1] + (node.iy - m.ny * 0.5) * BAY_SPACING];
 }
 
 /** Where a height-map building's number goes: on the faces of its tallest tier. */
@@ -3707,7 +3708,7 @@ export function generateDistrictV2(seed = 7, options: DistrictV2Options = DISTRI
       y: spec.center[1],
       storeys: spec.storeys,
       bays: [spec.bays[0], spec.bays[1]],
-      core: m ? massedCore(m, spec.storeys) : [spec.center[0], spec.center[1]],
+      core: m ? massedCore(m) : [spec.center[0], spec.center[1]],
       facade: facadeStyle,
       tone: spec.facadeTone,
       first: pieceFirst,
