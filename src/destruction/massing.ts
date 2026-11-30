@@ -81,7 +81,7 @@ class Grid {
   readonly h: number[];
   readonly plant: [number, number][] = [];
   readonly shapes = new Set<MassingShape>();
-  readonly origin: [number, number];
+  origin: [number, number];
   readonly nx: number;
   readonly ny: number;
   constructor(lot: MassingLot, nx: number, ny: number) {
@@ -104,6 +104,19 @@ class Grid {
   /** Lower [x0, x1) x [y0, y1) to at most `storeys`. */
   cap(x0: number, y0: number, x1: number, y1: number, storeys: number): void {
     for (let x = Math.max(0, x0); x < Math.min(this.nx, x1); x++) for (let y = Math.max(0, y0); y < Math.min(this.ny, y1); y++) this.h[x * this.ny + y] = Math.min(this.h[x * this.ny + y], storeys);
+  }
+  /**
+   * Slide the grid so its tallest tier stands where today's building stood (its centre on today's
+   * centre, as near as the lot allows): the tower keeps its place in the city, the podium moves.
+   */
+  anchorTop(lot: MassingLot): void {
+    const top = this.top();
+    let sx = 0, sy = 0, n = 0;
+    for (let x = 0; x < this.nx; x++) for (let y = 0; y < this.ny; y++) if (this.at(x, y) === top) { sx += x + 0.5; sy += y + 0.5; n++; }
+    const [x0, y0, x1, y1] = lot.rect;
+    const w = this.nx * MASSED_BAY;
+    const d = this.ny * MASSED_BAY;
+    this.origin = [Math.min(Math.max(lot.center[0] - (sx / n) * MASSED_BAY, x0), x1 - w), Math.min(Math.max(lot.center[1] - (sy / n) * MASSED_BAY, y0), y1 - d)];
   }
   top(): number {
     return Math.max(...this.h);
@@ -161,6 +174,7 @@ function podiumTower(lot: MassingLot, rng: () => number, cake: boolean, t: Massi
     const sx = Math.floor((px - tx) / 2);
     const sy = Math.floor((py - ty) / 2);
     g.fill(sx, sy, sx + tx, sy + ty, s);
+    g.anchorTop(lot);
     return g;
   }
   // each tier one bay in from the one below, on both sides where that leaves 2 bays, else one side, else it holds
@@ -173,6 +187,7 @@ function podiumTower(lot: MassingLot, rng: () => number, cake: boolean, t: Massi
     else if (y1 - y0 >= 3) y0 += 1;
     g.fill(x0, y0, x1, y1, tierTop(k));
   }
+  g.anchorTop(lot);
   g.shapes.add('setback');
   return g;
 }
