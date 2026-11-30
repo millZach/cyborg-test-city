@@ -155,12 +155,6 @@ const GRAVITY = 9.81;
 /** Glass a ground shock reaches breaks as its drawn ring passes: the ring's speed (blast-wave.ts DEFAULT_BLAST_WAVE_SPEED). */
 const SHOCK_GLASS_SPEED = 160;
 
-const _bits = new DataView(new ArrayBuffer(4));
-function f32Bits(f: number): number {
-  _bits.setFloat32(0, f, true);
-  return _bits.getUint32(0, true);
-}
-
 /** Half extents of the world box round a box of `half` turned by quaternion (x, y, z, w). */
 function turnedHalf(hx: number, hy: number, hz: number, qx: number, qy: number, qz: number, qw: number): Vec3 {
   const xx = qx * qx, yy = qy * qy, zz = qz * qz;
@@ -734,6 +728,8 @@ export class WorldV2 implements World {
   private cachedOccluders: DebrisObstacleBox[] = [];
   private exposedRebarCache: RebarSegment[] = [];
   private pressureQueue: QueuedPressurePane[] = [];
+  /** The queue has had panes added since it was last put in order (latest first, so the due ones come off the end). */
+  private pressureUnsorted = false;
   private activeCarWaves: ActiveCarWave[] = [];
 
   private dustOn: boolean;
@@ -2097,6 +2093,7 @@ export class WorldV2 implements World {
       const inv = dist > 1e-4 ? 1 / dist : 0;
       const pushDir = normalize3([dx * inv * 0.72 + pane.normal[0] * 0.28, dy * inv * 0.72 + pane.normal[1] * 0.28, dz * inv * 0.72 + 0.15], pane.normal);
       const [u, v] = entry.glass.pressureCrackOrigin(pane, center);
+      this.pressureUnsorted = true;
       this.pressureQueue.push({
         t: this.simTime + dist / SHOCK_GLASS_SPEED,
         cause: 'shock',
@@ -2162,6 +2159,7 @@ export class WorldV2 implements World {
 
         const [u, v] = entry.glass.pressureCrackOrigin(pane, [onX, onY, onZ]);
 
+        this.pressureUnsorted = true;
         this.pressureQueue.push({
           t: this.simTime + delay,
           cause: 'pressure',
@@ -2538,10 +2536,15 @@ export class WorldV2 implements World {
     let anyChanged = false;
     const rng = createRng((++this.rngSeq * 8861) >>> 0);
 
-    for (let i = this.pressureQueue.length - 1; i >= 0; i--) {
-      const item = this.pressureQueue[i];
-      if (item.t > this.simTime) continue;
-      this.pressureQueue.splice(i, 1);
+    // (a boost queues thousands of panes over a second or more: kept in order, latest first, the
+    // panes due now come off the end and the rest are not looked at)
+    const queue = this.pressureQueue;
+    if (this.pressureUnsorted) {
+      queue.sort((a, b) => b.t - a.t);
+      this.pressureUnsorted = false;
+    }
+    while (queue.length > 0 && queue[queue.length - 1].t <= this.simTime) {
+      const item = queue.pop()!;
 
       const entry = this.districtV2.buildings[item.buildingId];
       const pane = entry.glass.panes[item.localPaneIdx];
@@ -2888,10 +2891,11 @@ export class WorldV2 implements World {
     const district = this.districtV2.bodies.length;
     const loose: number[] = [];
     const n = Math.min(nBodies, MAX_BODIES);
+    const flagWords = new Uint32Array(data.buffer, data.byteOffset, data.length);
     for (let i = 1; i < n; i++) {
       const off = i * BODY_STRIDE_FLOATS;
       const invMass = data[off + B_INV_MASS];
-      const flags = f32Bits(data[off + B_FLAGS]);
+      const flags = flagWords[off + B_FLAGS];
       const dynamic = invMass > 0 && (flags & (BodyFlag.Static | BodyFlag.Parked | BodyFlag.Kinematic)) === 0;
       const atRest = dynamic && (flags & BodyFlag.Sleeping) !== 0;
       if (dynamic && !atRest) loose.push(i);
@@ -2921,7 +2925,7 @@ export class WorldV2 implements World {
       m.quat.set([data[off + B_QUAT_X], data[off + B_QUAT_Y], data[off + B_QUAT_Z], data[off + B_QUAT_W]], 4 * j);
       m.half.set([data[off + B_HALF_X], data[off + B_HALF_Y], data[off + B_HALF_Z]], 3 * j);
       m.mass[j] = 1 / data[off + B_INV_MASS];
-      m.shape[j] = f32Bits(data[off + B_SHAPE_ID]);
+      m.shape[j] = flagWords[off + B_SHAPE_ID];
     }
     this.looseMirror = m;
   }
