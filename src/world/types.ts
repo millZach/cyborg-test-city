@@ -95,8 +95,11 @@ export interface Building {
   y: number;
   storeys: number;
   bays: [number, number];
-  /** Centre of the lift core (a 6 m square of walls, full height). */
-  core: [number, number];
+  /**
+   * Centre of the lift core shaft. Null for a height-map building with no shaft: one with no
+   * interior grid node that all four of its bays stand round (a one-bay arm, some courtyard blocks).
+   */
+  core: [number, number] | null;
   facade: Facade;
   /** Index into the tone table (render/pieces.ts): concrete and brick tones. */
   tone: number;

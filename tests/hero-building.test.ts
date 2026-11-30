@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildHeroBuilding,
   HeroBuildingSim,
+  type HeroDamageResult,
 } from '../src/destruction/hero-building.ts';
 import {
   BodyFlag,
@@ -10,6 +11,9 @@ import {
   type Quat,
   type Vec3,
 } from '../src/physics/types.ts';
+
+/** Everything a hit released: at once, and held for the beat. */
+const releasedOf = (res: HeroDamageResult) => [...res.dynamicPatches, ...(res.held ?? []).flatMap((h) => h.patches)];
 
 function rotateByQuat(v: Vec3, q: Quat): Vec3 {
   const [qx, qy, qz, qw] = q;
@@ -31,9 +35,8 @@ describe('15-Storey Hero Building & 6-DOF Structural Controller (hero-building.t
     sim.applyBlast([0, 0, 25], 12, 26);
     const result = sim.applyImpactOverload([{ storey: 5, x: 0, y: 0, forceKN: 25_000 }]);
     expect(result.crushedStoreys.length).toBeGreaterThan(0);
-    expect(result.damage?.dynamicPatches.map((patch) => patch.index)).toEqual(
-      expect.arrayContaining([301, 315, 317, 377, 384]),
-    );
+    expect(result.damage!.dynamicPatches.length).toBeGreaterThan(15);
+    for (const patch of result.damage!.dynamicPatches) expect(sim.standing[patch.index]).toBe(0);
     const grounded = new Set(data.pieces
       .filter((piece) => sim.standing[piece.bodyId] && piece.pos[2] - piece.halfExtents[2] <= 0.08)
       .map((piece) => piece.bodyId));
@@ -159,12 +162,13 @@ describe('15-Storey Hero Building & 6-DOF Structural Controller (hero-building.t
     expect(res.removedCount).toBeGreaterThan(15);
     expect(res.failedElementsCount).toBeGreaterThan(0);
     expect(res.detachedCount).toBeGreaterThan(30);
-    expect(res.dynamicPatches.length).toBe(res.removedCount + res.detachedCount);
+    expect(res.dynamicPatches.length).toBe(res.removedCount);
+    expect(releasedOf(res).length).toBe(res.removedCount + res.detachedCount);
     expect(res.stressSolveMs).toBeLessThan(80);
 
-    // Every dynamic patch clears Static flag and has real dynamic mass
+    // Every released patch clears Static flag and has real dynamic mass
     const releasedSet = new Set<number>();
-    for (const patch of res.dynamicPatches) {
+    for (const patch of releasedOf(res)) {
       expect(patch.mass).toBeGreaterThan(0);
       expect((patch.flags ?? 0) & BodyFlag.Static).toBe(0);
       expect(sim.standing[patch.index]).toBe(0);
@@ -192,7 +196,7 @@ describe('15-Storey Hero Building & 6-DOF Structural Controller (hero-building.t
 
     const audit = sim.auditStandingSupport();
     expect(audit.floatingStandingPieces).toBe(0);
-    expect(audit.standingCount).toBe(data.bodies.length - res.dynamicPatches.length);
+    expect(audit.standingCount).toBe(data.bodies.length - releasedOf(res).length);
   });
 
   it('mid-height blast detaches the entire upper tower (> 400 pieces) with internal GPU bonds alive and zero floating standing pieces', () => {
@@ -203,7 +207,7 @@ describe('15-Storey Hero Building & 6-DOF Structural Controller (hero-building.t
 
     expect(res.removedCount).toBeGreaterThan(50);
     expect(res.detachedCount).toBeGreaterThan(400);
-    expect(res.dynamicPatches.length).toBe(res.removedCount + res.detachedCount);
+    expect(releasedOf(res).length).toBe(res.removedCount + res.detachedCount);
 
     // Upper tower (storeys 8..14 + roof) should be completely released
     let upperStanding = 0;

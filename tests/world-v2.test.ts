@@ -81,6 +81,8 @@ function buildDamageWorld() {
     rngSeq: 1,
     buildingDynamicActive: new Uint8Array(1),
     buildingIdleChecks: new Uint8Array(1),
+    heldGroups: [],
+    cascadeDue: new Float64Array(1).fill(Infinity),
     markBodyDestroyed: () => true,
     syncBuildingBrokenGlass: () => 0,
     checkBuildingDown: vi.fn(),

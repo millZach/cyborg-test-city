@@ -27,7 +27,7 @@ import { assignKitFragments, buildKitHullLibrary, type KitFragmentAssignment, ty
 import { glassShardColor, glassShardSize } from '../destruction/glass.ts';
 import { FractureAttachments } from '../destruction/fracture-attachments.ts';
 import { buildStandingSlabLedges } from '../destruction/standing-slabs.ts';
-import type { HeroDamageResult } from '../destruction/hero-building.ts';
+import { CASCADE_WAVE_SECONDS, type HeldRelease, type HeroDamageResult } from '../destruction/hero-building.ts';
 import { ThermalBeamController } from '../destruction/thermal-beam.ts';
 import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
@@ -99,6 +99,17 @@ const BEAM_STEP_DT = 0.08; // Matches LASER.every in src/flight/controller.ts
 const SOUND_SPEED = 340;
 
 type GlassCause = WorldEvents['glassBroken']['cause'];
+
+/** A section that lost its support, standing for its beat (HeroDamageResult.held). */
+interface HeldGroup {
+  building: number;
+  /** Sim seconds at which it goes, and at which its glass goes first. */
+  due: number;
+  glassDue: number;
+  glassDone: boolean;
+  release: HeldRelease;
+  at: Vec3;
+}
 
 interface QueuedPressurePane {
   t: number;
@@ -584,20 +595,46 @@ function buildCrushSurge(
   return { emitters, puffs };
 }
 
-/** Per-building downward impact load aggregator supporting arbitrary city coordinates. */
-function computeBuildingDownwardImpactLoads(
+/**
+ * Per-building downward impact loads: what is falling fast onto a floor of this building, where a
+ * floor still stands under it. "Under it" means a standing slab of that storey whose plan holds the
+ * body's centre (to within `SLAB_REACH`), read from the building as it is now, so debris falling clear
+ * of the building, or through a wing that has already gone, loads nothing.
+ *
+ * A floor is struck where a falling body has reached its slab top (within `CONTACT`). What lands on
+ * it then is not only that body: a falling section is welded, and the storeys falling above the
+ * contact (up to `STACK` above the slab, in the same or a neighbouring bay) land with it. Counting
+ * only the bodies at the slab at the sampled instant let a 10-storey tower land on a 7-storey tier
+ * at about 400 kN in all, against the 3,200 kN a storey needs to crush, and the tier stood.
+ */
+export function computeBuildingDownwardImpactLoads(
   bodiesData: Float32Array,
   bodyCount: number,
-  entry: BuildingV2Entry,
+  entry: Pick<BuildingV2Entry, 'data' | 'sim'>,
   standingByStorey: Uint8Array,
 ): StoreyImpactLoad[] {
-  const { storeys, storeyHeight, footprint, center } = entry.data;
-  const bays = entry.data.bayHeights;
-  const BAY = footprint[0] / Math.max(1, bays?.nx ?? 1);
+  const { storeys, storeyHeight, footprint, center, pieces } = entry.data;
+  const standing = entry.sim.standing;
   const [cx, cy] = center;
   const halfX = footprint[0] * 0.5 + 1.2;
   const halfY = footprint[1] * 0.5 + 1.2;
-  const loads: StoreyImpactLoad[] = [];
+  const SLAB_REACH = 0.3;
+  const CONTACT = 1.35;
+  const STACK = 4 * storeyHeight;
+  const CELL = 6;
+  let slabs: Array<number[] | undefined> | null = null; // per storey, x0 x1 y0 y1 of each standing slab
+  const onFloor = (s: number, x: number, y: number): boolean => {
+    const list = slabs![s];
+    if (!list) return false;
+    for (let k = 0; k < list.length; k += 4) {
+      if (x >= list[k] && x <= list[k + 1] && y >= list[k + 2] && y <= list[k + 3]) return true;
+    }
+    return false;
+  };
+  const cellKey = (s: number, x: number, y: number): number => (s * 1024 + Math.floor((x - cx) / CELL) + 512) * 1024 + Math.floor((y - cy) / CELL) + 512;
+
+  const falling: Array<{ s: number; x: number; y: number; forceKN: number; gap: number }> = [];
+  const struck = new Set<number>();
 
   for (let i = 1; i < bodyCount; i++) {
     const off = i * BODY_STRIDE_FLOATS;
@@ -609,28 +646,43 @@ function computeBuildingDownwardImpactLoads(
     const py = bodiesData[off + B_POS_Y];
     if (Math.abs(px - cx) > halfX || Math.abs(py - cy) > halfY) continue;
     const pz = bodiesData[off + B_POS_Z];
-    if (pz < 0.5 || pz > storeys * storeyHeight + 2.5) continue;
+    if (pz < 0.5 || pz > storeys * storeyHeight + STACK) continue;
 
-    const targetStorey = Math.floor((pz - 0.35) / storeyHeight);
-    if (targetStorey < 0 || targetStorey >= storeys) continue;
-    if (standingByStorey[targetStorey] !== 1) continue;
-
-    const slabTopZ = (targetStorey + 1) * storeyHeight;
-    if (Math.abs(pz - slabTopZ) > 1.35) continue;
-    if (bays) {
-      // a height-map building: only where a floor or roof stands at that level under the body
-      const bx = Math.min(bays.nx - 1, Math.max(0, Math.floor((px - cx) / BAY + bays.nx * 0.5)));
-      const by = Math.min(bays.ny - 1, Math.max(0, Math.floor((py - cy) / BAY + bays.ny * 0.5)));
-      if (bays.h[bx * bays.ny + by] < targetStorey + 1) continue;
+    if (!slabs) {
+      slabs = new Array(storeys);
+      for (let k = 0; k < pieces.length; k++) {
+        const p = pieces[k];
+        if (p.kind !== 'slab' || standing[k] !== 1 || p.storey < 0 || p.storey >= storeys) continue;
+        const list = (slabs[p.storey] ??= []);
+        list.push(p.pos[0] - p.halfExtents[0] - SLAB_REACH, p.pos[0] + p.halfExtents[0] + SLAB_REACH, p.pos[1] - p.halfExtents[1] - SLAB_REACH, p.pos[1] + p.halfExtents[1] + SLAB_REACH);
+      }
     }
-
+    // the highest standing floor under the body at or below it
+    let s = Math.min(storeys - 1, Math.floor((pz + CONTACT) / storeyHeight) - 1);
+    const lowest = Math.max(0, Math.floor((pz - STACK) / storeyHeight) - 1);
+    for (; s >= lowest; s--) {
+      if (standingByStorey[s] === 1 && onFloor(s, px, py)) break;
+    }
+    if (s < lowest) continue;
+    const gap = pz - (s + 1) * storeyHeight;
+    if (gap < -CONTACT || gap > STACK) continue;
     const mass = Math.min(25, 1 / invMass);
     const forceKN = (mass * Math.abs(vz)) / 0.14;
-    if (forceKN >= 18) {
-      loads.push({ storey: targetStorey, x: px, y: py, forceKN });
-    }
+    if (forceKN < 18) continue;
+    falling.push({ s, x: px, y: py, forceKN, gap });
+    if (gap <= CONTACT) struck.add(cellKey(s, px, py));
   }
 
+  const loads: StoreyImpactLoad[] = [];
+  for (const f of falling) {
+    let landed = false;
+    for (let dx = -CELL; dx <= CELL && !landed; dx += CELL) {
+      for (let dy = -CELL; dy <= CELL && !landed; dy += CELL) {
+        if (struck.has(cellKey(f.s, f.x + dx, f.y + dy))) landed = true;
+      }
+    }
+    if (landed) loads.push({ storey: f.s, x: f.x, y: f.y, forceKN: f.forceKN });
+  }
   return loads;
 }
 
@@ -663,6 +715,9 @@ export class WorldV2 implements World {
   private readonly buildingDynamicActive: Uint8Array;
   private readonly buildingImpactCooldown: Int32Array;
   private readonly buildingIdleChecks: Int32Array;
+  /** Sections standing for their beat, and when each building's cascade runs its next wave (Infinity: none). */
+  private heldGroups: HeldGroup[] = [];
+  private readonly cascadeDue: Float64Array;
   private readonly listeners: { [K in keyof WorldEvents]: Set<(e: WorldEvents[K]) => void> } = {
     pieceDestroyed: new Set(),
     storeyFailed: new Set(),
@@ -855,6 +910,7 @@ export class WorldV2 implements World {
     this.buildingDynamicActive = new Uint8Array(districtV2.buildings.length);
     this.buildingImpactCooldown = new Int32Array(districtV2.buildings.length);
     this.buildingIdleChecks = new Int32Array(districtV2.buildings.length);
+    this.cascadeDue = new Float64Array(districtV2.buildings.length).fill(Infinity);
 
     this.thermalBeams = districtV2.buildings.map(
       (b, idx) => new ThermalBeamController(b.bodyCount, (7771 + idx * 997) >>> 0),
@@ -1176,6 +1232,8 @@ export class WorldV2 implements World {
       preferLocalIds?: Set<number>;
     },
   ): { piecesCount: number; glassCount: number } {
+    // A new hit on a section still standing for its beat sends it now.
+    if (opts.impactRadius > 0) this.releaseHeldNear(entry, impactCenter, opts.impactRadius + 3);
     // Picked up by the next refreshObstaclesAndOccluders, which the damage itself asks for.
     this.ledgeFocus = [impactCenter[0], impactCenter[1]];
     (this.floatingDirtyBuildings ??= new Set()).add(entry.id);
@@ -1337,7 +1395,114 @@ export class WorldV2 implements World {
       this.checkBuildingDown(entry);
     }
 
+    if (res.held && res.held.length > 0) {
+      let last = 0;
+      for (const release of res.held) {
+        this.heldGroups.push({
+          building: entry.id,
+          due: this.simTime + release.delay,
+          glassDue: this.simTime + release.delay * 0.45,
+          glassDone: false,
+          release,
+          at: [impactCenter[0], impactCenter[1], impactCenter[2]],
+        });
+        last = Math.max(last, release.delay);
+      }
+      // the failure walks on once the beat is over
+      this.cascadeDue[entry.id] = this.simTime + last + CASCADE_WAVE_SECONDS;
+    }
+
     return { piecesCount, glassCount };
+  }
+
+  /**
+   * The beat (AGENTS.md: "A building stands for a beat after it is hit, then goes: glass first").
+   * Each held section's windows go a little before it does; then it is released as it would have
+   * been at the hit, its internal welds live. Once a building's beat is over its cascade runs on, a
+   * stress wave every CASCADE_WAVE_SECONDS, until a wave finds nothing more to fail.
+   */
+  private tickCollapse(): void {
+    for (let i = 0; i < this.heldGroups.length; ) {
+      const h = this.heldGroups[i];
+      if (!h.glassDone && this.simTime >= h.glassDue) this.breakHeldGlass(h);
+      if (this.simTime >= h.due) {
+        this.heldGroups.splice(i, 1);
+        this.releaseHeld(h);
+        continue;
+      }
+      i++;
+    }
+    for (let b = 0; b < this.cascadeDue.length; b++) {
+      if (!(this.simTime >= this.cascadeDue[b])) continue;
+      const entry = this.districtV2.buildings[b];
+      const res = entry.sim.continueCascade();
+      if (!res) {
+        this.cascadeDue[b] = Infinity;
+        continue;
+      }
+      this.cascadeDue[b] = this.simTime + CASCADE_WAVE_SECONDS;
+      const w = res.wakeVolume;
+      this.applyBuildingDamage(entry, res, [(w.minX + w.maxX) / 2, (w.minY + w.maxY) / 2, (w.minZ + w.maxZ) / 2], {
+        impactRadius: 0,
+        strength: 10,
+        cause: 'collapse',
+        mode: 'impact',
+        maxFracture: 4,
+      });
+    }
+  }
+
+  private breakHeldGlass(h: HeldGroup): void {
+    h.glassDone = true;
+    const entry = this.districtV2.buildings[h.building];
+    const debris = entry.glass.applyHostDestroyed(h.release.patches.map((p) => p.index));
+    this.syncBuildingBrokenGlass(entry, 'collapse');
+    this.emitDebris(debris);
+  }
+
+  private releaseHeld(h: HeldGroup): void {
+    if (!h.glassDone) this.breakHeldGlass(h);
+    const entry = this.districtV2.buildings[h.building];
+    const res: HeroDamageResult = {
+      dynamicPatches: h.release.patches,
+      brokenBondIds: [],
+      removedCount: 0,
+      failedElementsCount: 0,
+      yieldingElementsCount: 0,
+      detachedCount: h.release.patches.length,
+      stressSolveMs: 0,
+      wakeVolume: h.release.wakeVolume,
+    };
+    this.applyBuildingDamage(entry, res, h.at, { impactRadius: 0, strength: 0, cause: 'collapse', mode: 'impact', maxFracture: 0 });
+  }
+
+  /** Sends at once every held section of this building with a piece within `reach` of `at`. */
+  private releaseHeldNear(entry: BuildingV2Entry, at: Vec3, reach: number): void {
+    if (this.heldGroups.length === 0) return;
+    const r2 = reach * reach;
+    const pieces = entry.data.pieces;
+    for (let i = 0; i < this.heldGroups.length; ) {
+      const h = this.heldGroups[i];
+      let hit = false;
+      if (h.building === entry.id) {
+        for (const patch of h.release.patches) {
+          const pos = pieces[patch.index].pos;
+          const dx = pos[0] - at[0];
+          const dy = pos[1] - at[1];
+          const dz = pos[2] - at[2];
+          if (dx * dx + dy * dy + dz * dz <= r2) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) {
+        this.heldGroups.splice(i, 1);
+        this.releaseHeld(h);
+        continue;
+      }
+      i++;
+    }
   }
 
   private applyStreetInteraction(res: StreetInteractionResult): void {
@@ -2791,6 +2956,8 @@ export class WorldV2 implements World {
 
     // 1. Delayed supersonic pressure-wave glass breaks
     this.processPressureQueue();
+    // 1b. Sections standing for their beat, and cascades walking on
+    this.tickCollapse();
 
     // 2. Cool glowing ground scars & building thermal scars / heated steel
     for (let i = this.groundScars.length - 1; i >= 0; i--) {
@@ -3002,6 +3169,8 @@ export class WorldV2 implements World {
     this.buildingDynamicActive.fill(0);
     this.buildingImpactCooldown.fill(0);
     this.buildingIdleChecks.fill(0);
+    this.heldGroups = [];
+    this.cascadeDue.fill(Infinity);
 
     this.damageDollars = 0;
     this.glassBrokenCount = 0;

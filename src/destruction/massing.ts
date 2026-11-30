@@ -21,7 +21,6 @@ export interface MassingLot {
   bays: [number, number];
 }
 
-export type MassingShape = 'plain' | 'podium' | 'setback' | 'L' | 'U';
 
 export interface LotMassing {
   nx: number;
@@ -31,7 +30,6 @@ export interface LotMassing {
   /** Storeys on each bay, h[x * ny + y]. */
   heights: number[];
   plant: [number, number][];
-  shapes: Set<MassingShape>;
 }
 
 /** The trims, massing first (shapes-build.md): each is off at its default. */
@@ -42,6 +40,11 @@ export interface MassingTrims {
   podiumMaxStoreys: number;
   /** Most wedding-cake tiers above the podium (the prototype's 2, or 3 from 17 storeys). */
   cakeMaxTiers: number;
+  /**
+   * Narrowest top tier of a wedding cake, bays (the prototype's 2). Above 2, each tier steps in a
+   * bay on one side at a time, alternating, sharing the room down to this width between the tiers.
+   */
+  cakeTopBays: number;
   /** Tallest outer-ring L or U, storeys (the prototype's 12). */
   outerMaxStoreys: number;
   /** Longest outer-ring L arm, bays (the prototype's 4 to 6). */
@@ -58,6 +61,7 @@ export const MASSING_UNTRIMMED: MassingTrims = {
   podiumMaxBays: 6,
   podiumMaxStoreys: 4,
   cakeMaxTiers: 3,
+  cakeTopBays: 2,
   outerMaxStoreys: 12,
   lMaxBays: 6,
   uMaxBays: 6,
@@ -80,7 +84,6 @@ function lotRng(seed: number): () => number {
 class Grid {
   readonly h: number[];
   readonly plant: [number, number][] = [];
-  readonly shapes = new Set<MassingShape>();
   origin: [number, number];
   readonly nx: number;
   readonly ny: number;
@@ -132,14 +135,12 @@ class Grid {
     this.plant.push(pool[Math.floor(rng() * pool.length)]);
   }
   done(): LotMassing {
-    if (this.shapes.size === 0) this.shapes.add('plain');
     return {
       nx: this.nx,
       ny: this.ny,
       center: [this.origin[0] + this.nx * MASSED_BAY * 0.5, this.origin[1] + this.ny * MASSED_BAY * 0.5],
       heights: [...this.h],
       plant: this.plant.map(([x, y]) => [x, y] as [number, number]),
-      shapes: new Set(this.shapes),
     };
   }
 }
@@ -165,7 +166,6 @@ function podiumTower(lot: MassingLot, rng: () => number, cake: boolean, t: Massi
   const g = new Grid(lot, px, py);
   const pod = Math.min(t.podiumMaxStoreys, 2 + Math.floor(rng() * 3));
   g.fill(0, 0, px, py, pod);
-  g.shapes.add('podium');
   const s = lot.storeys;
   const tiers = Math.min(t.cakeMaxTiers, s >= 17 ? 3 : 2);
   if (!cake || tiers < 1) {
@@ -181,14 +181,24 @@ function podiumTower(lot: MassingLot, rng: () => number, cake: boolean, t: Massi
   let [x0, y0, x1, y1] = [0, 0, px, py];
   const tierTop = (k: number) => Math.round(pod + ((s - pod) * (k + 1)) / tiers);
   for (let k = 0; k < tiers; k++) {
-    if (x1 - x0 >= 4) [x0, x1] = [x0 + 1, x1 - 1];
-    else if (x1 - x0 >= 3) x1 -= 1;
-    if (y1 - y0 >= 4) [y0, y1] = [y0 + 1, y1 - 1];
-    else if (y1 - y0 >= 3) y0 += 1;
+    if (t.cakeTopBays <= 2) {
+      if (x1 - x0 >= 4) [x0, x1] = [x0 + 1, x1 - 1];
+      else if (x1 - x0 >= 3) x1 -= 1;
+      if (y1 - y0 >= 4) [y0, y1] = [y0 + 1, y1 - 1];
+      else if (y1 - y0 >= 3) y0 += 1;
+    } else {
+      // share the room down to the top width between the tiers left, a bay at a time, alternating sides
+      const step = (w: number): number => Math.min(2, Math.ceil(Math.max(0, w - t.cakeTopBays) / (tiers - k)));
+      const sx = step(x1 - x0);
+      const sy = step(y1 - y0);
+      if (sx === 2) [x0, x1] = [x0 + 1, x1 - 1];
+      else if (sx === 1) k % 2 === 0 ? x1-- : x0++;
+      if (sy === 2) [y0, y1] = [y0 + 1, y1 - 1];
+      else if (sy === 1) k % 2 === 0 ? y0++ : y1--;
+    }
     g.fill(x0, y0, x1, y1, tierTop(k));
   }
   g.anchorTop(lot);
-  g.shapes.add('setback');
   return g;
 }
 
@@ -205,7 +215,6 @@ function lPlan(lot: MassingLot, rng: () => number, nx: number, ny: number, store
     if (nx >= ny) g.cap(cornerX === 0 ? arm : 0, cornerY, cornerX === 0 ? nx : nx - arm, cornerY + arm, lower);
     else g.cap(cornerX, cornerY === 0 ? arm : 0, cornerX + arm, cornerY === 0 ? ny : ny - arm, lower);
   }
-  g.shapes.add('L');
   return g;
 }
 
@@ -220,7 +229,6 @@ function uPlan(lot: MassingLot, rng: () => number, nx: number, ny: number, store
   if (open === 1) g.cap(wingX, 0, nx - wingX, ny - wingY, 0);
   if (open === 2) g.cap(wingX, wingY, nx, ny - wingY, 0);
   if (open === 3) g.cap(0, wingY, nx - wingX, ny - wingY, 0);
-  g.shapes.add('U');
   return g;
 }
 
