@@ -184,7 +184,7 @@ export interface World {
    * crosses breaks; a car it touches is set off. The first solid piece it strikes melts where it is
    * struck: a straight trench across the face, across a column or girder, the short way across a
    * panel or slab, or along the way the beam is swept. The trench deepens while the beam stays on
-   * it (concrete about 0.17 m a second, steel 0.26) and its edges glow white-hot, cool through
+   * it (concrete about 0.17 m a second, steel 0.15) and its edges glow white-hot, cool through
    * orange and dull red, and end scorched dark over 7 s; slag drips from it. Most of the way
    * through, the piece becomes two bodies along the trench, still standing, and the side that will
    * lose its support sags (a column's upper half leans and settles, the halves of a girder, slab or

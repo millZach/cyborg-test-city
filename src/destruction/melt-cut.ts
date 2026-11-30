@@ -39,7 +39,7 @@ export const MELT = {
   /** A hit this far (m) from the cut plane deepens it; farther, a young cut moves to it, an old one only scorches. */
   band: 0.45,
   /** How fast each material melts through (m of depth a second, one beam). */
-  rate: { concrete: 0.17, brick: 0.2, steel: 0.26, drywall: 0.9 },
+  rate: { concrete: 0.17, brick: 0.2, steel: 0.15, drywall: 0.9 },
   /** Share of the section melted at which the member becomes two bodies and starts to sag. */
   split: 0.7,
   /** Share melted at which it parts: the last of the section tears under its own load (and a cell behind a neighbour need not be reached). */
