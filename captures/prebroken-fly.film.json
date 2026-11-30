@@ -1,5 +1,5 @@
 {
-  "when": "2026-11-30T07:20:28.343Z",
+  "when": "2026-11-30T07:44:10.579Z",
   "seconds": 24,
   "fps": 30,
   "adapter": {
@@ -50,16 +50,16 @@
     "locked": false,
     "lockRefused": [],
     "stats": {
-      "pieces": 29079,
-      "bodies": 23059,
+      "pieces": 29117,
+      "bodies": 23097,
       "panes": 6020,
       "fixed": 20685,
-      "loose": 458,
-      "frozen": 1819,
+      "loose": 486,
+      "frozen": 1825,
       "carried": 0,
       "gone": 0,
       "looseCap": 40960,
-      "peakLoose": 508,
+      "peakLoose": 515,
       "glassBroken": 480,
       "damage": 2699125,
       "value": 66881750,
