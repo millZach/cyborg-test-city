@@ -1393,6 +1393,8 @@ function buildPlanColumns(data: HeroBuildingData): { planCount: number; planNear
   if (npf <= 0 || nodes.length !== (storeys + 1) * npf) return { planCount: npf, planNear: null };
   for (let i = npf; i < nodes.length; i++) {
     const a = nodes[i].pos;
+    // (a height-map building parks the nodes above a lower tier at its centre, on the ground: no column there)
+    if (a[2] < 0.01) continue;
     const b = nodes[i % npf].pos;
     if (Math.abs(a[0] - b[0]) > 0.05 || Math.abs(a[1] - b[1]) > 0.05) return { planCount: npf, planNear: null };
   }
@@ -1756,7 +1758,7 @@ export class HeroBuildingSim {
     const rng = createRng(7717 + this.blastCounter * 7919);
     const brokenBondIds: number[] = [];
     const none = new Set<number>();
-    const cascade = this.resolveProgressiveFailure({ brokenBondIds, excludedPieces: none, rng, maxWaves: 1 });
+    const cascade = this.resolveProgressiveFailure({ brokenBondIds, excludedPieces: none, rng, maxWaves: 1, growFront: false, failAt: 2 });
     if (cascade.failedPieces.size === 0 && cascade.detachedPieces.size === 0) {
       this.cascadeWavesLeft = 0;
       return null;
@@ -2108,6 +2110,22 @@ export class HeroBuildingSim {
     maxWaves?: number;
     /** Fail only members near the damage front (the default); the impact crush loads its own nodes and fails anywhere. */
     local?: boolean;
+    /**
+     * What fails or comes away here widens the damage front (the default, for the waves run at a hit).
+     * The later waves (`continueCascade`) don't widen it: they finish what the hit started within a
+     * bay of it, a torn edge's cantilever, and stop. Widening it every wave let a tear walk a bay a
+     * wave right through the 9-storey body of #35 from its blasted wing, over 18 waves.
+     */
+    growFront?: boolean;
+    /**
+     * Utilisation at which a member fails (1 at a hit). The later waves fail a member only past 2:
+     * after the beat the load has redistributed through a frame that has plastic reserve, and a
+     * linear static progressive-collapse check (the GSA guidelines) accepts members up to about
+     * twice their elastic capacity. At 1, a 2.3x member on #35's 9-storey body, a bay from its
+     * blasted wing, set off a walk through the body's top two storeys; the torn-edge cantilever
+     * this exists to catch runs at 15 to 27.
+     */
+    failAt?: number;
   }): {
     failedPieces: Set<number>;
     detachedPieces: Set<number>;
@@ -2126,8 +2144,11 @@ export class HeroBuildingSim {
       minFailStorey = 0,
       maxWaves = 2,
       local = true,
+      growFront = true,
+      failAt = 1,
     } = opts;
-    const eligible = (el: StructuralElement): boolean => el.alive && el.storey >= minFailStorey && (!local || this.nearFront(el));
+    const eligible = (el: StructuralElement, u: number): boolean =>
+      el.alive && u >= failAt && el.storey >= minFailStorey && (!local || this.nearFront(el));
 
     const failedPieces = new Set<number>();
     const detachedPieces = new Set<number>();
@@ -2146,7 +2167,7 @@ export class HeroBuildingSim {
         }
       }
 
-      this.markFrontNodes(allIslandNodes);
+      if (growFront) this.markFrontNodes(allIslandNodes);
       const islandElementsToKill: number[] = [];
       for (const el of elements) {
         if (el.alive && (allIslandNodes.has(el.nodeA) || allIslandNodes.has(el.nodeB))) {
@@ -2211,7 +2232,7 @@ export class HeroBuildingSim {
         let alivePhysFailed = 0;
         for (const elId of res.failedElements) {
           const el = elements[elId];
-          if (el.bodyId < 0 || !eligible(el)) continue;
+          if (el.bodyId < 0 || !eligible(el, res.stresses[elId]?.utilization ?? 1.0)) continue;
           alivePhysFailed++;
           const u = res.stresses[elId]?.utilization ?? 1.0;
           if (u > worstPhysUtil) worstPhysUtil = u;
@@ -2225,7 +2246,8 @@ export class HeroBuildingSim {
         let worstUtil = 1.0;
         for (const elId of res.failedElements) {
           const el = elements[elId];
-          if (eligible(el)) worstUtil = Math.max(worstUtil, res.stresses[elId]?.utilization ?? 1.0);
+          const u = res.stresses[elId]?.utilization ?? 1.0;
+          if (eligible(el, u)) worstUtil = Math.max(worstUtil, u);
         }
         const WORST_SHARE = 0.5;
         const physCutoff = local
@@ -2239,8 +2261,8 @@ export class HeroBuildingSim {
         let physAdded = 0;
         for (const elId of res.failedElements) {
           const el = elements[elId];
-          if (!eligible(el)) continue;
           const u = res.stresses[elId]?.utilization ?? 1.0;
+          if (!eligible(el, u)) continue;
           if (el.bodyId < 0) {
             if (!local || u >= physCutoff) waveFailBatch.push(elId);
           } else if (u >= physCutoff && physAdded < maxPhysPerWave) {
@@ -2250,7 +2272,7 @@ export class HeroBuildingSim {
         }
         if (waveFailBatch.length === 0) {
           for (const elId of res.failedElements) {
-            if (eligible(elements[elId])) {
+            if (eligible(elements[elId], res.stresses[elId]?.utilization ?? 1.0)) {
               waveFailBatch.push(elId);
               if (waveFailBatch.length >= 16) break;
             }
@@ -2267,7 +2289,7 @@ export class HeroBuildingSim {
 
         for (const elId of waveFailBatch) {
           const el = elements[elId];
-          this.markFrontNodes([el.nodeA, el.nodeB]);
+          if (growFront) this.markFrontNodes([el.nodeA, el.nodeB]);
           if (affectedStoreys && el.bodyId >= 0) {
             affectedStoreys.add(el.storey);
           }
