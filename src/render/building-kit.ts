@@ -101,6 +101,8 @@ export interface KitPieceInput {
   storey: number;
   halfExtents: readonly [number, number, number];
   pos: readonly [number, number, number];
+  /** The way a wall piece faces out, in quarter turns (a height-map building sets it: see HeroPieceMeta.face). */
+  face?: number;
 }
 
 /** How a building is drawn: the city is pale precast, with a few steel-frame buildings kept as glass towers. */
@@ -111,6 +113,17 @@ export interface KitBuildingInfo {
   glassTower: boolean;
   /** Punched windows (rc-concrete with a former brick tone): a precast pier fills the strips beside each window. */
   punched: boolean;
+  /** A height-map building's storeys on each bay (HeroBuildingData.bayHeights): which slabs are roofs. */
+  bays?: { nx: number; ny: number; h: readonly number[] };
+}
+
+/** The storeys standing on the bay under (x, y), or the building's own storeys for a box. */
+export function storeysAt(building: KitBuildingInfo, x: number, y: number): number {
+  const b = building.bays;
+  if (!b) return building.storeys;
+  const bx = Math.min(b.nx - 1, Math.max(0, Math.floor((x - building.center[0]) / (BAY_HALF * 2) + b.nx * 0.5)));
+  const by = Math.min(b.ny - 1, Math.max(0, Math.floor((y - building.center[1]) / (BAY_HALF * 2) + b.ny * 0.5)));
+  return b.h[bx * b.ny + by];
 }
 
 export interface KitAssignment {
@@ -134,6 +147,10 @@ export interface KitAssignment {
 /** District bays are 6 m (district-v2.ts BAY_SPACING); the kit's panels read best with a 90 mm reveal between them. */
 export const BAY_HALF = 3.0;
 const PANEL_REVEAL = 0.09;
+/** A height-map building's panels are drawn this much longer at each end: a full bay's reveal. */
+export const HEIGHTMAP_PANEL_EXTEND = BAY_HALF - 2.75 - PANEL_REVEAL / 2;
+/** And a panel end at a re-entrant corner stops this far further in (m), so drawn it meets the corner pilaster. */
+export const HEIGHTMAP_CORNER_SETBACK = 0.25 + HEIGHTMAP_PANEL_EXTEND;
 /** East-west parapet runs stop 0.12 m short of the corner, and the north-south runs sit 0.24 m thick outside it. */
 const PARAPET_CORNER = 0.36;
 
@@ -169,7 +186,7 @@ export function classifyKitPiece(piece: KitPieceInput, building: KitBuildingInfo
       node = 'slab';
       ceiling = true;
       // (no desks on the roof, nor on a strip too narrow for the 1.39 x 1.54 m cluster, turned either way)
-      desks = piece.storey < building.storeys - 1 && thin >= 0.9;
+      desks = piece.storey < storeysAt(building, piece.pos[0], piece.pos[1]) - 1 && thin >= 0.9;
       break;
     case 'facade':
       if (long < 0.3 && hz > 1.0) node = building.glassTower ? 'cw_pilaster' : 'facade_pilaster';
@@ -185,13 +202,20 @@ export function classifyKitPiece(piece: KitPieceInput, building: KitBuildingInfo
       break;
   }
   let extend = 0;
-  if (node === 'facade_sill' || node === 'facade_sill_ground' || node === 'facade_head' || node === 'cw_head') {
+  const panel = node === 'facade_sill' || node === 'facade_sill_ground' || node === 'facade_head' || node === 'cw_head';
+  if (piece.face !== undefined) {
+    // a height-map building sizes its own parapet runs to close their corners, and its panels as a
+    // full bay's (2.75 m half) with any end at a re-entrant corner set back by HEIGHTMAP_CORNER_SETBACK
+    if (panel) extend = HEIGHTMAP_PANEL_EXTEND;
+  } else if (panel) {
     extend = Math.max(0, BAY_HALF - long - PANEL_REVEAL / 2);
   } else if (node === 'parapet' && hy > hx) {
     extend = PARAPET_CORNER;
   }
   let quarter = 0;
-  if (node && FACING.has(node)) {
+  if (node && FACING.has(node) && piece.face !== undefined) {
+    quarter = piece.face & 3;
+  } else if (node && FACING.has(node)) {
     const alongX = hx >= hy;
     const out = alongX ? piece.pos[1] - building.center[1] : piece.pos[0] - building.center[0];
     quarter = alongX ? (out > 0 ? 2 : 0) : out > 0 ? 1 : 3;

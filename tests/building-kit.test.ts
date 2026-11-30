@@ -2,7 +2,7 @@
 // building, how a kit vertex lands on the piece's box, the window piers, the distance fallback,
 // which buildings stay glass towers, and the code-made stand-ins' budgets. No GPU.
 import { describe, expect, it } from 'vitest';
-import { generateDistrictV2 } from '../src/destruction/district-v2.ts';
+import { DISTRICT_V2_OPTIONS, generateDistrictV2 } from '../src/destruction/district-v2.ts';
 import {
   classifyKitPiece,
   drawnBy,
@@ -79,8 +79,8 @@ describe('classifyKitPiece', () => {
     expect(classifyKitPiece({ ...sill, halfExtents: [2.75, 0.09, 0.3] }, { ...precast, punched: true }).piers).toBe(false);
   });
 
-  it('closes the parapet corner in the real district: the east-west run, stretched, meets the north-south run', () => {
-    const d = generateDistrictV2(7);
+  it('closes the parapet corner on a box building: the east-west run, stretched, meets the north-south run', () => {
+    const d = generateDistrictV2(7, { ...DISTRICT_V2_OPTIONS, massing: 'box' });
     const b = d.buildings[0].data;
     const parapets = b.pieces.filter((p) => p.kind === 'roof-unit' && p.halfExtents[2] > 0.4 && p.halfExtents[2] < 0.5 && Math.min(p.halfExtents[0], p.halfExtents[1]) < 0.2);
     expect(parapets.length).toBe(4);
@@ -89,6 +89,63 @@ describe('classifyKitPiece', () => {
     const a = classifyKitPiece(ew, { ...precast, center: b.center, storeys: b.storeys });
     expect(ew.pos[1] + ew.halfExtents[1] + a.extend).toBeCloseTo(ns.pos[1] + ns.halfExtents[1], 3);
     expect(ns.pos[0] + ns.halfExtents[0]).toBeCloseTo(ew.pos[0] - ew.halfExtents[0], 3);
+  });
+
+  it('faces every wall of the Downtown shapes out of its building: tier edges, courtyard faces, re-entrant corners', () => {
+    const d = generateDistrictV2(7);
+    let walls = 0;
+    for (const e of d.buildings) {
+      const b = e.data;
+      const bays = b.bayHeights!;
+      const info: KitBuildingInfo = { ...precast, center: b.center, storeys: b.storeys, bays };
+      const hAt = (x: number, y: number) => {
+        const bx = Math.floor((x - b.center[0]) / 6 + bays.nx / 2);
+        const by = Math.floor((y - b.center[1]) / 6 + bays.ny / 2);
+        return bx < 0 || by < 0 || bx >= bays.nx || by >= bays.ny ? 0 : bays.h[bx * bays.ny + by];
+      };
+      for (const p of b.pieces) {
+        if (p.kind !== 'facade' && !(p.kind === 'roof-unit' && p.face !== undefined && p.halfExtents[2] < 0.5)) continue;
+        const a = classifyKitPiece(p, info);
+        if (!a.node || a.node.includes('pilaster')) continue;
+        walls++;
+        // the kit's outward direction for this quarter turn: 0 -Y, 1 +X, 2 +Y, 3 -X
+        const out = [[0, -1], [1, 0], [0, 1], [-1, 0]][a.quarter];
+        const [ox, oy] = [p.pos[0] + out[0] * 1.5, p.pos[1] + out[1] * 1.5];
+        const [ix, iy] = [p.pos[0] - out[0] * 1.5, p.pos[1] - out[1] * 1.5];
+        // open on the outside at this storey, standing on the inside
+        const level = p.kind === 'facade' ? p.storey : p.storey + 1;
+        expect(hAt(ox, oy), `wall at ${p.pos.map((v) => v.toFixed(1))}`).toBeLessThanOrEqual(level);
+        expect(hAt(ix, iy), `wall at ${p.pos.map((v) => v.toFixed(1))}`).toBeGreaterThan(p.storey);
+      }
+    }
+    expect(walls).toBeGreaterThan(5000);
+  });
+
+  it('closes every outside parapet corner of the Downtown roofs, at every level', () => {
+    const d = generateDistrictV2(7);
+    let corners = 0;
+    for (const e of d.buildings) {
+      const b = e.data;
+      const runs = b.pieces.filter((p) => p.kind === 'roof-unit' && p.face !== undefined && p.halfExtents[2] < 0.5);
+      const xRuns = runs.filter((p) => p.halfExtents[0] > p.halfExtents[1]);
+      const yRuns = runs.filter((p) => p.halfExtents[1] > p.halfExtents[0]);
+      for (const x of xRuns) {
+        for (const end of [-1, 1]) {
+          const ex = x.pos[0] + end * x.halfExtents[0];
+          // a Y run on the same roof, flush with this end, on the same side as this run: an outside corner
+          for (const y of yRuns) {
+            if (Math.abs(y.pos[2] - x.pos[2]) > 0.01) continue;
+            if (Math.abs(y.pos[0] + end * y.halfExtents[0] - ex) > 0.01) continue;
+            const yNear = Math.abs(y.pos[1] - x.pos[1]) - y.halfExtents[1];
+            if (yNear > 0.3 || Math.abs(y.pos[1] - x.pos[1]) < y.halfExtents[1] - 0.3) continue;
+            corners++;
+            // the x run's end covers the y run's thickness, and the y run reaches the x run: no notch, no overlap
+            expect(yNear).toBeCloseTo(x.halfExtents[1], 2);
+          }
+        }
+      }
+    }
+    expect(corners).toBeGreaterThan(80);
   });
 
   it('maps every roof unit district-v2.ts makes', () => {

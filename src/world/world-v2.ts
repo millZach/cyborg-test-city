@@ -592,6 +592,8 @@ function computeBuildingDownwardImpactLoads(
   standingByStorey: Uint8Array,
 ): StoreyImpactLoad[] {
   const { storeys, storeyHeight, footprint, center } = entry.data;
+  const bays = entry.data.bayHeights;
+  const BAY = footprint[0] / Math.max(1, bays?.nx ?? 1);
   const [cx, cy] = center;
   const halfX = footprint[0] * 0.5 + 1.2;
   const halfY = footprint[1] * 0.5 + 1.2;
@@ -615,6 +617,12 @@ function computeBuildingDownwardImpactLoads(
 
     const slabTopZ = (targetStorey + 1) * storeyHeight;
     if (Math.abs(pz - slabTopZ) > 1.35) continue;
+    if (bays) {
+      // a height-map building: only where a floor or roof stands at that level under the body
+      const bx = Math.min(bays.nx - 1, Math.max(0, Math.floor((px - cx) / BAY + bays.nx * 0.5)));
+      const by = Math.min(bays.ny - 1, Math.max(0, Math.floor((py - cy) / BAY + bays.ny * 0.5)));
+      if (bays.h[bx * bays.ny + by] < targetStorey + 1) continue;
+    }
 
     const mass = Math.min(25, 1 / invMass);
     const forceKN = (mass * Math.abs(vz)) / 0.14;
@@ -2653,8 +2661,8 @@ export class WorldV2 implements World {
             continue;
           }
 
-          // HeroBuildingSim.applyImpactOverload indexes 16 nodes/level ([3,3] footprints)
-          if (entry.data.nodes.length !== (entry.data.storeys + 1) * 16) continue;
+          // HeroBuildingSim.applyImpactOverload indexes nodesPerFloor nodes a level (16 on the box buildings)
+          if (entry.data.nodes.length !== (entry.data.storeys + 1) * (entry.data.nodesPerFloor ?? 16)) continue;
 
           const loads = computeBuildingDownwardImpactLoads(bodiesData, nBodies, entry, standingByStorey);
           if (loads.length === 0) {

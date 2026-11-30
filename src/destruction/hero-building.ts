@@ -2599,6 +2599,7 @@ export class HeroBuildingSim {
       return MIN_STOREY_IMPACT_KN;
     };
 
+    const npf = this.data.nodesPerFloor ?? 16;
     // Aggregate total impact force per target storey first to reject light scatter cleanly
     const storeyTotals = new Map<number, number>();
     for (const imp of impacts) {
@@ -2629,8 +2630,8 @@ export class HeroBuildingSim {
 
       // Find grounded free nodes on the slammed floor slab (or step downward if already cleared)
       while (targetIz >= 1 && floorNodes.length === 0) {
-        const baseIdx = targetIz * 16;
-        for (let k = 0; k < 16; k++) {
+        const baseIdx = targetIz * npf;
+        for (let k = 0; k < npf; k++) {
           const nid = baseIdx + k;
           if (nid >= nodes.length) continue;
           if (grounded[nid] === 1 && !nodes[nid].fixed) {
@@ -2684,7 +2685,7 @@ export class HeroBuildingSim {
         // Apply equal-and-opposite horizontal counter-shear on the node directly beneath (targetIz - 1)
         // so the lateral impact racking stays LOCAL to the slammed storey with ZERO net base overturning!
         if (targetIz >= 2) {
-          const belowNid = s.id - 16;
+          const belowNid = s.id - npf;
           if (belowNid >= 0 && grounded[belowNid] === 1 && !nodes[belowNid].fixed) {
             addNodalLoad(belowNid, -fx, -fy, 0);
           }

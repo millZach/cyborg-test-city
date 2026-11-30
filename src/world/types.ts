@@ -116,7 +116,16 @@ export interface Building {
   /** Replacement value of the whole building, dollars. */
   value: number;
   /** Where the number is stencilled: on both faces across `axis`, `a0`..`a1` along the face, `z0`..`z1` up it. */
-  stencil: { axis: 0 | 1; a0: number; a1: number; z0: number; z1: number };
+  stencil: {
+    axis: 0 | 1;
+    a0: number;
+    a1: number;
+    z0: number;
+    z1: number;
+    /** A height-map building's tallest tier: its middle line across the axis and its two facade planes there (else the centre and the bounds). */
+    mid?: number;
+    planes?: [number, number];
+  };
 }
 
 export interface Prop {

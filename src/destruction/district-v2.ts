@@ -44,6 +44,8 @@ import {
 import { HeroBuildingSim } from './hero-building.ts';
 import { HeroGlassSystem, glassShardColor, glassShardSize } from './glass.ts';
 import { RebarCageStore } from './rebar.ts';
+import { buildMassedBuildingV2, MASSED_PIECES_DEFAULT, type MassedPieceOptions } from './massed-building.ts';
+import { MASSING_UNTRIMMED, planDowntownMassing, type LotMassing, type MassingLot, type MassingTrims } from './massing.ts';
 import {
   CAR_AXLE_WELD,
   CAR_PAINT_COUNT,
@@ -335,6 +337,48 @@ export class DistrictGlassSystem extends HeroGlassSystem {
     ];
 
     let paneId = 0;
+
+    if (hero.faces) {
+      // a height-map building: two panes on every exposed bay of every storey, hung from that bay's panels
+      for (const f of hero.faces) {
+        const zCenter = f.storey * H + winCenterOffset;
+        const n: Vec3 = [f.normal[0], f.normal[1], 0];
+        const right: Vec3 = [-f.normal[1], f.normal[0], 0];
+        for (let sub = 0; sub < panesPerBay; sub++) {
+          const along = -baySpan * 0.5 + (sub + 0.5) * paneStep;
+          const pos: Vec3 = [f.x + n[0] * 0.28 + right[0] * along, f.y + n[1] * 0.28 + right[1] * along, zCenter];
+          let host = -1;
+          let hostD2 = Infinity;
+          for (const bid of f.facades) {
+            const p = pieces[bid];
+            const d2 = (p.pos[0] - pos[0]) ** 2 + (p.pos[1] - pos[1]) ** 2 + (p.pos[2] - pos[2]) ** 2;
+            if (d2 < hostD2) { hostD2 = d2; host = bid; }
+          }
+          if (host < 0) host = f.girder;
+          this.panes.push({
+            id: paneId,
+            pos,
+            normal: n,
+            right,
+            up: [0, 0, 1],
+            halfWidth: paneHalfWidth,
+            halfHeight: winHalfHeight,
+            storey: f.storey,
+            hostBodyId: host,
+            stress: 0,
+            impactU: 0,
+            impactV: 0,
+            sectorMask: GLASS_ALL_SECTORS,
+            stage: 'intact',
+          });
+          linkHost(host, paneId);
+          if (f.girder >= 0 && f.girder !== host) linkHost(f.girder, paneId);
+          paneId++;
+        }
+      }
+      this.version++;
+      return;
+    }
 
     for (let s = 0; s < storeys; s++) {
       const zCenter = s * H + winCenterOffset;
@@ -3228,7 +3272,84 @@ function planOuterStreetProps(
  * it. Buildings 0..9 are the core's, in the old order, then the ring's. Body 0 is the kinematic
  * proxy; `SweepGridV2` is filled for all of it.
  */
-export function generateDistrictV2(seed = 7): DistrictV2Data {
+/** How the city's buildings are shaped: the Downtown height maps (trimmed to fit) or the old plain boxes. */
+export interface DistrictV2Options {
+  massing: 'downtown' | 'box';
+  trims: MassingTrims;
+  pieces: MassedPieceOptions;
+}
+
+/** The trims and piece choices the city ships with (shapes-build.result.md has the measured steps). */
+export const DISTRICT_V2_TRIMS: MassingTrims = {
+  ...MASSING_UNTRIMMED,
+  outerMaxStoreys: 7,
+  uMaxBays: 5,
+  lMaxBays: 4,
+  podiumMaxBays: 5,
+  podiumMaxStoreys: 2,
+  outerLuMax: 4,
+};
+/** One piece trim: no beams on interior grid lines (flat-plate floors on columns); perimeter spandrels stay. */
+export const DISTRICT_V2_PIECES: MassedPieceOptions = { ...MASSED_PIECES_DEFAULT, interiorGirders: false, partitionEvery: 8 };
+export const DISTRICT_V2_OPTIONS: DistrictV2Options = { massing: 'downtown', trims: DISTRICT_V2_TRIMS, pieces: DISTRICT_V2_PIECES };
+
+/**
+ * The rectangle a lot's bay grid may cover: 2 m of walk from the kerb to the facades (which stand
+ * 0.5 m outside the grid), and 1 m each side of a split block's middle line.
+ */
+function lotRect(l: LotPlan): [number, number, number, number] {
+  const bx = l.i * DISTRICT_V2_PITCH;
+  const by = l.j * DISTRICT_V2_PITCH;
+  const inner = (DISTRICT_V2_PITCH - DISTRICT_V2_STREET) * 0.5 - 2.6;
+  if (l.split === 0) return l.x < bx ? [bx - inner, by - inner, bx - 1, by + inner] : [bx + 1, by - inner, bx + inner, by + inner];
+  if (l.split === 1) return l.y < by ? [bx - inner, by - inner, bx + inner, by - 1] : [bx - inner, by + 1, bx + inner, by + inner];
+  return [bx - inner, by - inner, bx + inner, by + inner];
+}
+
+/** The middle of a height-map building's tallest tier (where its lift core stands). */
+function massedCore(m: LotMassing, storeys: number): [number, number] {
+  let sx = 0, sy = 0, n = 0;
+  for (let x = 0; x < m.nx; x++) for (let y = 0; y < m.ny; y++) if (m.heights[x * m.ny + y] === storeys) { sx += x + 0.5; sy += y + 0.5; n++; }
+  return [m.center[0] + (sx / n - m.nx * 0.5) * BAY_SPACING, m.center[1] + (sy / n - m.ny * 0.5) * BAY_SPACING];
+}
+
+/** Where a height-map building's number goes: on the faces of its tallest tier. */
+function massedStencil(m: LotMassing, storeys: number): Building['stencil'] {
+  const B = BAY_SPACING;
+  const ox = m.center[0] - m.nx * B * 0.5;
+  const oy = m.center[1] - m.ny * B * 0.5;
+  const top: [number, number][] = [];
+  for (let x = 0; x < m.nx; x++) for (let y = 0; y < m.ny; y++) if (m.heights[x * m.ny + y] === storeys) top.push([x, y]);
+  const x0 = Math.min(...top.map((t) => t[0])), x1 = Math.max(...top.map((t) => t[0])) + 1;
+  const y0 = Math.min(...top.map((t) => t[1])), y1 = Math.max(...top.map((t) => t[1])) + 1;
+  // faces looking along x if the tier is deeper in y (the number reads along its long side)
+  const axis: 0 | 1 = y1 - y0 > x1 - x0 ? 0 : 1;
+  const has = (x: number, y: number) => top.some((t) => t[0] === x && t[1] === y);
+  // a bay row (or column) the tier holds on both of its outer faces, nearest its middle
+  const span = axis === 0 ? [y0, y1] : [x0, x1];
+  let pick = Math.floor((span[0] + span[1] - 1) / 2);
+  let best = Infinity;
+  for (let k = span[0]; k < span[1]; k++) {
+    const both = axis === 0 ? has(x0, k) && has(x1 - 1, k) : has(k, y0) && has(k, y1 - 1);
+    const d = Math.abs(k + 0.5 - (span[0] + span[1]) / 2) + (both ? 0 : 100);
+    if (d < best) { best = d; pick = k; }
+  }
+  const along = axis === 0 ? oy + (pick + 0.5) * B : ox + (pick + 0.5) * B;
+  const lo = axis === 0 ? ox + x0 * B : oy + y0 * B;
+  const hi = axis === 0 ? ox + x1 * B : oy + y1 * B;
+  const sTop = Math.max(1, storeys - 2);
+  return {
+    axis,
+    a0: along - 3,
+    a1: along + 3,
+    z0: sTop * DISTRICT_V2_STOREY_HEIGHT,
+    z1: (sTop + 1) * DISTRICT_V2_STOREY_HEIGHT,
+    mid: (lo + hi) / 2,
+    planes: [lo - 0.45, hi + 0.45],
+  };
+}
+
+export function generateDistrictV2(seed = 7, options: DistrictV2Options = DISTRICT_V2_OPTIONS): DistrictV2Data {
   const rng = createRng(seed);
   const outerRng = createRng(hash2(seed, 5501));
   const PITCH = DISTRICT_V2_PITCH;
@@ -3407,6 +3528,15 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
   for (let k = numbers.length; k < lots.length; k++) numbers.push(String(40 + k - 37));
   const parkingLots: [number, number][] = [parkingLotCenter, ...outerPlan.parking];
 
+  // 8. The Downtown height maps, on each lot's own bay grid (src/destruction/massing.ts).
+  const massings: (LotMassing | null)[] =
+    options.massing === 'downtown'
+      ? planDowntownMassing(
+          lots.map((l, id): MassingLot => ({ id, core: id < coreLotCount, split: l.split, center: [l.x, l.y], rect: lotRect(l), storeys: l.storeys, bays: [l.bays[0], l.bays[1]] })),
+          options.trims,
+        )
+      : lots.map(() => null);
+
   // -------------------------------------------------------------------------
   // Assemble global BodySpawn[] and BondSpawn[] (Body 0 = Kinematic Proxy!)
   // -------------------------------------------------------------------------
@@ -3437,18 +3567,23 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
 
   for (let id = 0; id < lots.length; id++) {
     const l = lots[id];
+    const m = massings[id];
     const spec: DistrictBuildingV2Spec = {
       id,
       number: numbers[id],
       archetype: l.archetype,
-      center: [l.x, l.y],
-      storeys: l.storeys,
-      bays: [l.bays[0], l.bays[1]],
+      center: m ? [m.center[0], m.center[1]] : [l.x, l.y],
+      storeys: m ? Math.max(...m.heights) : l.storeys,
+      bays: m ? [m.nx, m.ny] : [l.bays[0], l.bays[1]],
       facadeTone: l.facadeTone,
       seed: hash2(seed, id + 1),
     };
+    if (m) {
+      spec.heights = [...m.heights];
+      spec.plant = m.plant.map(([x, y]) => [x, y] as [number, number]);
+    }
 
-    const data = buildDistrictBuildingV2(spec);
+    const data = m ? buildMassedBuildingV2(spec, options.pieces) : buildDistrictBuildingV2(spec);
     const sim = new HeroBuildingSim(data);
     const glass = new DistrictGlassSystem(data, spec.bays, spec.archetype, spec.facadeTone, hash2(seed, 1000 + id));
     const rebar = new RebarCageStore(data.pieces, hash2(seed, 2000 + id));
@@ -3560,6 +3695,7 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
           ? Facade.Punched
           : Facade.Ribbon;
 
+    const massedStencilRect = m ? massedStencil(m, spec.storeys) : null;
     const stencilAxis: 0 | 1 = spec.bays[1] > spec.bays[0] ? 0 : 1;
     const stencilCenter = stencilAxis === 0 ? spec.center[1] : spec.center[0];
     const sTop = Math.max(1, spec.storeys - 2);
@@ -3571,7 +3707,7 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
       y: spec.center[1],
       storeys: spec.storeys,
       bays: [spec.bays[0], spec.bays[1]],
-      core: [spec.center[0], spec.center[1]],
+      core: m ? massedCore(m, spec.storeys) : [spec.center[0], spec.center[1]],
       facade: facadeStyle,
       tone: spec.facadeTone,
       first: pieceFirst,
@@ -3584,7 +3720,7 @@ export function generateDistrictV2(seed = 7): DistrictV2Data {
       mass: data.totalMass,
       storeyMass,
       value: buildingValue,
-      stencil: {
+      stencil: massedStencilRect ?? {
         axis: stencilAxis,
         a0: stencilCenter - 3,
         a1: stencilCenter + 3,
