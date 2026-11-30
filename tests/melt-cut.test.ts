@@ -95,6 +95,15 @@ describe('melt-cut: the trench, the split, the sag and the parting (pure)', () =
     expect(t).toBeGreaterThan(0.8);
   });
 
+  it('keeps a held column cut across though the strikes jitter a few centimetres', () => {
+    const m = new MeltCutter();
+    for (let k = 0; k < 40; k++) {
+      const j = Math.sin(k * 1.7) * 0.06;
+      touch(m, COLUMN, [COLUMN.pos[0] + 0.25, COLUMN.pos[1] + j, COLUMN.pos[2] + Math.cos(k * 2.3) * 0.08], [1, 0, 0], k * 0.08);
+    }
+    expect(m.find(0, 7)!.axis).toBe(2);
+  });
+
   it('scorches but does not deepen when struck away from an established cut', () => {
     const m = new MeltCutter();
     holdOnColumn(m, COLUMN.pos[2], 1.5, () => false);

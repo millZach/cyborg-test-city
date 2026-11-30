@@ -128,8 +128,9 @@ export interface MeltCut {
   stage: CutStage;
   /** Share of the section melted through, 0 to 1. */
   progress: number;
-  /** Where on the member the beam last struck, and how far it has swept since the cut began (|dx|, |dy|, |dz|, member frame). */
+  /** The box (member frame) the beam's strikes on this cut have spanned since it began: its sweep, not its jitter. */
   last: Vec3 | null;
+  first: Vec3;
   sweep: Vec3;
   halves: CutHalf[];
   /** What holds the halves up (fracture-attachments.ts CutHold): who lets them go, and whether they still hold each other. */
@@ -262,7 +263,8 @@ export function meltRate(material: StructuralMaterialId): number {
 /**
  * The cut's frame for a beam striking the face whose outward normal (member frame) is `localNormal`:
  * the depth runs into that face; of the two axes across it, the plane is normal to the one along
- * which the beam has swept least (the groove follows the sweep), or with no sweep yet, to the longer
+ * which the beam has swept least (the groove follows the sweep: `sweep` is the span of its strikes,
+ * which must be MELT.sweepTurn and twice the other way), or with no sweep yet, to the longer
  * one (a column or girder is cut across, a panel the short way).
  */
 export function chooseFrame(half: Vec3, localNormal: Vec3, sweep?: Vec3): { axis: Axis; run: Axis; thru: Axis } {
@@ -271,7 +273,9 @@ export function chooseFrame(half: Vec3, localNormal: Vec3, sweep?: Vec3): { axis
   const a = ((thru + 1) % 3) as Axis;
   const b = ((thru + 2) % 3) as Axis;
   let axis: Axis;
-  if (sweep && sweep[a] + sweep[b] >= MELT.sweepTurn) axis = sweep[a] <= sweep[b] ? a : b;
+  const most = sweep ? Math.max(sweep[a], sweep[b]) : 0;
+  const least = sweep ? Math.min(sweep[a], sweep[b]) : 0;
+  if (sweep && most >= MELT.sweepTurn && most >= 2 * least) axis = sweep[a] <= sweep[b] ? a : b;
   else axis = half[a] >= half[b] ? a : b;
   return { axis, run: axis === a ? b : a, thru };
 }
@@ -354,17 +358,26 @@ export class MeltCutter {
       let deepest = 0;
       for (let i = 0; i < cut.depth.length; i++) deepest = Math.max(deepest, cut.depth[i]);
       const young = deepest < MELT.young * T;
-      if (cut.last) {
-        const m = sub(local, cut.last);
-        if (Math.hypot(m[0], m[1], m[2]) < 1.5) for (let a = 0; a < 3; a++) cut.sweep[a] += Math.abs(m[a]);
+      if (!cut.last) {
+        cut.first = local;
+        cut.last = local;
       }
-      cut.last = local;
+      const lo = cut.first;
+      const hi = cut.last;
+      for (let a = 0; a < 3; a++) {
+        lo[a] = Math.min(lo[a], local[a]);
+        hi[a] = Math.max(hi[a], local[a]);
+        cut.sweep[a] = hi[a] - lo[a];
+      }
       if (young) {
         const frame = chooseFrame(cut.half, localNormal, cut.sweep);
         if (frame.axis !== cut.axis || frame.thru !== cut.thru) {
           this.reframe(cut, frame, local[frame.axis]);
         } else if (Math.abs(local[cut.axis] - cut.c) > MELT.band) {
           this.reframe(cut, frame, local[cut.axis]);
+          cut.first = [local[0], local[1], local[2]];
+          cut.last = [local[0], local[1], local[2]];
+          cut.sweep = [0, 0, 0];
         }
       }
     }
@@ -612,7 +625,8 @@ export class MeltCutter {
       cellLen: MELT.cellLen,
       stage: 'trench',
       progress: 0,
-      last: local,
+      last: [local[0], local[1], local[2]],
+      first: [local[0], local[1], local[2]],
       sweep: [0, 0, 0],
       halves: [],
       hold: null,
