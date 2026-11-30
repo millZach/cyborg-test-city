@@ -93,6 +93,8 @@ export interface StencilRect {
   a1: number;
   z0: number;
   z1: number;
+  mid?: number;
+  planes?: [number, number];
 }
 
 export interface NumberedBuilding {
@@ -140,9 +142,10 @@ export function stencilFaces(b: NumberedBuilding): StencilFace[] {
     // axis 0: faces look along +-x and the number runs along y; axis 1: faces look along +-y.
     const normal: [number, number] = s.axis === 0 ? [sign, 0] : [0, sign];
     const right: [number, number] = [-normal[1], normal[0]];
-    const centre: [number, number, number] = s.axis === 0 ? [b.x, along, z] : [along, b.y, z];
+    const mid = s.mid ?? (s.axis === 0 ? b.x : b.y);
+    const centre: [number, number, number] = s.axis === 0 ? [mid, along, z] : [along, mid, z];
     const k = s.axis === 0 ? 0 : 1;
-    const plane = sign > 0 ? b.hi[k] - centre[k] : centre[k] - b.lo[k];
+    const plane = sign > 0 ? (s.planes ? s.planes[1] : b.hi[k]) - centre[k] : centre[k] - (s.planes ? s.planes[0] : b.lo[k]);
     return { normal, right, centre, plane, width: s.a1 - s.a0, height: s.z1 - s.z0, digits, tone: b.tone };
   });
 }

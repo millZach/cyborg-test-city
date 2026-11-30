@@ -432,6 +432,12 @@ export interface HeroPieceMeta {
   elementId: number;
   /** Embedded rebar cage metadata for reinforced concrete pieces (Milestone 3 ready). */
   hasRebar: boolean;
+  /**
+   * Which way a wall piece faces out of its building, in quarter turns (0 -Y, 1 +X, 2 +Y, 3 -X).
+   * Set by the height-map builder, where "away from the centre" is wrong on courtyard faces,
+   * re-entrant corners and setback tiers; unset on the box buildings.
+   */
+  face?: number;
 }
 
 export interface HeroBuildingData {
@@ -452,6 +458,26 @@ export interface HeroBuildingData {
   bodyToBonds: number[][];
   /** Total building mass (tonnes). */
   totalMass: number;
+  /** Structural nodes per level (node id = level * nodesPerFloor + ...). Unset means 16 (the 4 x 4 box grid). */
+  nodesPerFloor?: number;
+  /** Every exposed face bay of a height-map building, one per storey: where its glass goes. Unset on the box buildings. */
+  faces?: BuildingFaceBay[];
+  /** Storeys standing on each bay, h[x * ny + y], for a height-map building. */
+  bayHeights?: { nx: number; ny: number; h: number[] };
+}
+
+/** One 6 m bay of exposed wall on one storey of a height-map building. */
+export interface BuildingFaceBay {
+  storey: number;
+  /** World centre of the bay at the wall's grid line. */
+  x: number;
+  y: number;
+  /** Outward unit normal in the plane (one of the four axis directions). */
+  normal: [number, number];
+  /** Body ids (local) of the facade panels on this bay and storey. */
+  facades: number[];
+  /** Body id (local) of the edge girder, or -1. */
+  girder: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -748,9 +774,16 @@ export interface DistrictBuildingV2Spec {
   archetype: BuildingArchetype;
   center: [number, number];
   storeys: number;
-  bays: [number, number]; // e.g. [2,2], [2,3], [3,3]
+  bays: [number, number]; // e.g. [2,2], [2,3], [3,3]; up to [6,6] with a height map
   facadeTone: number; // 0..5 (0..2 concrete tones, 3..5 brick tones)
   seed: number;
+  /**
+   * A height map over the bay grid: storeys on each bay, heights[x * bays[1] + y] (0 = no bay).
+   * Unset means a plain box of `storeys` on every bay. `storeys` is the tallest bay.
+   */
+  heights?: number[];
+  /** Roof plant rooms, one on each listed bay [x, y] (on that bay's roof). */
+  plant?: [number, number][];
 }
 
 export interface V2WorldStats {
