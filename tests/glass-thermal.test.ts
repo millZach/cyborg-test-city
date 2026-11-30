@@ -167,14 +167,13 @@ describe('3-Stage Glass System (glass.ts)', () => {
 });
 
 describe('Material-Specific Thermal Eye Beam Controller (thermal-beam.ts)', () => {
-  it('gouges RC concrete via Voronoi fracture, exposes rebar, and leaves cooling ThermalScars', () => {
+  it('reports the concrete piece it strikes and leaves a hot spot that cools, breaking nothing itself', () => {
     const hero = buildHeroBuilding();
     const sim = new HeroBuildingSim(hero);
     const glass = new HeroGlassSystem(hero, 12);
     const rebar = new RebarCageStore(hero.pieces, 12);
     const beam = new ThermalBeamController(hero.bodies.length, 12);
 
-    // Aim straight through a south window bay at the South RC core wall (y = -3.0, hasRebar = true)
     const coreWall = hero.pieces.find(
       (p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5,
     )!;
@@ -182,49 +181,54 @@ describe('Material-Specific Thermal Eye Beam Controller (thermal-beam.ts)', () =
 
     // Shoot from corridor (y = -5.0, clear of y = -6.0 partition) straight into the RC core wall (y = -3.0)
     const origin: Vec3 = [coreWall.pos[0], -5.0, coreWall.pos[2]];
-    const dir: Vec3 = [0, 1, 0];
-
-    const res = beam.stepBeam({
-      origin,
-      dir,
-      dt: 0.05,
-      sim,
-      glass,
-      rebar,
-      hullCount: 12,
-    });
+    const res = beam.stepBeam({ origin, dir: [0, 1, 0], dt: 0.05, sim, glass, rebar, hullCount: 12 });
 
     expect(res.hitKind).toBe('concrete');
     expect(res.hitBodyId).toBe(coreWall.bodyId);
-    expect(res.fractured.length).toBe(1);
-    expect(res.fractured[0].originalBodyId).toBe(coreWall.bodyId);
-    expect(res.fractured[0].chunks.length).toBeGreaterThanOrEqual(6);
-    expect(res.fractured[0].exposedRebarCount).toBeGreaterThan(0);
-    expect(rebar.exposedCount).toBeGreaterThan(0);
-    expect(res.debris.some((d) => d.kind === DebrisKind.ConcreteChip)).toBe(true);
-    expect(res.debris.some((d) => d.kind === DebrisKind.Spark)).toBe(true);
+    expect(res.hitTarget).toBe(-1);
+    expect(res.hitPoint![1]).toBeCloseTo(coreWall.pos[1] - coreWall.halfExtents[1], 4);
+    expect(res.hitNormal).toEqual([0, -1, 0]);
+    // The cut is melt-cut.ts's: the controller itself breaks nothing.
+    expect(res.fractured).toEqual([]);
+    expect(res.damage).toBeNull();
+    expect(sim.standing[coreWall.bodyId]).toBe(1);
 
-    // Thermal scar created hot and cools to 0 over ~4.5 s
-    expect(beam.scars.length).toBeGreaterThanOrEqual(1);
-    const initialHeat = beam.scars[0].heat;
-    expect(initialHeat).toBeGreaterThan(0.95);
-
+    // The hot spot is created hot and cools to 0 over ~4.5 s
+    expect(beam.scars.length).toBe(1);
+    expect(beam.scars[0].heat).toBeGreaterThan(0.95);
     beam.cool(2.25);
-    expect(beam.scars.length).toBeGreaterThanOrEqual(1);
     expect(beam.scars[0].heat).toBeLessThan(0.6);
-
     beam.cool(3.0);
     expect(beam.scars.length).toBe(0);
   });
 
-  it('heats steel girders gradually (0 -> 1.0) and severs them after ~0.4 s with slag & sparks', () => {
+  it('strikes a split member through its extra target box', () => {
+    const hero = buildHeroBuilding();
+    const sim = new HeroBuildingSim(hero);
+    const glass = new HeroGlassSystem(hero, 12);
+    const rebar = new RebarCageStore(hero.pieces, 12);
+    const beam = new ThermalBeamController(hero.bodies.length, 12);
+    const coreWall = hero.pieces.find((p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5)!;
+    sim.markPieceFractured(coreWall.bodyId, false);
+    const origin: Vec3 = [coreWall.pos[0], -5.0, coreWall.pos[2]];
+    const missed = beam.stepBeam({ origin, dir: [0, 1, 0], dt: 0.05, sim, glass, rebar, hullCount: 12, maxDist: 2.5 });
+    expect(missed.hitBodyId).not.toBe(coreWall.bodyId);
+    const res = beam.stepBeam({
+      origin, dir: [0, 1, 0], dt: 0.05, sim, glass, rebar, hullCount: 12, maxDist: 2.5,
+      extraTargets: [{ key: coreWall.bodyId, pos: coreWall.pos, halfExtents: coreWall.halfExtents, quat: [0, 0, 0, 1], material: coreWall.material }],
+    });
+    expect(res.hitKind).toBe('concrete');
+    expect(res.hitBodyId).toBe(-1);
+    expect(res.hitTarget).toBe(coreWall.bodyId);
+  });
+
+  it('heats steel girders gradually (0 -> 1.0) so they glow, and no longer severs them', () => {
     const hero = buildHeroBuilding();
     const sim = new HeroBuildingSim(hero);
     const glass = new HeroGlassSystem(hero, 19);
     const rebar = new RebarCageStore(hero.pieces, 19);
     const beam = new ThermalBeamController(hero.bodies.length, 19);
 
-    // Pick the center-bay standing South perimeter steel girder on storey 5 (x = 0, y = -9.0)
     const girder = hero.pieces.find(
       (p) =>
         p.kind === 'steel-girder' &&
@@ -234,58 +238,32 @@ describe('Material-Specific Thermal Eye Beam Controller (thermal-beam.ts)', () =
     )!;
     expect(girder).toBeDefined();
 
-    // Aim from inside the building (y = -7.5, clear of y = -6.0 partition) outward (-Y) directly at the steel girder
     const origin: Vec3 = [girder.pos[0], -7.5, girder.pos[2]];
     const dir: Vec3 = [0, -1, 0];
-
-    // Step 1..4 (0.20 s total): should heat up (~0.5) without severing yet
-    let elapsed = 0;
-    let sawSlag = false;
-    let sawSparks = false;
     for (let step = 0; step < 4; step++) {
       const r = beam.stepBeam({ origin, dir, dt: 0.05, sim, glass, rebar, hullCount: 12 });
-      elapsed += 0.05;
       expect(r.hitKind).toBe('steel');
       expect(r.hitBodyId).toBe(girder.bodyId);
-      expect(r.steelSevered).toBe(false);
       expect(r.heatUpdates.some((u) => u.index === girder.bodyId && u.heat > 0)).toBe(true);
-      if (r.debris.some((d) => d.kind === DebrisKind.MoltenSlag && (d.heat ?? 0) >= 0.9)) sawSlag = true;
-      if (r.debris.some((d) => d.kind === DebrisKind.Spark)) sawSparks = true;
     }
     expect(beam.heat[girder.bodyId]).toBeGreaterThan(0.4);
     expect(beam.heat[girder.bodyId]).toBeLessThan(0.95);
-    expect(sim.standing[girder.bodyId]).toBe(1);
-    expect(sawSlag).toBe(true);
-    expect(sawSparks).toBe(true);
 
-    // Continue until ~0.40-0.45 s: steel girder reaches 1.0 and severs!
-    let severedAt = -1;
-    let severDamage = null;
-    for (let step = 0; step < 6; step++) {
+    for (let step = 0; step < 10; step++) {
       const r = beam.stepBeam({ origin, dir, dt: 0.05, sim, glass, rebar, hullCount: 12 });
-      elapsed += 0.05;
-      if (r.steelSevered) {
-        severedAt = elapsed;
-        severDamage = r.damage;
-        break;
-      }
+      expect(r.steelSevered).toBe(false);
+      expect(r.damage).toBeNull();
     }
-
-    expect(severedAt).toBeGreaterThanOrEqual(0.35);
-    expect(severedAt).toBeLessThanOrEqual(0.5);
-    expect(sim.standing[girder.bodyId]).toBe(0);
-    expect(severDamage).not.toBeNull();
-    expect(severDamage!.brokenBondIds.length).toBeGreaterThan(0);
-    expect(sim.auditStandingSupport().floatingStandingPieces).toBe(0);
+    expect(beam.heat[girder.bodyId]).toBe(1);
+    expect(sim.standing[girder.bodyId]).toBe(1);
 
     // Cooling reduces steel heat smoothly back toward 0
-    const hotBefore = beam.heat[girder.bodyId];
     const coolUpdates = beam.cool(1.0);
     expect(coolUpdates.some((u) => u.index === girder.bodyId)).toBe(true);
-    expect(beam.heat[girder.bodyId]).toBeLessThan(hotBefore);
+    expect(beam.heat[girder.bodyId]).toBeLessThan(1);
   });
 
-  it('shatters glass immediately and cuts through front-face sweep (concrete, rebar, steel, glass)', () => {
+  it('breaks the glass it crosses on a front-face sweep, releases nothing, and scars the ground', () => {
     const hero = buildHeroBuilding();
     const sim = new HeroBuildingSim(hero);
     const glass = new HeroGlassSystem(hero, 55);
@@ -293,64 +271,31 @@ describe('Material-Specific Thermal Eye Beam Controller (thermal-beam.ts)', () =
     const hf = new DeformableHeightfield();
     const beam = new ThermalBeamController(hero.bodies.length, 55);
 
-    // Simulate the exact Suite 2 front-face diagonal sweep across storeys 4-6 over 2.8 s
     const vantage: Vec3 = [0, -34, 21];
     const from: Vec3 = [-9.5, -9.2, 16.5];
     const to: Vec3 = [9.5, -9.2, 23.0];
     const totalSteps = 140;
     const dt = 2.8 / totalSteps;
-
-    let fracturedCount = 0;
-    let chunkCount = 0;
-    let steelSeveredCount = 0;
-    let debrisCount = 0;
+    let solidHits = 0;
 
     for (let i = 0; i < totalSteps; i++) {
       const t = i / (totalSteps - 1);
-      const tx = from[0] + (to[0] - from[0]) * t;
-      const ty = from[1] + (to[1] - from[1]) * t;
-      const tz = from[2] + (to[2] - from[2]) * t;
-      const dir: Vec3 = [tx - vantage[0], ty - vantage[1], tz - vantage[2]];
-
-      const res = beam.stepBeam({
-        origin: vantage,
-        dir,
-        dt,
-        sim,
-        glass,
-        rebar,
-        heightfield: hf,
-        hullCount: 12,
-      });
-
-      fracturedCount += res.fractured.length;
-      for (const f of res.fractured) chunkCount += f.chunks.length;
-      if (res.steelSevered) steelSeveredCount++;
-      debrisCount += res.debris.length;
+      const dir: Vec3 = [
+        from[0] + (to[0] - from[0]) * t - vantage[0],
+        from[1] + (to[1] - from[1]) * t - vantage[1],
+        from[2] + (to[2] - from[2]) * t - vantage[2],
+      ];
+      const res = beam.stepBeam({ origin: vantage, dir, dt, sim, glass, rebar, heightfield: hf, hullCount: 12 });
+      if (res.hitKind === 'concrete' || res.hitKind === 'steel') solidHits++;
     }
 
     const gCounts = glass.getCounts();
-    const glassAffected = gCounts.cracked + gCounts.partial + gCounts.broken;
-
-    expect(fracturedCount).toBeGreaterThanOrEqual(4);
-    expect(chunkCount).toBeGreaterThanOrEqual(24);
-    expect(rebar.exposedCount).toBeGreaterThan(0);
-    expect(steelSeveredCount).toBeGreaterThanOrEqual(1);
-    expect(glassAffected).toBeGreaterThanOrEqual(10);
-    expect(debrisCount).toBeGreaterThanOrEqual(300);
-    expect(sim.auditStandingSupport().floatingStandingPieces).toBe(0);
+    expect(gCounts.cracked + gCounts.partial + gCounts.broken).toBeGreaterThanOrEqual(10);
+    expect(solidHits).toBeGreaterThan(0);
+    expect(sim.standingCount).toBe(hero.pieces.length);
 
     // Ground hit test: firing straight down hits heightfield and leaves a scar
-    const gRes = beam.stepBeam({
-      origin: [20, 20, 10],
-      dir: [0, 0, -1],
-      dt: 0.05,
-      sim,
-      glass,
-      rebar,
-      heightfield: hf,
-      hullCount: 12,
-    });
+    const gRes = beam.stepBeam({ origin: [20, 20, 10], dir: [0, 0, -1], dt: 0.05, sim, glass, rebar, heightfield: hf, hullCount: 12 });
     expect(gRes.hitKind).toBe('ground');
     expect(gRes.hitPoint![2]).toBeCloseTo(0, 2);
     expect(gRes.debris.some((d) => d.kind === DebrisKind.AsphaltGravel)).toBe(true);

@@ -29,6 +29,7 @@ import { FractureAttachments } from '../destruction/fracture-attachments.ts';
 import { buildStandingSlabLedges } from '../destruction/standing-slabs.ts';
 import type { HeroDamageResult } from '../destruction/hero-building.ts';
 import { ThermalBeamController } from '../destruction/thermal-beam.ts';
+import { MELT, MeltCutter, type MeltCut } from '../destruction/melt-cut.ts';
 import { GpuAvbdSolver } from '../physics/gpu/avbd-solver.ts';
 import { GpuDebrisSim } from '../physics/gpu/debris-sim.ts';
 import { FLUID_GRID_WORKGROUP, GpuFluidSim } from '../physics/gpu/fluid-sim.ts';
@@ -96,6 +97,8 @@ export function fluidDomainOf(extent: number): { nx: number; ny: number; minX: n
 }
 const FIXED_DT = 1 / 60;
 const BEAM_STEP_DT = 0.08; // Matches LASER.every in src/flight/controller.ts
+/** Slots kept free when a beam cut asks for its two bodies (as applyBuildingDamage keeps for fracture). */
+const MELT_HEADROOM = 256;
 const SOUND_SPEED = 340;
 
 type GlassCause = WorldEvents['glassBroken']['cause'];
@@ -656,6 +659,8 @@ export class WorldV2 implements World {
 
   private readonly thermalBeams: ThermalBeamController[];
   private readonly fractureAttachments = new FractureAttachments();
+  /** The beams' cuts: trenches, split members sagging, parted halves. */
+  private readonly melt = new MeltCutter();
   private readonly groundScars: ThermalScar[] = [];
   private readonly allGlassPanes: GlassPaneState[] = [];
   private readonly destroyedBodies: Uint8Array;
@@ -1510,6 +1515,7 @@ export class WorldV2 implements World {
       this.v2Renderer.syncRebar(this.exposedRebarCache, this.rebarVersion);
     }
     this.v2Renderer.syncScars(this.collectActiveScars());
+    this.v2Renderer.syncMelt(this.melt.marks(), this.melt.version, this.simTime);
     this.v2Renderer.syncExplosionLights(this.blastManager.getActiveLights());
   }
 
@@ -2174,7 +2180,7 @@ export class WorldV2 implements World {
       totalPieces++;
     }
 
-    // 2. Check buildings intersecting the beam segment near `at`
+    // 2. The building the beam strikes: what it touches melts (destruction/melt-cut.ts)
     const segEnd: Vec3 = [
       origin[0] + unitDir[0] * maxDist,
       origin[1] + unitDir[1] * maxDist,
@@ -2188,6 +2194,7 @@ export class WorldV2 implements World {
       }
 
       const tb = this.thermalBeams[b];
+      const splitCuts = this.melt.splitTargets(b);
       const res = tb.stepBeam({
         origin,
         dir: unitDir,
@@ -2197,9 +2204,10 @@ export class WorldV2 implements World {
         glass: entry.glass,
         rebar: entry.rebar,
         hullCount: this.hulls.genericCount,
+        extraTargets: splitCuts.map((c) => ({ key: c.local, pos: c.pos, halfExtents: c.half, quat: c.quat, material: c.material })),
       });
 
-      if (res.hitKind === 'none' && res.fractured.length === 0 && !res.damage && res.heatUpdates.length === 0) {
+      if (res.hitKind === 'none' && res.heatUpdates.length === 0 && res.debris.length === 0) {
         continue;
       }
 
@@ -2214,58 +2222,13 @@ export class WorldV2 implements World {
         );
       }
 
-      // Apply Voronoi concrete gouging + exposed rebar
-      if (res.fractured.length > 0) {
-        const parkedGlobal: number[] = [];
-        for (let i = 0; i < res.fractured.length; i++) {
-          let fr = res.fractured[i];
-          const globalId = entry.bodyOffset + fr.originalBodyId;
-          const kit = this.kitShapesFor(globalId);
-          if (kit) {
-            // A kit-drawn piece gouged by the beams breaks along its authored layout (the beam
-            // controller already emitted the chips and exposed the rebar).
-            const k = fractureKitPiece(entry.data.pieces[fr.originalBodyId], kit.shapes, kit.nominal, {
-              impactCenter: res.hitPoint ?? at,
-              impactDir: unitDir,
-              impactRadius: 1.35,
-              strength: 14,
-              mode: 'beam',
-              seed: (++this.rngSeq * 6007 + globalId) >>> 0,
-            });
-            fr = { ...fr, chunks: k.chunks, clingingLocalIndices: k.clingingLocalIndices, clingingCount: k.clingingCount };
-          }
-          parkedGlobal.push(globalId);
-          this.fracturedPiecesCount++;
-          if (this.markBodyDestroyed(globalId, res.hitPoint ?? at)) {
-            totalPieces++;
-          }
-          const firstId = this.solver.bodyCount;
-          const added = this.spawnVoronoiChunks(fr.chunks, fr.chunks.map(() => globalId));
-          this.fractureAttachments.track(entry.sim, fr, firstId, added);
-          if (fr.exposedRebarCount > 0) {
-            this.rebarDirty = true;
-          }
+      if ((res.hitKind === 'concrete' || res.hitKind === 'steel') && res.hitPoint && res.hitNormal) {
+        const local = res.hitBodyId >= 0 ? res.hitBodyId : res.hitTarget;
+        if (local >= 0) {
+          const melted = this.meltAt(entry, local, res.hitPoint, res.hitNormal, unitDir);
+          totalPieces += melted.pieces;
+          totalGlass += melted.glass;
         }
-        if (parkedGlobal.length > 0) {
-          this.solver.parkBodies(parkedGlobal);
-        }
-        this.buildingDynamicActive[b] = 1;
-        this.occludersDirty = true;
-      }
-
-      // Apply structural damage (molten severed steel girders/columns or gouged core walls)
-      if (res.damage) {
-        const applied = this.applyBuildingDamage(entry, res.damage, res.hitPoint ?? at, {
-          impactRadius: 1.5,
-          strength: 12,
-          cause: 'beam',
-          mode: 'impact',
-          maxFracture: 0, // already fractured by ThermalBeamController
-        });
-        totalPieces += applied.piecesCount;
-        totalGlass += applied.glassCount;
-      } else if (res.fractured.length > 0) {
-        this.releaseUnsupportedChunks(entry);
       }
 
       if (res.debris.length > 0) {
@@ -2301,6 +2264,105 @@ export class WorldV2 implements World {
       glass: totalGlass,
       buildings: Array.from(touchedBuildings),
     };
+  }
+
+  /**
+   * The beam melts piece `local` of `entry` where it struck (destruction/melt-cut.ts): its trench
+   * deepens; most of the way through, it becomes two standing bodies that sag; melted through, they
+   * part and the building answers. Returns the pieces destroyed and the glass broken.
+   */
+  private meltAt(entry: BuildingV2Entry, local: number, hit: Vec3, normal: Vec3, dir: Vec3): { pieces: number; glass: number } {
+    const piece = entry.data.pieces[local];
+    const body = entry.bodyOffset + local;
+    const q = entry.data.bodies[local].quat ?? [0, 0, 0, 1];
+    const t = this.melt.touch({
+      building: entry.id, local, body, pos: piece.pos, quat: q, half: piece.halfExtents, material: piece.material,
+      hit, normal, dir, dt: BEAM_STEP_DT, now: this.simTime,
+    });
+    if (t.debris.length > 0) this.emitDebris(t.debris);
+    const cut = t.cut;
+    if (cut.stage === 'trench' && cut.progress >= MELT.split && entry.sim.standing[local] === 1) {
+      // Two bodies for the halves, gated on free slots as fracture is. With no room the member stays
+      // whole: its trench still deepens and, melted through, it drops whole out of the frame.
+      if (this.solver.bodyCount + 2 <= this.solver.maxBodies - MELT_HEADROOM) this.splitMember(entry, cut);
+      else if (cut.progress >= 1) return this.partWhole(entry, cut, hit, dir);
+    }
+    if (cut.stage === 'split') {
+      if (this.melt.syncReleased(cut)) {
+        // Both halves came away with the building before it melted through: nothing left to part.
+        cut.stage = 'parted';
+        this.melt.version++;
+        return { pieces: 0, glass: 0 };
+      }
+      const poses = this.melt.sagPoses(cut);
+      if (poses.length > 0) this.solver.setStaticPoses(poses);
+      if (cut.progress >= 1) return this.partMember(entry, cut, hit, dir);
+    }
+    return { pieces: 0, glass: 0 };
+  }
+
+  /** Replace the member by its two halves, standing (Static) where it stood, held as it was. */
+  private splitMember(entry: BuildingV2Entry, cut: MeltCut): void {
+    const local = cut.local;
+    const piece = entry.data.pieces[local];
+    const heat = this.thermalBeams[entry.id].heat[local] ?? 0;
+    const spawns = this.melt.halfSpawns(cut, piece.flags, piece.dynamicMass, piece.material === StructuralMaterialId.Steel ? heat : 0);
+    const bonds = entry.sim.markPieceFractured(local, false);
+    if (bonds.length > 0) this.solver.breakBonds(bonds.map((id) => entry.bondOffset + id));
+    this.solver.parkBodies([cut.body]);
+    const first = this.solver.bodyCount;
+    this.solver.addBodies(spawns);
+    this.v2Renderer.setBodyCount(this.solver.bodyCount);
+    const hold = this.fractureAttachments.trackCut(entry.sim, local, [
+      { index: first, body: spawns[0] },
+      { index: first + 1, body: spawns[1] },
+    ]);
+    this.melt.bindHalves(cut, [first, first + 1], spawns, hold, heat);
+    this.v2Renderer.addCutHalves(cut.halves.map((h) => ({
+      body: h.body, parent: cut.body, axis: cut.axis, offset: h.center[cut.axis], parentHalf: cut.half,
+    })));
+    this.occludersDirty = true;
+  }
+
+  /** Melted through: the halves part, the member leaves the frame and what it held answers. */
+  private partMember(entry: BuildingV2Entry, cut: MeltCut, hit: Vec3, dir: Vec3): { pieces: number; glass: number } {
+    const shrink = this.melt.part(cut, this.simTime);
+    if (shrink.length > 0) {
+      this.solver.scaleBodyHalfExtents(shrink.map((s) => ({ index: s.index, halfExtents: s.halfExtents })));
+      this.solver.setStaticPoses(shrink);
+      this.v2Renderer.updateCutHalves(cut.halves.map((h) => ({ body: h.body, offset: h.center[cut.axis] })));
+    }
+    this.emitDebris(this.melt.partingDebris(cut));
+    return this.answerCut(entry, cut.local, hit, dir, { split: true });
+  }
+
+  /** Melted through with no room for two bodies: the member drops whole, unpushed. */
+  private partWhole(entry: BuildingV2Entry, cut: MeltCut, hit: Vec3, dir: Vec3): { pieces: number; glass: number } {
+    cut.stage = 'parted';
+    cut.partedAt = this.simTime;
+    this.melt.version++;
+    this.emitDebris(this.melt.partingDebris(cut));
+    return this.answerCut(entry, cut.local, hit, dir, { drop: true });
+  }
+
+  /** The cut member leaves the frame: the building answers by its rules, the glass it held breaks. */
+  private answerCut(entry: BuildingV2Entry, local: number, hit: Vec3, dir: Vec3, opts: { split?: boolean; drop?: boolean }): { pieces: number; glass: number } {
+    const damage = entry.sim.severPiece(local, hit, dir, opts);
+    const applied = this.applyBuildingDamage(entry, damage, hit, {
+      impactRadius: 1.5,
+      strength: 0,
+      cause: 'beam',
+      mode: 'impact',
+      maxFracture: 0,
+    });
+    let pieces = applied.piecesCount;
+    if (opts.split) {
+      if (this.markBodyDestroyed(entry.bodyOffset + local, hit)) pieces++;
+      const glassDebris = entry.glass.applyHostDestroyed([local], dir);
+      if (glassDebris.length > 0) this.emitDebris(glassDebris);
+    }
+    this.buildingDynamicActive[entry.id] = 1;
+    return { pieces, glass: applied.glassCount + this.syncBuildingBrokenGlass(entry, 'beam') };
   }
 
   wash(at: Vec3, strength: number): void {
@@ -2808,6 +2870,8 @@ export class WorldV2 implements World {
       }
     }
     this.heatedThisStep.clear();
+    const halfHeat = this.melt.coolHalves(dt);
+    if (halfHeat.length > 0) this.solver.setBodyHeat(halfHeat);
 
     // 3. Advance occluded expanding blast shockwaves & dynamic explosion lights
     for (let i = this.activeCarWaves.length - 1; i >= 0; i--) {
@@ -2966,6 +3030,8 @@ export class WorldV2 implements World {
     this.heatedThisStep.clear();
     this.rngSeq = 1;
     this.fractureAttachments.clear();
+    this.melt.reset();
+    this.v2Renderer.clearCutHalves();
     this.exposedRebarCache = [];
     this.heightfield.reset();
     for (let b = 0; b < this.districtV2.buildings.length; b++) {
