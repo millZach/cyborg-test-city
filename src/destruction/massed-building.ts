@@ -33,6 +33,8 @@ export const MASSED_STOREY = 3.6;
 export const MASSED_MAX_BAYS = 6;
 export const MASSED_MAX_STOREYS = 20;
 const BRICK_TONE_START = 3;
+/** A facade panel end at a re-entrant corner stops this much further in (m): building-kit.ts HEIGHTMAP_CORNER_SETBACK. */
+const CORNER_SETBACK = 0.25 + (3.0 - 2.75 - 0.045);
 
 /** Piece-level choices: the trims that come after the massing trims (shapes-build.md). */
 export interface MassedPieceOptions {
@@ -486,8 +488,9 @@ export function buildMassedBuildingV2(spec: DistrictBuildingV2Spec, opts: Massed
     const facadeOff = 0.34;
     const placeFacade = (axis: 'X' | 'Y', i: number, j: number, outSign: -1 | 1, shortenLo: boolean, shortenHi: boolean): void => {
       // axis X: the edge runs along x from node (i, j) to (i + 1, j); Y: along y from (i, j) to (i, j + 1)
-      const lo = (axis === 'X' ? gx[i] : gy[j]) + 0.25 + (shortenLo ? 0.25 : 0);
-      const hi = (axis === 'X' ? gx[i + 1] : gy[j + 1]) - 0.25 - (shortenHi ? 0.25 : 0);
+      // (an end at a re-entrant corner stops short, so drawn with the kit's reveal it meets the corner pilaster)
+      const lo = (axis === 'X' ? gx[i] : gy[j]) + 0.25 + (shortenLo ? CORNER_SETBACK : 0);
+      const hi = (axis === 'X' ? gx[i + 1] : gy[j + 1]) - 0.25 - (shortenHi ? CORNER_SETBACK : 0);
       const mid = (lo + hi) * 0.5;
       const half = (hi - lo) * 0.5;
       const line = (axis === 'X' ? gy[j] : gx[i]) + outSign * facadeOff;

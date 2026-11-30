@@ -3293,11 +3293,14 @@ export const DISTRICT_V2_TRIMS: MassingTrims = {
 export const DISTRICT_V2_PIECES: MassedPieceOptions = { ...MASSED_PIECES_DEFAULT, interiorGirders: false, partitionEvery: 8 };
 export const DISTRICT_V2_OPTIONS: DistrictV2Options = { massing: 'downtown', trims: DISTRICT_V2_TRIMS, pieces: DISTRICT_V2_PIECES };
 
-/** The usable rectangle of a lot (2 m of pavement to the kerb, 1 m each side of a split block's middle line). */
+/**
+ * The rectangle a lot's bay grid may cover: 2 m of walk from the kerb to the facades (which stand
+ * 0.5 m outside the grid), and 1 m each side of a split block's middle line.
+ */
 function lotRect(l: LotPlan): [number, number, number, number] {
   const bx = l.i * DISTRICT_V2_PITCH;
   const by = l.j * DISTRICT_V2_PITCH;
-  const inner = (DISTRICT_V2_PITCH - DISTRICT_V2_STREET) * 0.5 - 2;
+  const inner = (DISTRICT_V2_PITCH - DISTRICT_V2_STREET) * 0.5 - 2.6;
   if (l.split === 0) return l.x < bx ? [bx - inner, by - inner, bx - 1, by + inner] : [bx + 1, by - inner, bx + inner, by + inner];
   if (l.split === 1) return l.y < by ? [bx - inner, by - inner, bx + inner, by - 1] : [bx - inner, by + 1, bx + inner, by + inner];
   return [bx - inner, by - inner, bx + inner, by + inner];

@@ -6,10 +6,12 @@ import {
   DISTRICT_V2_HEIGHTFIELD_RES,
   DISTRICT_V2_MAX_BODIES,
   DISTRICT_V2_MAX_BONDS,
+  DISTRICT_V2_OPTIONS,
   KINEMATIC_PROXY_BODY_ID,
   SweepGridV2,
   generateDistrictV2,
 } from '../src/destruction/district-v2.ts';
+import { heightMapProblems } from '../src/destruction/massed-building.ts';
 import { HeroGlassSystem } from '../src/destruction/glass.ts';
 import { DeformableHeightfield } from '../src/physics/heightfield.ts';
 import {
@@ -54,8 +56,10 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
     }
   });
 
-  it('keeps the 3x3 core exactly as the original district had it for seed 7', () => {
+  it('keeps the 3x3 core exactly as the original district had it for seed 7 (as boxes)', () => {
     // Measured from the 3x3 generator at e0e797f: number, centre, storeys, bays, bodies.
+    // The lots are unchanged: built as boxes they are today's buildings, piece for piece.
+    const dist = generateDistrictV2(7, { ...DISTRICT_V2_OPTIONS, massing: 'box' });
     const core: [string, number, number, number, [number, number], number][] = [
       ['16', -58, -58, 15, [3, 3], 1379],
       ['29', -10.5, -58, 8, [2, 3], 509],
@@ -91,6 +95,38 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
     expect(start.x).toBe(-29);
     expect(start.y).toBe(120);
     expect(start.yaw).toBeCloseTo(-Math.PI / 2, 9);
+  });
+
+  it('builds the Downtown shapes on the same lots, numbers and heights, inside the body headroom of today', () => {
+    const boxes = generateDistrictV2(7, { ...DISTRICT_V2_OPTIONS, massing: 'box' });
+    // standing bodies plus rubble headroom: at least today's headroom is left free
+    expect(DISTRICT_V2_MAX_BODIES - dist.bodies.length).toBeGreaterThanOrEqual(DISTRICT_V2_MAX_BODIES - boxes.bodies.length);
+    let podium = 0, setback = 0, lu = 0, plant = 0;
+    dist.buildings.forEach((b, k) => {
+      const box = boxes.buildings[k];
+      expect(b.spec.number).toBe(box.spec.number);
+      const h = b.spec.heights!;
+      expect(h).toBeDefined();
+      expect(heightMapProblems(b.spec.bays[0], b.spec.bays[1], h)).toEqual([]);
+      expect(b.spec.storeys).toBe(Math.max(...h));
+      if (k < dist.coreBuildingCount) expect(b.spec.storeys).toBe(box.spec.storeys);
+      else if (h.includes(0)) expect(b.spec.storeys).toBe(Math.min(box.spec.storeys, DISTRICT_V2_OPTIONS.trims.outerMaxStoreys));
+      else expect(b.spec.storeys).toBe(box.spec.storeys); // an outer full block kept as today's box
+      // every building stands as built: nothing overloaded, nothing loose, nothing floating
+      expect(b.sim.standingStable).toBe(true);
+      const levels = new Set(h.filter((v) => v > 0)).size;
+      if (h.includes(0)) lu++;
+      else if (levels >= 2 && k < dist.coreBuildingCount) podium++;
+      if (levels >= 3) setback++;
+      if (b.spec.plant?.length) plant++;
+      // a storey only stands on a bay with storeys under it: a height map has no overhangs by construction
+      // (nothing above 20 storeys, plant included: none on a 20-storey roof)
+      if (b.spec.storeys >= 20) expect(b.spec.plant ?? []).toEqual([]);
+    });
+    expect(podium).toBe(10);
+    expect(setback).toBe(4);
+    expect(lu).toBeGreaterThanOrEqual(12);
+    expect(plant).toBeGreaterThanOrEqual(15);
   });
 
   it('grows to a 5x5 city of breakable mid-rises (6-20 storeys) within GPU budgets', () => {
@@ -140,9 +176,10 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
     expect(dist.bodies.length).toBeGreaterThanOrEqual(20000);
     expect(dist.bodies.length).toBeLessThan(25000);
     expect(DISTRICT_V2_MAX_BODIES - dist.bodies.length).toBeGreaterThan(16000);
+    // (bonds are only made at start-up and reset, so their headroom is not spent by a collapse)
     expect(dist.bonds.length).toBeGreaterThan(38000);
-    expect(dist.bonds.length).toBeLessThan(46000);
-    expect(DISTRICT_V2_MAX_BONDS - dist.bonds.length).toBeGreaterThan(18000);
+    expect(dist.bonds.length).toBeLessThan(52000);
+    expect(DISTRICT_V2_MAX_BONDS - dist.bonds.length).toBeGreaterThan(12000);
     expect(dist.totalGlassPanes).toBeGreaterThanOrEqual(5500);
     expect(dist.totalGlassPanes).toBeLessThan(7000);
 

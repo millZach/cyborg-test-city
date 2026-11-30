@@ -89,7 +89,7 @@ export interface KitFragmentBuilding {
   bodyOffset: number;
   bodyCount: number;
   spec: { id: number; archetype: string; storeys: number; facadeTone: number };
-  data: { center: readonly [number, number]; storeys: number; pieces: readonly HeroPieceMeta[] };
+  data: { center: readonly [number, number]; storeys: number; pieces: readonly HeroPieceMeta[]; bayHeights?: { nx: number; ny: number; h: readonly number[] } };
 }
 
 /** district-v2.ts BRICK_TONE_START, as kit-meshes.ts reads it: punched windows from tone 3 up. */
@@ -117,6 +117,7 @@ export function assignKitFragments(buildings: readonly KitFragmentBuilding[], se
       storeys: b.data.storeys,
       glassTower: towers.has(b.spec.id),
       punched: b.spec.archetype === 'rc-concrete' && b.spec.facadeTone >= PUNCHED_TONE_START,
+      bays: b.data.bayHeights,
     };
     for (let local = 0; local < b.bodyCount && local < b.data.pieces.length; local++) {
       const body = b.bodyOffset + local;

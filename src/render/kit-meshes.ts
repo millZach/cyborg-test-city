@@ -76,7 +76,8 @@ export interface KitBuildingSource {
   data: {
     center: readonly [number, number];
     storeys: number;
-    pieces: readonly { kind: HeroElementKind; storey: number; halfExtents: Vec3; pos: Vec3 }[];
+    pieces: readonly { kind: HeroElementKind; storey: number; halfExtents: Vec3; pos: Vec3; face?: number }[];
+    bayHeights?: { nx: number; ny: number; h: readonly number[] };
   };
 }
 
@@ -167,6 +168,7 @@ export class KitMeshes {
         storeys: entry.data.storeys,
         glassTower,
         punched: entry.spec.archetype === 'rc-concrete' && entry.spec.facadeTone >= PUNCHED_TONE_START,
+        bays: entry.data.bayHeights,
       };
       for (let local = 0; local < entry.bodyCount && local < entry.data.pieces.length; local++) {
         const body = entry.bodyOffset + local;
