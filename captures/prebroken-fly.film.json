@@ -1,0 +1,172 @@
+{
+  "when": "2026-11-30T07:20:28.343Z",
+  "seconds": 24,
+  "fps": 30,
+  "adapter": {
+    "vendor": "nvidia",
+    "architecture": "blackwell",
+    "description": "",
+    "fallback": false,
+    "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "query": "lock=0&sens=0.0066&hand=marked",
+  "lookAsSent": true,
+  "end": {
+    "time": 24,
+    "pos": [
+      57.32,
+      53.6,
+      34.91
+    ],
+    "vel": [
+      0,
+      0,
+      0
+    ],
+    "speed": 0,
+    "mode": "flying",
+    "landing": "none",
+    "brace": false,
+    "facing": -4.59,
+    "jumpCharge": -1,
+    "beams": [],
+    "boost": {
+      "phase": "ready",
+      "charge": 1
+    },
+    "look": {
+      "yaw": -4.587,
+      "pitch": -0.3098
+    },
+    "camera": {
+      "eye": [
+        57.89,
+        49.11,
+        37.83
+      ],
+      "distance": 5.39,
+      "fov": 56
+    },
+    "locked": false,
+    "lockRefused": [],
+    "stats": {
+      "pieces": 29079,
+      "bodies": 23059,
+      "panes": 6020,
+      "fixed": 20685,
+      "loose": 458,
+      "frozen": 1819,
+      "carried": 0,
+      "gone": 0,
+      "looseCap": 40960,
+      "peakLoose": 508,
+      "glassBroken": 480,
+      "damage": 2699125,
+      "value": 66881750,
+      "buildingsDown": 0,
+      "blocks": 0,
+      "time": 23.99999999999992
+    },
+    "tally": {
+      "takeoffs": 2,
+      "jumps": 2,
+      "rams": 3,
+      "ramPieces": 214,
+      "slams": 1,
+      "landings": 1,
+      "boosts": 1,
+      "waveGlass": 2831,
+      "blasts": 3,
+      "bumps": 1,
+      "rubble": 0,
+      "cars": 14,
+      "cut": 8,
+      "buildingsDown": [],
+      "log": [
+        "0.48 hop",
+        "0.62 thrusters lit",
+        "1.62 boost windup",
+        "1.83 boost dash",
+        "3.33 boost end",
+        "11.58 slam at 53 m/s, shock radius 10.2 m",
+        "11.60 off the edge",
+        "11.70 a car goes up",
+        "11.70 a car goes up",
+        "11.73 a car goes up",
+        "11.78 a car goes up",
+        "11.80 a car goes up",
+        "11.83 a car goes up",
+        "11.85 a car goes up",
+        "11.85 a car goes up",
+        "11.87 a car goes up",
+        "11.87 a car goes up",
+        "11.88 a car goes up",
+        "11.90 a car goes up",
+        "12.10 landed at 15.3 m/s",
+        "12.15 a car goes up (set off by the one beside it)",
+        "12.18 a car goes up (set off by the one beside it)",
+        "13.28 hop",
+        "13.42 thrusters lit",
+        "17.75 ram at 61 m/s into building 38",
+        "20.70 ram at 56 m/s into building 20",
+        "21.60 ram at 58 m/s into building 38"
+      ]
+    },
+    "errors": [],
+    "fps": 0
+  },
+  "beats": [
+    [
+      0.4,
+      "take off"
+    ],
+    [
+      1.6,
+      "boost down the west street"
+    ],
+    [
+      3.35,
+      "a wide turn onto the east street"
+    ],
+    [
+      8.13,
+      "turn round in the crossroads"
+    ],
+    [
+      8.8,
+      "climb over the parking lot"
+    ],
+    [
+      10.4,
+      "dive"
+    ],
+    [
+      11.6,
+      "slam in the parking lot: the cars go up"
+    ],
+    [
+      14.2,
+      "the beams across building 27"
+    ],
+    [
+      15.6,
+      "blast it"
+    ],
+    [
+      16.4,
+      "through the rubble and the tower"
+    ],
+    [
+      19.3,
+      "turn round"
+    ],
+    [
+      20.7,
+      "back through its top as it falls"
+    ],
+    [
+      22.1,
+      "watch it go"
+    ]
+  ]
+}
