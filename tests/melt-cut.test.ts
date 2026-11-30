@@ -99,9 +99,24 @@ describe('melt-cut: the trench, the split, the sag and the parting (pure)', () =
     const m = new MeltCutter();
     for (let k = 0; k < 40; k++) {
       const j = Math.sin(k * 1.7) * 0.06;
-      touch(m, COLUMN, [COLUMN.pos[0] + 0.25, COLUMN.pos[1] + j, COLUMN.pos[2] + Math.cos(k * 2.3) * 0.08], [1, 0, 0], k * 0.08);
+      touch(m, COLUMN, [COLUMN.pos[0] + 0.25, COLUMN.pos[1] + j, COLUMN.pos[2] + Math.cos(k * 2.3) * 0.3], [1, 0, 0], k * 0.08);
     }
     expect(m.find(0, 7)!.axis).toBe(2);
+  });
+
+  it('turns a facade panel cut to follow a sweep along it, even once the first strike has melted deep', () => {
+    const m = new MeltCutter();
+    const panel = { pos: [0, 0, 7] as Vec3, half: [2.75, 0.09, 0.47] as Vec3 };
+    let cut: MeltCut | undefined;
+    // Held at one end long enough to melt deep, then swept along the panel at 1.6 m/s.
+    for (let k = 0; k < 4; k++) cut = touch(m, panel, [-2.6, -0.09, 7], [0, -1, 0], k * 0.08, StructuralMaterialId.Concrete, 3).cut;
+    expect(cut!.axis).toBe(0);
+    for (let k = 0; k < 40; k++) {
+      const x = -2.6 + ((k * 0.128) % 5.2);
+      cut = touch(m, panel, [x, -0.09, 7.02], [0, -1, 0], 0.5 + k * 0.08, StructuralMaterialId.Concrete, 3).cut;
+    }
+    expect(cut!.axis).toBe(2);
+    expect(cut!.progress).toBeGreaterThan(0.1);
   });
 
   it('scorches but does not deepen when struck away from an established cut', () => {

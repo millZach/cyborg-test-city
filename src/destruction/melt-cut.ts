@@ -56,8 +56,8 @@ export const MELT = {
   cool: 7,
   /** A cut whose deepest cell is less than this share of the thickness can still turn or move. */
   young: 0.3,
-  /** The beam has to move this far (m) across a young cut before its sweep turns the plane. */
-  sweepTurn: 0.35,
+  /** The beam has to sweep this far (m) across a panel (and twice as far as across it) before its sweep turns the plane. */
+  sweepTurn: 0.6,
   /** How many cuts are remembered (the oldest finished ones are forgotten first). */
   maxCuts: 160,
   /** Half width (m) of the drawn groove, rims and scorch, at no depth and at full depth. */
@@ -275,9 +275,15 @@ export function chooseFrame(half: Vec3, localNormal: Vec3, sweep?: Vec3): { axis
   let axis: Axis;
   const most = sweep ? Math.max(sweep[a], sweep[b]) : 0;
   const least = sweep ? Math.min(sweep[a], sweep[b]) : 0;
-  if (sweep && most >= MELT.sweepTurn && most >= 2 * least) axis = sweep[a] <= sweep[b] ? a : b;
+  // (a column or girder is always cut across; only a panel, slab or wall follows the sweep)
+  if (sweep && isPlate(half, thru) && most >= MELT.sweepTurn && most >= 2 * least) axis = sweep[a] <= sweep[b] ? a : b;
   else axis = half[a] >= half[b] ? a : b;
   return { axis, run: axis === a ? b : a, thru };
+}
+
+/** A panel, slab or wall struck on its broad face: thinner along `thru` than half its narrower width across. */
+export function isPlate(half: Vec3, thru: Axis): boolean {
+  return half[thru] <= 0.5 * Math.min(half[(thru + 1) % 3], half[(thru + 2) % 3]);
 }
 
 /** Where the plane may lie along `axis` for a box of half extent `h` there: never leaving a sliver. */
@@ -369,11 +375,14 @@ export class MeltCutter {
         hi[a] = Math.max(hi[a], local[a]);
         cut.sweep[a] = hi[a] - lo[a];
       }
-      if (young) {
-        const frame = chooseFrame(cut.half, localNormal, cut.sweep);
-        if (frame.axis !== cut.axis || frame.thru !== cut.thru) {
-          this.reframe(cut, frame, local[frame.axis]);
-        } else if (Math.abs(local[cut.axis] - cut.c) > MELT.band) {
+      const frame = chooseFrame(cut.half, localNormal, cut.sweep);
+      // A panel turns to follow a clear sweep until it splits (it is thin: its trench is soon deep);
+      // a member only while its trench is shallow.
+      const turnable = young || (isPlate(cut.half, frame.thru) && cut.progress < MELT.split);
+      if (turnable && (frame.axis !== cut.axis || frame.thru !== cut.thru)) {
+        this.reframe(cut, frame, local[frame.axis]);
+      } else if (young) {
+        if (Math.abs(local[cut.axis] - cut.c) > MELT.band) {
           this.reframe(cut, frame, local[cut.axis]);
           cut.first = [local[0], local[1], local[2]];
           cut.last = [local[0], local[1], local[2]];
