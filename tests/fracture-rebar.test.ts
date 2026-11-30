@@ -268,7 +268,7 @@ describe('3-Level Voronoi Sub-Fracture (src/destruction/fracture.ts)', () => {
     expect(Math.abs(massSum - spandrel.dynamicMass) / spandrel.dynamicMass).toBeLessThan(0.05);
   });
 
-  it('detaches all chunks dynamically on a full-core blast, emits 18-45 ConcreteChip debris, and exposes rebar for RC pieces', () => {
+  it('detaches all chunks dynamically on a full-core blast, emits 11-27 ConcreteChip debris, and exposes rebar for RC pieces', () => {
     const rebar = new RebarCageStore(hero.pieces, 2026);
     const slab = hero.pieces.find((p) => p.kind === 'slab' && p.hasRebar)!;
     const facade = hero.pieces.find((p) => p.kind === 'facade' && !p.hasRebar)!;
@@ -295,13 +295,13 @@ describe('3-Level Voronoi Sub-Fracture (src/destruction/fracture.ts)', () => {
       expect(speed).toBeLessThanOrEqual(16.0);
     }
 
-    // Level-2 micro-chips burst: 18-45 ConcreteChip particles with size 0.05-0.14 m
-    expect(slabRes.debris.length).toBeGreaterThanOrEqual(18);
-    expect(slabRes.debris.length).toBeLessThanOrEqual(45);
+    // Level-2 micro-chips burst: 18-45 x 0.6 = 11-27 ConcreteChip particles with size 0.02-0.06 m
+    expect(slabRes.debris.length).toBeGreaterThanOrEqual(11);
+    expect(slabRes.debris.length).toBeLessThanOrEqual(27);
     for (const d of slabRes.debris) {
       expect(d.kind).toBe(DebrisKind.ConcreteChip);
-      expect(d.size).toBeGreaterThanOrEqual(0.05);
-      expect(d.size).toBeLessThanOrEqual(0.14);
+      expect(d.size).toBeGreaterThanOrEqual(0.02);
+      expect(d.size).toBeLessThanOrEqual(0.06);
       expect(d.life).toBeGreaterThan(10);
       expect(vecLen(d.vel)).toBeGreaterThan(1.0);
       for (const ch of d.color) {
@@ -352,8 +352,8 @@ describe('3-Level Voronoi Sub-Fracture (src/destruction/fracture.ts)', () => {
     let forwardCount = 0;
     for (const chip of chipsA) {
       expect(chip.kind).toBe(DebrisKind.ConcreteChip);
-      expect(chip.size).toBeGreaterThanOrEqual(0.05);
-      expect(chip.size).toBeLessThanOrEqual(0.14);
+      expect(chip.size).toBeGreaterThanOrEqual(0.02);
+      expect(chip.size).toBeLessThanOrEqual(0.06);
       if (chip.vel[1] < 0) forwardCount++;
     }
     expect(forwardCount).toBeGreaterThan(15);

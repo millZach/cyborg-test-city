@@ -294,23 +294,23 @@ function buildObbGeometry(): THREE.InstancedBufferGeometry {
   return geom;
 }
 
-/** Build a jagged 6-triangle faceted chip/shard geometry for the 65k GPU debris pass. */
+/** Build the 12-facet chip geometry for the 65k GPU debris pass (chips, gravel, slag and sparks; glass has its own). */
 function buildDebrisShardGeometry(): THREE.InstancedBufferGeometry {
+  // A broken-concrete chip: an irregular faceted lump (a hexagonal bipyramid, its equator jittered
+  // in radius and height, its apexes off centre), 12 flat facets that catch the light differently.
+  // The former 5-point shard read as flat paper triangles against pale precast.
+  const ring: [number, number, number][] = [[1.0, 0.0, 0.08], [0.78, 0.95, -0.1], [-0.42, 0.98, 0.14], [-1.0, 0.1, -0.06], [-0.55, -0.9, 0.12], [0.5, -0.92, -0.12]];
   const pts: Vec3[] = [
-    [1.05, 0.12, 0.0],
-    [-0.62, 0.82, 0.05],
-    [-0.55, -0.78, -0.05],
-    [0.08, 0.06, 0.72],
-    [-0.08, -0.05, -0.68],
+    ...ring.map(([x, y, z]) => [x * 0.92, y * 0.8, z] as Vec3),
+    [0.14, -0.08, 0.86],
+    [-0.12, 0.1, -0.8],
   ];
-  const tris: [number, number, number][] = [
-    [0, 1, 3],
-    [1, 2, 3],
-    [2, 0, 3],
-    [1, 0, 4],
-    [2, 1, 4],
-    [0, 2, 4],
-  ];
+  const tris: [number, number, number][] = [];
+  for (let i = 0; i < 6; i++) {
+    const j = (i + 1) % 6;
+    tris.push([i, j, 6]);
+    tris.push([j, i, 7]);
+  }
   const positions = new Float32Array(tris.length * 9);
   const normals = new Float32Array(tris.length * 9);
 
@@ -524,7 +524,7 @@ export class WorldV2Renderer {
   private textures!: ScannedTextures;
   /** The precast kit on the building pieces near the camera. */
   private kit!: KitMeshes;
-  private fragments!: KitFragmentMeshes;
+  private fragments: KitFragmentMeshes | null = null;
   /** AO and haze after the scene's geometry. */
   private post!: PostPipeline;
   private inkAttrA!: THREE.InstancedBufferAttribute;
@@ -667,8 +667,11 @@ export class WorldV2Renderer {
     this.disposables.push(this.kit);
     // (the same library the world built its hulls from: buildKitHullLibrary is built once)
     const kitOpts = { scene: this.scene, bodyNode: this.bodyNode, maxBodies: this.maxBodies, kit, textures, digitAtlas: this.digitAtlas, sunDir: this.uSunDir };
-    this.fragments = new KitFragmentMeshes(kitOpts, { lib: buildKitHullLibrary(), meshes: frags.meshes }, () => this.kit.inkArrays(), this.kit.uEye);
-    this.disposables.push(this.fragments);
+    // (?fragments=0 leaves the fragment meshes out, for measuring: fragment bodies are then not drawn)
+    if (new URLSearchParams(location.search).get('fragments') !== '0') {
+      this.fragments = new KitFragmentMeshes(kitOpts, { lib: buildKitHullLibrary(), meshes: frags.meshes }, () => this.kit.inkArrays(), this.kit.uEye);
+      this.disposables.push(this.fragments);
+    }
     // (?ao=0 leaves the AO out and ?aodebug=1 shows it alone, for measuring and checking it)
     const q = new URLSearchParams(location.search);
     this.post = createPostPipeline(this.renderer, this.scene, this.sun, { noAo: q.get('ao') === '0', showAo: q.get('aodebug') === '1' });
@@ -2557,22 +2560,22 @@ export class WorldV2Renderer {
   render(camera: THREE.Camera): void {
     this.dome.position.copy(camera.position);
     this.kit.update(camera);
-    this.fragments.update(camera.position);
+    this.fragments?.update(camera.position);
     this.post.render(camera);
   }
 
   /** What the kit drew from and how many of each node it lists now, for the tools. */
   /** Bodies that just spawned as authored kit fragments (world-v2.ts spawnVoronoiChunks). */
   addKitFragments(frags: readonly { body: number; shapeId: number; parent: number; pos: readonly [number, number, number] }[]): void {
-    this.fragments.add(frags);
+    this.fragments?.add(frags);
   }
 
   clearKitFragments(): void {
-    this.fragments.clear();
+    this.fragments?.clear();
   }
 
-  fragmentReport(): ReturnType<KitFragmentMeshes['report']> {
-    return this.fragments.report();
+  fragmentReport(): ReturnType<KitFragmentMeshes['report']> | null {
+    return this.fragments?.report() ?? null;
   }
 
   kitReport(): ReturnType<KitMeshes['report']> {

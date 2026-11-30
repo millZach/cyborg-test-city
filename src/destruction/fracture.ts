@@ -5,6 +5,7 @@
 
 import {
   BODY_HEAT_MASK,
+  BODY_PAINT_SHIFT,
   BodyFlag,
   DebrisKind,
   StructuralMaterialId,
@@ -75,23 +76,30 @@ function quatFromAxisAngle(axis: Vec3, angleRad: number): Quat {
 }
 
 /**
- * Architectural linear-RGB base color for Level-2 concrete/brick/drywall chips,
- * matching the zero-copy renderer's palette.
+ * The pale precast greys of the kit look (linear RGB), by each building's paint id mod 3: the same
+ * three as render/scanned-textures.ts PRECAST_TONES (a test keeps them equal).
  */
-function pieceChipColor(piece: HeroPieceMeta): Vec3 {
-  if (piece.kind === 'partition' || piece.material === StructuralMaterialId.Drywall) {
-    return [0.72, 0.68, 0.62];
-  }
-  if (piece.kind === 'facade' && piece.material === StructuralMaterialId.Brick) {
-    return [0.46, 0.27, 0.16];
-  }
-  if (piece.kind === 'facade') {
-    return [0.44, 0.36, 0.27];
-  }
-  if (piece.kind === 'core-wall') {
-    return [0.22, 0.20, 0.18];
-  }
-  return [0.39, 0.36, 0.31]; // slab / generic concrete
+export const CHIP_PRECAST_TONES: readonly Vec3[] = [[0.6, 0.575, 0.53], [0.57, 0.55, 0.51], [0.62, 0.59, 0.545]];
+/** The broken interior of precast: the cement paste and aggregate of the fracture faces, greyer and darker than the skin. */
+export const CHIP_FRACTURE_TONE: Vec3 = [0.4, 0.39, 0.37];
+/** Board-marked core concrete (kit-meshes.ts concrete_cast). */
+const CHIP_CAST_TONE: Vec3 = [0.5, 0.48, 0.45];
+const CHIP_DRYWALL_TONE: Vec3 = [0.72, 0.7, 0.66];
+
+/**
+ * A chip's colour, taking its parent piece's material: drywall for a partition; otherwise mostly
+ * the darker broken interior, and a third of the time a flake of the finished skin (the building's
+ * precast grey, or cast concrete for a core wall). Linear RGB, as the debris pass draws it.
+ */
+function chipColor(piece: HeroPieceMeta, rng: () => number): Vec3 {
+  if (piece.kind === 'partition' || piece.material === StructuralMaterialId.Drywall) return varyColor(CHIP_DRYWALL_TONE, rng);
+  const skin = piece.kind === 'core-wall' ? CHIP_CAST_TONE : CHIP_PRECAST_TONES[((piece.flags >>> BODY_PAINT_SHIFT) & 0x0f) % 3];
+  return varyColor(rng() < 0.34 ? skin : CHIP_FRACTURE_TONE, rng);
+}
+
+/** Chip size (m): gravel to a thumb, 2 to 6 cm. */
+function chipSize(rng: () => number): number {
+  return 0.02 + rng() * 0.04;
 }
 
 function varyColor(base: Vec3, rng: () => number): Vec3 {
@@ -438,7 +446,7 @@ export function fracturePiece(
   }
 
   // Level-2 Micro-Chips / Gravel Burst (18-45 ConcreteChip particles)
-  const debris = burstChips(piece, rng, detachedCenters, detachedCount / Math.max(1, rawChunks.length), strength, impactCenter, normImpactDir);
+  const debris = burstChips(piece, rng, detachedCenters, detachedCount / Math.max(1, rawChunks.length), strength, impactCenter, normImpactDir, 0.6);
 
   // Expose embedded rebar cage for reinforced concrete pieces
   let exposedRebarCount = 0;
@@ -461,7 +469,7 @@ export function fracturePiece(
   };
 }
 
-/** The Level-2 chip burst of a fracture: 18-45 ConcreteChip particles around the detached chunks. */
+/** The Level-2 chip burst of a fracture: 18-45 ConcreteChip particles around the detached chunks, times `scale` (at least 4). */
 function burstChips(
   piece: HeroPieceMeta,
   rng: () => number,
@@ -478,7 +486,6 @@ function burstChips(
     18,
     45,
   )));
-  const baseColor = pieceChipColor(piece);
   const debris: MicroDebrisSpawn[] = new Array(chipCount);
 
   for (let i = 0; i < chipCount; i++) {
@@ -531,9 +538,9 @@ function burstChips(
         sprayDir[1] * chipSpeed,
         sprayDir[2] * chipSpeed + 1.2 + rng() * 2.4,
       ],
-      size: 0.05 + rng() * 0.09, // 0.05..0.14 m
+      size: chipSize(rng),
       kind: DebrisKind.ConcreteChip,
-      color: varyColor(baseColor, rng),
+      color: chipColor(piece, rng),
       life: 26 + rng() * 16,
       heat: 0,
       angSpeed: 6 + rng() * 14,
@@ -596,7 +603,7 @@ export function generateImpactChips(
         sprayDir[1] * spd,
         sprayDir[2] * spd + 0.8 + rng() * 1.8,
       ],
-      size: 0.05 + rng() * 0.09, // 0.05..0.14 m
+      size: chipSize(rng),
       kind: DebrisKind.ConcreteChip,
       color: varyColor(color, rng),
       life: 22 + rng() * 16,
@@ -743,7 +750,7 @@ export function fractureKitPiece(
   }
 
   const debris = burstChips(piece, rng, detachedCenters, detachedCenters.length / Math.max(1, placed.length), strength, impactCenter, dir,
-    ground ? 0.25 : 1, pose.pos);
+    ground ? 0.15 : 0.5, pose.pos);
 
   let exposedRebarCount = 0;
   if (!ground && piece.hasRebar && opts.rebar) {
