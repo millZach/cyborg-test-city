@@ -64,7 +64,8 @@ const ATTR_NAMES = ['aMA', 'aMB', 'aMC', 'aMD'] as const;
 function meltRamp(h: N): N {
   const ember = mix(vec3(0.16, 0.012, 0.0), vec3(1.3, 0.11, 0.012), smoothstep(0.04, 0.3, h));
   const orange = mix(ember, vec3(4.2, 1.25, 0.12), smoothstep(0.3, 0.66, h));
-  return mix(orange, vec3(7.5, 5.6, 3.2), smoothstep(0.72, 0.96, h));
+  // (and dark once cold: scorched, not glowing)
+  return mix(orange, vec3(7.5, 5.6, 3.2), smoothstep(0.72, 0.96, h)).mul(smoothstep(0.0, 0.05, h));
 }
 
 export class MeltMarks {
