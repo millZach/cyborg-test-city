@@ -1,0 +1,244 @@
+// The building look's pure logic: which kit node a piece wears, how it is turned to face out of its
+// building, how a kit vertex lands on the piece's box, the window piers, the distance fallback,
+// which buildings stay glass towers, and the code-made stand-ins' budgets. No GPU.
+import { describe, expect, it } from 'vitest';
+import { generateDistrictV2 } from '../src/destruction/district-v2.ts';
+import {
+  classifyKitPiece,
+  drawnBy,
+  KIT_DISTANCE,
+  KIT_NODE_NAMES,
+  KIT_NODES,
+  kitToPiece,
+  listKitInstances,
+  punchedPierHeight,
+  punchedPierSpans,
+  turnQuarter,
+  WINDOW_PIER,
+  type KitBuildingInfo,
+  type KitMeshName,
+  type Vec3,
+} from '../src/render/building-kit.ts';
+import { buildStubKit, stubTriangles } from '../src/render/building-kit-stub.ts';
+import { GLASS_TOWER_RULE, pickGlassTowers } from '../src/render/glass-towers.ts';
+
+const precast: KitBuildingInfo = { center: [100, 200], storeys: 10, glassTower: false, punched: false };
+const tower: KitBuildingInfo = { ...precast, glassTower: true };
+
+describe('classifyKitPiece', () => {
+  it('turns a facade panel so its outward face points away from the building centre', () => {
+    const along = (pos: Vec3, h: Vec3) => classifyKitPiece({ kind: 'facade', storey: 3, halfExtents: h, pos }, precast);
+    // South face, long along X: authored outward -Y, no turn.
+    expect(along([100, 180, 5], [2.75, 0.09, 0.47])).toMatchObject({ node: 'facade_sill', quarter: 0 });
+    // North face: a half turn.
+    expect(along([100, 220, 5], [2.75, 0.09, 0.47])).toMatchObject({ node: 'facade_sill', quarter: 2 });
+    // East face, long along Y: outward +X.
+    expect(along([120, 200, 5], [0.09, 2.75, 0.3])).toMatchObject({ node: 'facade_head', quarter: 1 });
+    // West face: outward -X.
+    expect(along([80, 200, 5], [0.09, 2.75, 0.3])).toMatchObject({ node: 'facade_head', quarter: 3 });
+  });
+
+  it('puts the ground-storey sill on storey 0 only, and tells pilasters by their size', () => {
+    const f = (storey: number, h: Vec3) => classifyKitPiece({ kind: 'facade', storey, halfExtents: h, pos: [100, 180, 1] }, precast).node;
+    expect(f(0, [2.75, 0.09, 0.47])).toBe('facade_sill_ground');
+    expect(f(1, [2.75, 0.09, 0.47])).toBe('facade_sill');
+    expect(f(0, [0.16, 0.16, 1.78])).toBe('facade_pilaster');
+  });
+
+  it('gives a glass tower the curtain-wall head bands and corner mullions, turned like the precast ones', () => {
+    const f = (b: KitBuildingInfo, h: Vec3, pos: Vec3) => classifyKitPiece({ kind: 'facade', storey: 4, halfExtents: h, pos }, b);
+    expect(f(tower, [2.75, 0.07, 0.3], [100, 220, 5])).toMatchObject({ node: 'cw_head', quarter: 2 });
+    expect(f(tower, [0.07, 2.75, 0.3], [120, 200, 5])).toMatchObject({ node: 'cw_head', quarter: 1 });
+    expect(f(tower, [0.16, 0.16, 1.78], [109, 191, 5]).node).toBe('cw_pilaster');
+    expect(f(precast, [2.75, 0.07, 0.3], [100, 220, 5]).node).toBe('facade_head');
+  });
+
+  it('dresses slabs with a ceiling, and desks only below the roof on slabs wide enough', () => {
+    const s = (storey: number, h: Vec3) => classifyKitPiece({ kind: 'slab', storey, halfExtents: h, pos: [100, 200, 3] }, precast);
+    expect(s(2, [3, 1.5, 0.12])).toMatchObject({ node: 'slab', ceiling: true, desks: true });
+    expect(s(9, [3, 1.5, 0.12])).toMatchObject({ node: 'slab', ceiling: true, desks: false });
+    expect(s(2, [3, 0.6, 0.12])).toMatchObject({ desks: false });
+  });
+
+  it('widens standing facade panels to a 90 mm reveal and stretches the short parapet runs to the corner', () => {
+    const f = (h: Vec3, b = precast) => classifyKitPiece({ kind: 'facade', storey: 2, halfExtents: h, pos: [100, 180, 5] }, b).extend;
+    // A 5.5 m panel in a 6 m bay: each end grows 0.205 m, leaving 2 x 0.045 m at the grid line.
+    expect(f([2.75, 0.09, 0.47])).toBeCloseTo(0.205);
+    expect(f([2.75, 0.07, 0.3], tower)).toBeCloseTo(0.205);
+    expect(f([0.16, 0.16, 1.78])).toBe(0);
+    const p = (h: Vec3) => classifyKitPiece({ kind: 'roof-unit', storey: 9, halfExtents: h, pos: [100, 190, 40] }, precast).extend;
+    expect(p([0.12, 8.88, 0.46])).toBeCloseTo(0.36);
+    expect(p([9, 0.12, 0.46])).toBe(0);
+  });
+
+  it('puts window piers on the sills of punched-window buildings only', () => {
+    const sill = { kind: 'facade' as const, storey: 3, halfExtents: [2.75, 0.09, 0.47] as Vec3, pos: [100, 180, 5] as Vec3 };
+    expect(classifyKitPiece(sill, { ...precast, punched: true }).piers).toBe(true);
+    expect(classifyKitPiece({ ...sill, storey: 0 }, { ...precast, punched: true }).piers).toBe(true);
+    expect(classifyKitPiece(sill, precast).piers).toBe(false);
+    expect(classifyKitPiece({ ...sill, halfExtents: [2.75, 0.09, 0.3] }, { ...precast, punched: true }).piers).toBe(false);
+  });
+
+  it('closes the parapet corner in the real district: the east-west run, stretched, meets the north-south run', () => {
+    const d = generateDistrictV2(7);
+    const b = d.buildings[0].data;
+    const parapets = b.pieces.filter((p) => p.kind === 'roof-unit' && p.halfExtents[2] > 0.4 && p.halfExtents[2] < 0.5 && Math.min(p.halfExtents[0], p.halfExtents[1]) < 0.2);
+    expect(parapets.length).toBe(4);
+    const ns = parapets.find((p) => p.halfExtents[0] > p.halfExtents[1] && p.pos[1] > b.center[1])!;
+    const ew = parapets.find((p) => p.halfExtents[1] > p.halfExtents[0] && p.pos[0] > b.center[0])!;
+    const a = classifyKitPiece(ew, { ...precast, center: b.center, storeys: b.storeys });
+    expect(ew.pos[1] + ew.halfExtents[1] + a.extend).toBeCloseTo(ns.pos[1] + ns.halfExtents[1], 3);
+    expect(ns.pos[0] + ns.halfExtents[0]).toBeCloseTo(ew.pos[0] - ew.halfExtents[0], 3);
+  });
+
+  it('maps every roof unit district-v2.ts makes', () => {
+    const r = (h: Vec3) => classifyKitPiece({ kind: 'roof-unit', storey: 9, halfExtents: h, pos: [100, 190, 40] }, precast).node;
+    expect(r([3.1, 0.18, 1.34])).toBe('plant_wall');
+    expect(r([3.2, 2.0, 0.12])).toBe('slab');
+    expect(r([0.18, 0.18, 2.0])).toBe('mast');
+    expect(r([1.1, 0.8, 0.84])).toBe('hvac');
+    expect(r([14, 0.12, 0.46])).toBe('parapet');
+  });
+
+  it('gives every building piece of the real district a kit node, glass tower or not', () => {
+    const d = generateDistrictV2(7);
+    let pieces = 0;
+    const missing = new Map<string, number>();
+    for (const b of d.buildings) {
+      for (const glassTower of [false, true]) {
+        for (const p of b.data.pieces) {
+          pieces++;
+          if (!classifyKitPiece(p, { center: b.data.center, storeys: b.data.storeys, glassTower, punched: false }).node) {
+            missing.set(p.kind, (missing.get(p.kind) ?? 0) + 1);
+          }
+        }
+      }
+    }
+    expect(pieces).toBeGreaterThan(1000);
+    expect([...missing.entries()]).toEqual([]);
+  });
+});
+
+describe('kitToPiece', () => {
+  it('stretches a kit mesh from its nominal box to the piece box', () => {
+    expect(kitToPiece([2.75, -0.09, 0.47], KIT_NODES.facade_sill, 0, [3, 0.09, 0.47])).toEqual([3, -0.09, 0.47]);
+    expect(kitToPiece([2.75, -0.07, -0.3], KIT_NODES.cw_head, 0, [2.75, 0.07, 0.3])).toEqual([2.75, -0.07, -0.3]);
+  });
+
+  it('turns the outward face (-Y) to +Y, +X and -X with the quarter, long axis following', () => {
+    const spec = KIT_NODES.facade_head;
+    const outward: Vec3 = [0, -0.09, 0];
+    expect(kitToPiece(outward, spec, 2, [2.75, 0.09, 0.3])[1]).toBeCloseTo(0.09);
+    expect(kitToPiece(outward, spec, 1, [0.09, 2.75, 0.3])[0]).toBeCloseTo(0.09);
+    expect(kitToPiece(outward, spec, 3, [0.09, 2.75, 0.3])[0]).toBeCloseTo(-0.09);
+    expect(kitToPiece([2.75, 0, 0], spec, 1, [0.09, 4, 0.3])[1]).toBeCloseTo(4);
+  });
+
+  it('keeps a slab’s Z in metres, a desk cluster and the window pier unscaled', () => {
+    expect(kitToPiece([1.5, 1.5, 0.12], KIT_NODES.slab, 0, [3, 2, 0.12])).toEqual([3, 2, 0.12]);
+    expect(kitToPiece([-1.5, 0, -0.7], KIT_NODES.slab_ceiling, 0, [3, 2, 0.12])).toEqual([-3, 0, -0.7]);
+    expect(kitToPiece([0.5, 0.25, 0.75], KIT_NODES.desk_cluster, 0, [3, 2, 0.12])).toEqual([0.5, 0.25, 0.75]);
+    expect(kitToPiece([2.5, -0.09, 1.2], KIT_NODES[WINDOW_PIER], 2, [2.75, 0.09, 0.47])).toEqual([-2.5, 0.09, 1.2]);
+  });
+
+  it('turnQuarter is a rotation', () => {
+    expect(turnQuarter(1, 0, 1)).toEqual([-0, 1]);
+    expect(turnQuarter(1, 0, 2)).toEqual([-1, -0]);
+    expect(turnQuarter(1, 0, 3)).toEqual([0, -1]);
+    expect(turnQuarter(1, 2, 4)).toEqual([1, 2]);
+  });
+});
+
+describe('window piers', () => {
+  it('fill exactly the strips the punched windows of the real district leave open', () => {
+    const d = generateDistrictV2(7);
+    const b = d.buildings.find((e) => e.spec.archetype === 'rc-concrete' && e.spec.facadeTone >= 3)!;
+    const sill = b.data.pieces.find((p) => p.kind === 'facade' && p.storey === 2 && p.halfExtents[2] > 0.4 && p.halfExtents[0] > 2)!;
+    const head = b.data.pieces.find((p) => p.kind === 'facade' && p.storey === 2 && p.halfExtents[2] < 0.4 && p.pos[0] === sill.pos[0] && p.pos[1] === sill.pos[1])!;
+    // The panes in front of this sill's bay, along X, measured from the sill's centre.
+    const panes = (b.glass as unknown as { panes: { pos: Vec3; halfWidth: number; halfHeight: number }[] }).panes
+      .filter((p) => Math.abs(p.pos[1] - sill.pos[1]) < 0.2 && Math.abs(p.pos[0] - sill.pos[0]) < 3 && p.pos[2] > sill.pos[2] && p.pos[2] < head.pos[2]);
+    expect(panes.length).toBe(2);
+    const glass = panes.map((p) => [p.pos[0] - sill.pos[0] - p.halfWidth, p.pos[0] - sill.pos[0] + p.halfWidth]).sort((x, y) => x[0] - y[0]);
+    const extend = classifyKitPiece(sill, { center: b.data.center, storeys: b.data.storeys, glassTower: false, punched: true }).extend;
+    const [[c0, c1], [e0, e1]] = punchedPierSpans(sill.halfExtents[0], extend);
+    // The centre pier spans the gap between the two panes, the end piers from each pane to the panel's drawn end.
+    expect(-c1).toBeCloseTo(glass[0][1], 3);
+    expect(c1).toBeCloseTo(glass[1][0], 3);
+    expect(c0).toBe(0);
+    expect(e0).toBeCloseTo(glass[1][1], 3);
+    expect(e1).toBeCloseTo(sill.halfExtents[0] + extend, 3);
+    // And they rise from the sill's top to the head band's foot.
+    const gap = head.pos[2] - head.halfExtents[2] - (sill.pos[2] + sill.halfExtents[2]);
+    expect(punchedPierHeight(b.data.storeyHeight, sill.halfExtents[2], head.halfExtents[2])).toBeCloseTo(gap, 2);
+  });
+});
+
+describe('the distance fallback', () => {
+  it('draws a piece with its kit mesh only while listed, intact and within the kit distance', () => {
+    expect(drawnBy({ listed: true, fractured: false, distance: 40 })).toBe('kit');
+    expect(drawnBy({ listed: true, fractured: false, distance: KIT_DISTANCE })).toBe('kit');
+    expect(drawnBy({ listed: true, fractured: false, distance: KIT_DISTANCE + 0.01 })).toBe('box');
+    expect(drawnBy({ listed: true, fractured: true, distance: 10 })).toBe('box');
+    expect(drawnBy({ listed: false, fractured: false, distance: 10 })).toBe('box');
+  });
+
+  it('lists the bodies whose rest place is within reach of the eye', () => {
+    const rest = new Float32Array([0, 0, 0, 100, 0, 0, 0, 151, 0, 0, 0, 149]);
+    expect(listKitInstances(Int32Array.from([0, 1, 2, 3]), rest, [0, 0, 0], 150)).toEqual([0, 1, 3]);
+    expect(listKitInstances(Int32Array.from([2]), rest, [0, 1, 0], 150)).toEqual([0]);
+  });
+});
+
+describe('pickGlassTowers', () => {
+  const d = generateDistrictV2(7);
+  const candidates = d.buildings.map((b) => ({ id: b.spec.id, archetype: b.spec.archetype, storeys: b.spec.storeys, center: b.data.center }));
+  const steel = candidates.filter((c) => c.archetype === 'steel-frame');
+
+  it('keeps 5 to 7 of the steel-frame buildings, favouring the tallest, spread across the city', () => {
+    const towers = pickGlassTowers(candidates, 7);
+    expect(towers.size).toBeGreaterThanOrEqual(GLASS_TOWER_RULE.min);
+    expect(towers.size).toBeLessThanOrEqual(GLASS_TOWER_RULE.max);
+    const chosen = steel.filter((c) => towers.has(c.id));
+    expect(chosen.length).toBe(towers.size);
+    // The tallest steel-frame building is always one.
+    const tallest = Math.max(...steel.map((c) => c.storeys));
+    expect(chosen.some((c) => c.storeys === tallest)).toBe(true);
+    // Taller on average than the steel-frame buildings left as precast.
+    const mean = (xs: number[]) => xs.reduce((a, x) => a + x, 0) / xs.length;
+    expect(mean(chosen.map((c) => c.storeys))).toBeGreaterThan(mean(steel.filter((c) => !towers.has(c.id)).map((c) => c.storeys)));
+    // No two closer than the spacing.
+    for (const a of chosen) for (const b of chosen) {
+      if (a !== b) expect(Math.hypot(a.center[0] - b.center[0], a.center[1] - b.center[1])).toBeGreaterThanOrEqual(GLASS_TOWER_RULE.spacing);
+    }
+  });
+
+  it('is stable for a seed and never picks a building of another archetype', () => {
+    const sorted = (t: Set<number>) => [...t].sort((x, y) => x - y);
+    expect(sorted(pickGlassTowers([...candidates].reverse(), 7))).toEqual(sorted(pickGlassTowers(candidates, 7)));
+    for (const seed of [1, 2, 3, 99]) {
+      const other = generateDistrictV2(seed).buildings.map((b) => ({ id: b.spec.id, archetype: b.spec.archetype, storeys: b.spec.storeys, center: b.data.center }));
+      const towers = pickGlassTowers(other, seed);
+      for (const id of towers) expect(other.find((c) => c.id === id)!.archetype).toBe('steel-frame');
+      expect(towers.size).toBeGreaterThanOrEqual(Math.min(GLASS_TOWER_RULE.min, other.filter((c) => c.archetype === 'steel-frame').length));
+    }
+  });
+});
+
+describe('the code-made stand-ins', () => {
+  it('cover every kit node and the window pier, inside the contracts’ triangle budgets, filling their nominal boxes', () => {
+    const kit = buildStubKit();
+    const triangles = stubTriangles();
+    for (const name of [...KIT_NODE_NAMES, WINDOW_PIER] as KitMeshName[]) {
+      const d = kit[name];
+      expect(d, name).toBeDefined();
+      expect(triangles[name]!, name).toBeLessThanOrEqual(KIT_NODES[name].budget);
+      if (KIT_NODES[name].xy === 'metres' || name === 'slab_ceiling') continue;
+      // Detail may cross the nominal box by at most 0.06 m (the contract's rule).
+      const n = KIT_NODES[name].nominal;
+      for (let i = 0; i < d.positions.length; i += 3) {
+        for (let k = 0; k < 3; k++) expect(Math.abs(d.positions[i + k]), `${name} axis ${k}`).toBeLessThanOrEqual(n[k] + 0.06 + 1e-6);
+      }
+    }
+  });
+});

@@ -84,9 +84,6 @@ import {
 import { buildDeformedGround } from './deformed-ground.ts';
 import {
   createDigitAtlas,
-  STENCIL_GAP,
-  STENCIL_GLYPH_ASPECT,
-  STENCIL_TEXT_HEIGHT,
   stencilBodyInk,
   stencilFaces,
   onStencilPlane,
@@ -98,6 +95,13 @@ import { createGlassDebrisMesh } from './glass-debris.ts';
 import { ReflectionBuildings } from './reflection-buildings.ts';
 import reflectedFacadeSource from './reflected-facade.wgsl?raw';
 import type { Building } from '../world/types.ts';
+import { loadKit } from './building-kit-glb.ts';
+import { pickGlassTowers } from './glass-towers.ts';
+import { FILL_INTENSITY, GROUND_BOUNCE, skyColor, SKY_FILL, SUN_COLOR, SUN_DIR, SUN_INTENSITY } from './golden-hour.ts';
+import { KitMeshes, type KitBuildingSource } from './kit-meshes.ts';
+import { AO_PREPASS_SKIP, createPostPipeline, type PostPipeline } from './post-pipeline.ts';
+import { boxProject, loadScannedTextures, precastToneNode, toneGrey, toneKeepHue, triplanar, type ScannedTextures } from './scanned-textures.ts';
+import { rotateByQuat, stencilInkNode } from './tsl-helpers.ts';
 
 // TSL nodes have deeply nested generic types that obscure readable shader graphs.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -140,9 +144,6 @@ const DEFAULT_MAX_REBAR_SEGMENTS = 16384;
 const MAX_THERMAL_SCARS = 96;
 const MAX_EXPLOSION_LIGHTS = 4;
 
-/** Low late-afternoon desert sun matching fly.html / src/render/view.ts (Z-up, unit). */
-const CITY_SUN_DIR = new THREE.Vector3(-0.9, 0.26, 0.34).normalize();
-const HORIZON_COLOR = new THREE.Color(0.86, 0.68, 0.47);
 const UNIT_Y = new THREE.Vector3(0, 1, 0);
 
 /** Convert an sRGB hex color into a TSL linear-RGB vec3 matching Three.js color management. */
@@ -194,44 +195,11 @@ export function fitSunShadow(sunDir: THREE.Vector3, extent: number): {
 /** What the renderer needs to paint each building's test-article number; world-v2.ts passes its DistrictV2Data. */
 export interface BuildingNumberSource {
   district: { buildings: readonly NumberedBuilding[] };
-  buildings: readonly { bodyOffset: number; bodyCount: number }[];
+  /** Each building's body range, archetype and pieces (the kit, and which are glass towers). */
+  buildings: readonly KitBuildingSource[];
   bodies: readonly BodySpawn[];
-}
-
-/** The six facade tones (linear RGB, as pieces.ts): three concretes, then three bricks. */
-function facadeToneNode(index: N): N {
-  const tones = [
-    vec3(0.64, 0.61, 0.55), vec3(0.60, 0.53, 0.43), vec3(0.68, 0.60, 0.46),
-    vec3(0.42, 0.17, 0.11), vec3(0.60, 0.45, 0.28), vec3(0.27, 0.14, 0.10),
-  ];
-  let col: N = tones[0];
-  for (let k = 1; k < tones.length; k++) col = select(abs(index.sub(k)).lessThan(0.4), tones[k], col);
-  return col;
-}
-
-/**
- * Ink coverage of a two-digit number painted in a rectangle `rectH` tall: (u, v) are metres from
- * the rectangle's centre, u along the reader's right and v up. `digits` is 0..99.
- */
-function stencilInkNode(atlas: THREE.Texture, u: N, v: N, rectH: N, digits: N): N {
-  const textH: N = rectH.mul(STENCIL_TEXT_HEIGHT);
-  const digitW: N = textH.div(STENCIL_GLYPH_ASPECT);
-  const gap: N = digitW.mul(STENCIL_GAP);
-  const second: N = u.greaterThan(0.0);
-  const left: N = select(second, gap.mul(0.5), gap.mul(0.5).add(digitW).negate());
-  const gu: N = u.sub(left).div(digitW);
-  const gv: N = v.add(textH.mul(0.5)).div(textH);
-  const tens: N = floor(digits.div(10.0).add(1e-3));
-  const digit: N = select(second, digits.sub(tens.mul(10.0)), tens);
-  const inside: N = gu.greaterThan(0.0).and(gu.lessThan(1.0)).and(gv.greaterThan(0.0)).and(gv.lessThan(1.0));
-  const uv: N = vec2(digit.add(clamp(gu, 0.01, 0.99)).div(10.0), clamp(gv, 0.01, 0.99));
-  return texture(atlas, uv).r.mul(select(inside, float(1), float(0)));
-}
-
-/** Rotate vector v by unit quaternion q = (x, y, z, w). */
-function rotateByQuat(q: N, v: N): N {
-  const t = cross(q.xyz, v).mul(2);
-  return v.add(t.mul(q.w)).add(cross(q.xyz, t));
+  /** The district's seed: the glass towers are chosen from it (glass-towers.ts). */
+  seed: number;
 }
 
 /** Rotate vector v by Euler angles (rx, ry, rz) in ZYX order. */
@@ -253,32 +221,6 @@ function rotateByEuler(e: N, v: N): N {
   const x3: N = x2.mul(cz).sub(y1.mul(sz));
   const y3: N = x2.mul(sz).add(y1.mul(cz));
   return vec3(x3, y3, z2);
-}
-
-/** Procedural late-afternoon desert sky matching src/render/view.ts (used for sky dome & glass reflections). */
-function evaluateSkyColor(dir: N, sunDir: N, includeSunDisc: boolean): N {
-  const up: N = max(dir.z, 0);
-  const sd: N = max(dot(dir, sunDir), 0);
-
-  const low: N = mix(vec3(0.95, 0.74, 0.5), vec3(0.42, 0.6, 0.86), smoothstep(0.0, 0.16, up));
-  let col: N = mix(low, vec3(0.1, 0.25, 0.6), smoothstep(0.1, 0.85, up))
-    .add(vec3(1.0, 0.6, 0.28).mul(pow(sd, 5).mul(0.5)).mul(float(1).sub(up.mul(0.7))))
-    .add(vec3(1.0, 0.84, 0.62).mul(pow(sd, 80).mul(1.3)));
-
-  if (includeSunDisc) {
-    const p: N = dir.xy.div(dir.z.add(0.2));
-    const wisp: N = smoothstep(
-      0.0,
-      0.8,
-      mx_fractal_noise_float(vec3(p.x.mul(0.7), p.y.mul(2.1), 1.7), 4, 2, 0.55, 1),
-    )
-      .mul(smoothstep(0.015, 0.2, dir.z))
-      .mul(0.55);
-    col = mix(col, vec3(1.0, 0.83, 0.66), wisp);
-    col = col.add(vec3(1.0, 0.93, 0.8).mul(smoothstep(0.99975, 0.99992, dot(dir, sunDir)).mul(60)));
-  }
-
-  return mix(vec3(0.5, 0.38, 0.27), col, smoothstep(-0.03, 0.0, dir.z));
 }
 
 /** Build a non-indexed faceted BufferGeometry from a Voronoi ConvexHullTemplate. */
@@ -500,7 +442,7 @@ function webglRendererName(): string {
 export class WorldV2Renderer {
   readonly scene = new THREE.Scene();
   readonly renderer: THREE.WebGPURenderer;
-  readonly sun: THREE.Vector3 = CITY_SUN_DIR.clone();
+  readonly sun: THREE.Vector3 = SUN_DIR.clone();
 
   readonly maxBodies: number;
   readonly maxDebris: number;
@@ -536,7 +478,7 @@ export class WorldV2Renderer {
     return this._puffBuffer;
   }
 
-  private readonly uSunDir = uniform(CITY_SUN_DIR.clone());
+  private readonly uSunDir = uniform(SUN_DIR.clone());
   private bodiesAttr!: THREE.StorageInstancedBufferAttribute;
   private debrisAttr!: THREE.StorageInstancedBufferAttribute;
   private puffAttr!: THREE.StorageInstancedBufferAttribute;
@@ -577,6 +519,12 @@ export class WorldV2Renderer {
   private paneRoleCache = new Uint8Array(0);
   // Test-article numbers: per-body ink placement for the box pass, per-pane ink for the glass.
   private readonly digitAtlas = createDigitAtlas();
+  /** The four scanned materials the buildings wear. */
+  private textures!: ScannedTextures;
+  /** The precast kit on the building pieces near the camera. */
+  private kit!: KitMeshes;
+  /** AO and haze after the scene's geometry. */
+  private post!: PostPipeline;
   private inkAttrA!: THREE.InstancedBufferAttribute;
   private inkAttrB!: THREE.InstancedBufferAttribute;
   private glassInkAttr!: THREE.InstancedBufferAttribute;
@@ -612,6 +560,8 @@ export class WorldV2Renderer {
       canvas: opts.canvas,
       antialias: true,
       powerPreference: 'high-performance',
+      // (?gputime=1: GPU timestamp queries on every render pass, for measuring the frame)
+      ...(new URLSearchParams(location.search).get('gputime') === '1' ? { trackTimestamp: true } : {}),
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
@@ -619,7 +569,7 @@ export class WorldV2Renderer {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.80;
 
-    this.scene.fog = new THREE.FogExp2(HORIZON_COLOR, 0.0005);
+    // (no scene fog: the haze is drawn from the depth in post-pipeline.ts)
     this.setupLighting(opts.extent);
     this.setupSky();
     this.setupMesas();
@@ -700,6 +650,19 @@ export class WorldV2Renderer {
     }
     this._puffBuffer = gpuPuffBuf;
 
+    const base = import.meta.env.BASE_URL;
+    const [textures, kit] = await Promise.all([loadScannedTextures(base), loadKit(`${base}assets/building-kit/precast-kit.glb`)]);
+    console.info(`[kit] ${kit.summary}`);
+    this.textures = textures;
+    for (const set of Object.values(textures)) this.disposables.push(set.albedo, set.normal);
+    this.kit = new KitMeshes({
+      scene: this.scene, bodyNode: this.bodyNode, maxBodies: this.maxBodies, kit, textures, digitAtlas: this.digitAtlas, sunDir: this.uSunDir,
+    });
+    this.disposables.push(this.kit);
+    // (?ao=0 leaves the AO out and ?aodebug=1 shows it alone, for measuring and checking it)
+    const q = new URLSearchParams(location.search);
+    this.post = createPostPipeline(this.renderer, this.scene, this.sun, { noAo: q.get('ao') === '0', showAo: q.get('aodebug') === '1' });
+
     this.setupShapeMeshes(opts.hulls);
     this.setupDebrisMesh();
     this.setupFluidMesh();
@@ -712,7 +675,7 @@ export class WorldV2Renderer {
   }
 
   private setupLighting(districtExtent: number): void {
-    const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.80, 0.56), 3.4);
+    const sun = new THREE.DirectionalLight(SUN_COLOR.clone(), SUN_INTENSITY);
     const fit = fitSunShadow(this.sun, districtExtent);
     sun.position.copy(fit.position);
     sun.target.position.copy(fit.target);
@@ -722,11 +685,7 @@ export class WorldV2Renderer {
     sun.shadow.bias = -0.00006;
     sun.shadow.normalBias = 0.012;
 
-    const hemi = new THREE.HemisphereLight(
-      new THREE.Color(0.52, 0.68, 0.96),
-      new THREE.Color(0.50, 0.36, 0.24),
-      0.72,
-    );
+    const hemi = new THREE.HemisphereLight(SKY_FILL.clone(), GROUND_BOUNCE.clone(), FILL_INTENSITY);
     hemi.position.set(0, 0, 1);
 
     this.scene.add(sun, sun.target, hemi);
@@ -748,13 +707,14 @@ export class WorldV2Renderer {
       depthWrite: false,
       fog: false,
     });
-    skyMat.colorNode = evaluateSkyColor(dir, this.uSunDir, true);
+    skyMat.colorNode = skyColor(dir, this.uSunDir, true);
 
     const geo = new THREE.SphereGeometry(9000, 48, 24);
     this.disposables.push(geo, skyMat);
     this.dome = new THREE.Mesh(geo, skyMat);
     this.dome.frustumCulled = false;
     this.dome.renderOrder = -10;
+    this.dome.layers.set(AO_PREPASS_SKIP);
     this.scene.add(this.dome);
   }
 
@@ -798,7 +758,9 @@ export class WorldV2Renderer {
   }
 
   private createBodyMaterial(targetShapeId: number, vehicle = false, glazing = false): THREE.MeshStandardNodeMaterial {
-    const bodyId: N = vehicle ? uint(attribute('aVehicleBodyId', 'float')) : instanceIndex;
+    // (hull meshes start at the first body that can be a fracture chunk: see setBodyCount)
+    const bodyId: N = vehicle ? uint(attribute('aVehicleBodyId', 'float'))
+      : targetShapeId === SHAPE_OBB ? instanceIndex : instanceIndex.add(this.uFirstChunkBody);
     const at = bodyId.mul(BODY_VEC4_COUNT);
     const posAndInvMass = this.bodyNode.element(at);
     const quat = this.bodyNode.element(at.add(1));
@@ -820,6 +782,14 @@ export class WorldV2Renderer {
       .and(isHidden.not());
 
     if (!vehicle) match = match.and(bitAnd(flagsU, uint(BodyFlag.Car)).equal(uint(0)));
+    // A building piece the kit lists, intact and within the kit's distance, is drawn by its kit mesh
+    // instead (the same test, against the same eye, as kit-meshes.ts makes; building-kit.ts drawnBy).
+    if (!vehicle && !glazing && targetShapeId === SHAPE_OBB) {
+      const listed: N = attribute('aKitListed', 'float').greaterThan(0.5);
+      const near: N = length(pos.sub(this.kit.uEye)).lessThanEqual(this.kit.kitDistance);
+      const intact: N = bitAnd(flagsU, uint(BodyFlag.FracturedChunk)).equal(uint(0));
+      match = match.and(listed.and(near).and(intact).not());
+    }
     let localScaled: N = positionGeometry.mul(halfExtents);
     if (vehicle) {
       const restHalfZ: N = attribute('aVehicleRestHalfZ', 'float');
@@ -869,6 +839,10 @@ export class WorldV2Renderer {
     const vThermal: N = varying(vec3(heatF, isFracChunkF, isBurntF));
     const vLocal: N = varying(localScaled);
     const vHalf: N = varying(halfExtents);
+    // Building pieces wear the scanned textures, mapped in the body's own frame.
+    const textured = !vehicle && !glazing;
+    const vBodyNormal: N = textured ? varying(localNormal) : null;
+    const vBodyQuat: N = textured ? varying(quat) : null;
 
     const material = vehicle ? new THREE.MeshPhysicalNodeMaterial() : new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(match, worldPos, vec3(0, 0, -5000));
@@ -896,7 +870,7 @@ export class WorldV2Renderer {
       const eye: N = normalize(cameraPosition.sub(positionWorld));
       const reflected: N = reflect(eye.negate(), n);
       const grazing: N = pow(float(1).sub(abs(dot(n, eye))), 3.0);
-      const sky: N = evaluateSkyColor(reflected, this.uSunDir, false);
+      const sky: N = skyColor(reflected, this.uSunDir, false);
       const reflection: N = mix(vec3(0.11, 0.11, 0.10), sky, smoothstep(-0.06, 0.28, reflected.z));
       material.colorNode = vec3(0.024, 0.046, 0.052);
       material.emissiveNode = reflection.mul(vec3(0.40, 0.53, 0.60)).mul(grazing.mul(0.65).add(0.30));
@@ -943,50 +917,48 @@ export class WorldV2Renderer {
     );
     const staticGrey: N = vec3(0.36, 0.37, 0.40).mul(grain);
 
-    // Architectural concrete, steel, core, partition, asphalt
-    const steelCol: N = mix(hexVec3('#3a434d'), hexVec3('#495461'), vHash.mul(0.6)).mul(
-      grit.mul(0.14).add(0.93),
-    );
-    const coreCol: N = hexVec3('#7d776e').mul(grain);
-    const concreteSlabCol: N = mix(hexVec3('#a7a095'), hexVec3('#968f84'), vHash.mul(0.45)).mul(fineGrain);
-    const partitionCol: N = hexVec3('#e2ddd3').mul(grit.mul(0.08).add(0.96));
+    // The scans in the body's own frame: one projection per box face, a blend of three on the
+    // faceted hulls, so they stay on a piece as it falls. Only hulls show broken faces, and steel
+    // never fractures into hulls.
+    const T = this.textures;
+    const isHullShape = targetShapeId !== SHAPE_OBB;
+    let scans: { precast: N; drywall: N; steel: N | null; broken: N | null; pcBump: N; dwBump: N; stBump: N | null; brBump: N | null } | null = null;
+    if (textured) {
+      const project = isHullShape ? triplanar : boxProject;
+      const pc = project(T.precast, vLocal, vBodyNormal);
+      const dw = project(T.drywall, vLocal, vBodyNormal);
+      const st = isHullShape ? null : project(T.steel, vLocal, vBodyNormal);
+      const br = isHullShape ? project(T.broken, vLocal, vBodyNormal) : null;
+      const one: N = vec3(1, 1, 1);
+      scans = {
+        precast: toneKeepHue(T.precast, pc.albedo, one),
+        drywall: toneGrey(T.drywall, dw.albedo, one),
+        steel: st ? toneGrey(T.steel, st.albedo, one) : null,
+        broken: br ? toneKeepHue(T.broken, br.albedo, one) : null,
+        pcBump: pc.bump,
+        dwBump: dw.bump,
+        stBump: st ? st.bump : null,
+        brBump: br ? br.bump : null,
+      };
+    }
+    const precastScan: N = scans ? scans.precast : fineGrain;
+
+    // Architectural concrete, painted steel, core, partition, asphalt
+    const steelCol: N = scans?.steel
+      ? vec3(0.3, 0.31, 0.32).mul(scans.steel).mul(float(0.94).add(vHash.mul(0.12)))
+      : vec3(0.3, 0.31, 0.32).mul(grit.mul(0.14).add(0.93));
+    const coreCol: N = vec3(0.47, 0.45, 0.42).mul(precastScan);
+    const concreteSlabCol: N = vec3(0.55, 0.53, 0.5).mul(precastScan).mul(float(0.95).add(vHash.mul(0.1)));
+    const partitionCol: N = vec3(0.78, 0.76, 0.72).mul(scans ? scans.drywall : grit.mul(0.08).add(0.96));
     const asphaltCol: N = hexVec3('#26272a').mul(grit.mul(0.42).add(0.76));
 
-    // Six architectural concrete and brick facade tones (linear RGB matching pieces.ts):
-    // 0: warm limestone concrete, 1: tan architectural concrete, 2: desert sandstone concrete,
-    // 3: terracotta red brick, 4: ochre-buff brick, 5: dark russet brick
-    let facadeToneCol: N = vec3(0.64, 0.61, 0.55);
-    facadeToneCol = select(abs(vPaint.sub(1.0)).lessThan(0.4), vec3(0.60, 0.53, 0.43), facadeToneCol);
-    facadeToneCol = select(abs(vPaint.sub(2.0)).lessThan(0.4), vec3(0.68, 0.60, 0.46), facadeToneCol);
-    facadeToneCol = select(abs(vPaint.sub(3.0)).lessThan(0.4), vec3(0.42, 0.17, 0.11), facadeToneCol);
-    facadeToneCol = select(abs(vPaint.sub(4.0)).lessThan(0.4), vec3(0.60, 0.45, 0.28), facadeToneCol);
-    facadeToneCol = select(abs(vPaint.sub(5.0)).lessThan(0.4), vec3(0.27, 0.14, 0.10), facadeToneCol);
-
-    // Coursed brick on brick facades (paintId 3..5): 75 mm courses of 225 mm stretchers in running
-    // bond, the mortar faded out with distance so it never shimmers. Clean concrete otherwise.
-    const isBrickFacade: N = isFacade.and(vPaint.greaterThan(2.5));
-    const viewDist: N = length(cameraPosition.sub(positionWorld));
-    const brickRow: N = floor(vLocal.z.mul(13.3));
-    const brickRun: N = vLocal.x.add(vLocal.y).mul(4.44).add(brickRow.mul(0.5));
-    const brickU: N = fract(brickRun);
-    const brickV: N = fract(vLocal.z.mul(13.3));
-    const mortarEdge: N = max(
-      smoothstep(0.05, 0.02, min(brickU, float(1.0).sub(brickU))),
-      smoothstep(0.15, 0.05, min(brickV, float(1.0).sub(brickV))),
-    ).mul(float(1).sub(smoothstep(22.0, 55.0, viewDist)));
-    const hash1 = (x: N): N => fract(sin(x.mul(127.1).add(vHash.mul(311.7))).mul(43758.5453));
-    const brickTone: N = hash1(floor(brickRun).add(brickRow.mul(57.0))).sub(0.5).mul(0.12).add(1.0);
-    const brickShade: N = facadeToneCol
-      .mul(fineGrain)
-      .mul(brickTone)
-      .mul(float(0.92).add(vHash.mul(0.16)));
-    const brickWithMortar: N = mix(brickShade, vec3(0.36, 0.33, 0.29), mortarEdge.mul(0.55));
-    const concreteFacadeCol: N = facadeToneCol
-      .mul(fineGrain)
-      .mul(float(0.94).add(vHash.mul(0.12)));
-    let facadeCol: N = select(isBrickFacade, brickWithMortar, concreteFacadeCol);
-    let facadeRough: N = select(isBrickFacade, float(0.88), float(0.82));
+    // Every building is pale precast: three close tones keyed off its paint id.
+    const facadeToneCol: N = precastToneNode(vPaint);
+    const concreteFacadeCol: N = facadeToneCol.mul(precastScan).mul(float(0.94).add(vHash.mul(0.12)));
+    let facadeCol: N = concreteFacadeCol;
+    let facadeRough: N = float(0.82);
     let facadeMetal: N = float(0.03);
+    const hash1 = (x: N): N => fract(sin(x.mul(127.1).add(vHash.mul(311.7))).mul(43758.5453));
     let plantCol: N = steelCol;
     let plantRough: N = float(0.36);
     let plantMetal: N = float(0.48);
@@ -1014,7 +986,9 @@ export class WorldV2Renderer {
       const isBand: N = isFacade.and(intact).and(halfAlong.greaterThan(1.5)).and(hz.lessThan(0.55));
       const isParapet: N = isBand.and(thin.greaterThan(0.105));
       const isSpandrel: N = isBand.and(isParapet.not());
-      const isCurtainBand: N = isSpandrel.and(thin.lessThan(0.075));
+      // (only the glass towers keep curtain-wall bands; every other building's are precast)
+      const glassTower: N = varying(attribute('aGlassTower', 'float')).greaterThan(0.5);
+      const isCurtainBand: N = isSpandrel.and(thin.lessThan(0.075)).and(glassTower);
       const isSill: N = isSpandrel.and(hz.greaterThan(0.4));
       const isPier: N = isFacade.and(intact).and(halfAlong.lessThan(0.3)).and(hz.greaterThan(1.0));
       isPlant = isSteel.and(intact).and(hz.greaterThan(0.55)).and(hz.lessThan(1.0)).and(thin.greaterThan(0.5));
@@ -1026,7 +1000,7 @@ export class WorldV2Renderer {
       const pitch: N = select(isParapet, float(3.0), halfAlong.mul(2.0 / 3.0));
       const toJoint: N = abs(fract(along.add(halfAlong).div(pitch).add(0.5)).sub(0.5)).mul(pitch);
       const joint: N = float(1).sub(smoothstep(0.006, 0.014, toJoint))
-        .mul(on(isBand.and(isBrickFacade.not()).and(isCurtainBand.not())));
+        .mul(on(isBand.and(isCurtainBand.not())));
       // Pier flutes and rusticated block joints.
       const flute: N = float(1).sub(smoothstep(0.008, 0.016, abs(faceCoord)))
         .add(float(1).sub(smoothstep(0.005, 0.011, abs(fract(zl.div(1.19).add(0.5)).sub(0.5)).mul(1.19))))
@@ -1038,32 +1012,29 @@ export class WorldV2Renderer {
       const footGrime: N = float(1).sub(smoothstep(0.0, 0.3, fromBottom));
       const weather: N = float(1).sub(streak.mul(0.08)).sub(footGrime.mul(0.07));
 
-      // Stone sills and lintels on brick, a drip groove under concrete sills, the soffit shadow at
-      // each window head, and a pressed metal coping on parapets.
-      const stoneCol: N = vec3(0.67, 0.63, 0.56).mul(fineGrain);
-      const brickSillCap: N = isSill.and(isBrickFacade).and(fromTop.lessThan(0.07));
-      const brickLintel: N = isSpandrel.and(isSill.not()).and(isBrickFacade).and(fromBottom.lessThan(0.15));
-      const dripTop: N = select(isBrickFacade, float(0.07), float(0.035));
+      // A drip groove under each sill, the soffit shadow at each window head, and a pressed metal
+      // coping on parapets.
+      const dripTop: N = float(0.035);
       const drip: N = on(isSill.and(wall).and(fromTop.greaterThan(dripTop)).and(fromTop.lessThan(dripTop.add(0.02))));
       const soffit: N = on(isSpandrel.and(isSill.not()).and(wall)).mul(float(1).sub(smoothstep(0.0, 0.05, fromBottom)));
       const coping: N = isParapet.and(fromTop.lessThan(0.06));
       const copingDrip: N = on(isParapet.and(wall).and(fromTop.greaterThan(0.06)).and(fromTop.lessThan(0.08)));
 
-      let detailed: N = select(brickSillCap.or(brickLintel), stoneCol, facadeCol);
+      let detailed: N = facadeCol;
       detailed = detailed.mul(float(1).sub(joint.mul(0.5))).mul(float(1).sub(flute.mul(0.4)));
       detailed = detailed.mul(float(1).sub(drip.mul(0.45))).mul(float(1).sub(soffit.mul(0.35)))
         .mul(float(1).sub(copingDrip.mul(0.4)));
       detailed = select(coping, vec3(0.52, 0.53, 0.52).mul(grit.mul(0.08).add(0.94)), detailed);
 
-      // Curtain-wall spandrels: painted aluminium panels between anodized mullion and transom caps.
+      // A glass tower's far curtain-wall bands, as its cw_head kit part: dark spandrel glass between
+      // aluminium transom caps and end plates.
       const toMullion: N = abs(fract(along.div(halfAlong).add(0.5)).sub(0.5)).mul(halfAlong);
-      const cap: N = isCurtainBand.and(toMullion.lessThan(0.035).or(fromTop.lessThan(0.03)).or(fromBottom.lessThan(0.03)));
-      const curtainPanel: N = mix(facadeToneCol.mul(0.62), vec3(0.20, 0.22, 0.24), 0.35).mul(grit.mul(0.05).add(0.97));
-      detailed = select(isCurtainBand, select(cap, vec3(0.30, 0.31, 0.32), curtainPanel), detailed);
+      const cap: N = isCurtainBand.and(toMullion.lessThan(0.04).or(fromTop.lessThan(0.05)).or(fromBottom.lessThan(0.05)));
+      const curtainPanel: N = vec3(0.05, 0.065, 0.075).mul(grit.mul(0.05).add(0.97));
+      detailed = select(isCurtainBand, select(cap, vec3(0.4, 0.42, 0.44), curtainPanel), detailed);
       facadeCol = detailed.mul(select(isCurtainBand.or(coping), float(1), weather));
-      facadeRough = select(isCurtainBand, select(cap, float(0.30), float(0.40)),
-        select(coping, float(0.42), select(brickSillCap.or(brickLintel), float(0.74), facadeRough)));
-      facadeMetal = select(isCurtainBand, select(cap, float(0.85), float(0.45)), select(coping, float(0.6), facadeMetal));
+      facadeRough = select(isCurtainBand, select(cap, float(0.38), float(0.12)), select(coping, float(0.42), facadeRough));
+      facadeMetal = select(isCurtainBand, select(cap, float(0.35), float(0.1)), select(coping, float(0.6), facadeMetal));
 
       // Rooftop plant: galvanized casings with louvred intakes, seams, and two fan grilles on top.
       const galv: N = vec3(0.56, 0.58, 0.58).mul(grit.mul(0.10).add(0.92));
@@ -1094,8 +1065,7 @@ export class WorldV2Renderer {
       const ink: N = stencilInkNode(this.digitAtlas, inkU, inkV, inkB.y, inkB.x.sub(1.0))
         .mul(on(inkB.x.greaterThan(0.5).and(facesOut).and(isFacade)))
         .mul(grit.mul(0.18).add(0.78));
-      const darkTone: N = dot(facadeToneCol, vec3(0.3333)).lessThan(0.3);
-      facadeCol = mix(facadeCol, select(darkTone, vec3(0.72, 0.70, 0.64), vec3(0.05, 0.05, 0.055)), ink);
+      facadeCol = mix(facadeCol, vec3(0.05, 0.05, 0.055), ink);
       facadeRough = mix(facadeRough, float(0.9), ink);
       facadeMetal = mix(facadeMetal, float(0.0), ink);
 
@@ -1215,9 +1185,23 @@ export class WorldV2Renderer {
     naturalCol = select(isCar, carCol, naturalCol);
     naturalCol = mix(naturalCol, vec3(0.60, 0.53, 0.43).mul(grit.mul(0.1).add(0.95)), dustCover);
 
-    // Freshly fractured Voronoi sub-chunks expose rougher, slightly brighter dusty interior aggregate.
-    const rawAggregate: N = naturalCol.mul(grit.mul(0.28).add(0.82)).add(vec3(0.045, 0.040, 0.034));
-    naturalCol = mix(naturalCol, rawAggregate, vFracChunk.mul(0.55));
+    // Fracture faces. A chunk keeps its parent's thin axis (fracture.ts splits a piece across its
+    // two long axes), so a hull face whose normal lies along that axis is the parent's own surface,
+    // and every other face is broken: concrete shows its aggregate, drywall its pale gypsum core.
+    let fractureFace: N = vFracChunk.mul(0.55);
+    if (scans?.broken) {
+      const thinX: N = vHalf.x.lessThanEqual(vHalf.y).and(vHalf.x.lessThanEqual(vHalf.z));
+      const thinY: N = thinX.not().and(vHalf.y.lessThanEqual(vHalf.z));
+      const nThin: N = abs(select(thinX, vBodyNormal.x, select(thinY, vBodyNormal.y, vBodyNormal.z)));
+      fractureFace = vFracChunk.mul(float(1).sub(smoothstep(0.72, 0.82, nThin)));
+      const brokenTone: N = select(isPartition, vec3(0.8, 0.78, 0.74).mul(dot(scans.broken, vec3(0.3333)).mul(0.5).add(0.5)),
+        vec3(0.52, 0.49, 0.44).mul(scans.broken));
+      naturalCol = mix(naturalCol, brokenTone, fractureFace);
+    } else {
+      // (cars and the box chunks: rougher, slightly brighter dusty aggregate)
+      const rawAggregate: N = naturalCol.mul(grit.mul(0.28).add(0.82)).add(vec3(0.045, 0.040, 0.034));
+      naturalCol = mix(naturalCol, rawAggregate, fractureFace);
+    }
     naturalCol = select(vBurnt, burntCol, naturalCol);
 
     let rough: N = float(0.92);
@@ -1226,16 +1210,17 @@ export class WorldV2Renderer {
     rough = select(isFacade, facadeRough, rough);
     rough = select(isPartition, float(0.94), rough);
     rough = select(isAsphalt, float(0.82), rough);
-    rough = select(isSteel, select(isPlant, plantRough, float(0.36)), rough);
+    // (structural steel is painted: a grey dielectric coat, not bare metal)
+    rough = select(isSteel, select(isPlant, plantRough, float(textured ? 0.55 : 0.36)), rough);
     rough = select(isProp, float(0.42), rough);
     rough = select(isCar, carRough, rough);
-    rough = mix(rough, float(0.95), vFracChunk.mul(0.5));
+    rough = mix(rough, float(0.95), fractureFace);
     rough = select(vBurnt, burntRough, rough);
 
     let metal: N = float(0.02);
     metal = select(isFacade, facadeMetal, metal);
     metal = select(isPartition, float(0.0), metal);
-    metal = select(isSteel, select(isPlant, plantMetal, float(0.48)), metal);
+    metal = select(isSteel, select(isPlant, plantMetal, float(textured ? 0.05 : 0.48)), metal);
     metal = select(isProp, float(0.62), metal);
     metal = select(isCar, carMetal, metal);
     metal = select(vBurnt, burntMetal, metal);
@@ -1257,6 +1242,17 @@ export class WorldV2Renderer {
     const blackbodyEmissive: N = select(vBurnt, burntEmber, whiteHotTip.mul(heatOn).mul(heatMod)
       .mul(select(isCar, float(0.18), float(1))).add(carEmissive));
 
+    if (scans) {
+      // The scans' normal maps tilt the body-frame normal (the box's rounded arris, or the hull's facet).
+      let bump: N = select(isPartition, scans.dwBump.mul(0.25), scans.pcBump.mul(0.55));
+      if (scans.stBump) bump = select(isSteel.and(isPlant.not()), scans.stBump.mul(0.3), bump);
+      if (scans.brBump) bump = mix(bump, scans.brBump.mul(0.9), fractureFace);
+      const building: N = isFacade.or(isConcrete).or(isCore).or(isPartition).or(isSteel.and(isPlant.not()));
+      const baseLocal: N = architecture ? architecture.normal : vBodyNormal;
+      const tilted: N = normalize(baseLocal.add(select(building, bump, vec3(0, 0, 0))));
+      material.normalNode = transformNormalToView(normalize(rotateByQuat(vBodyQuat, tilted)));
+    }
+
     material.colorNode = naturalCol;
     material.emissiveNode = blackbodyEmissive;
     material.roughnessNode = rough;
@@ -1274,6 +1270,9 @@ export class WorldV2Renderer {
     this.inkAttrB = new THREE.InstancedBufferAttribute(new Float32Array(this.maxBodies * 4), 4);
     obbGeom.setAttribute('aInkA', this.inkAttrA);
     obbGeom.setAttribute('aInkB', this.inkAttrB);
+    // Per body: listed by the kit (it draws the piece while near), and a glass tower's piece.
+    obbGeom.setAttribute('aKitListed', this.kit.listedAttr);
+    obbGeom.setAttribute('aGlassTower', this.kit.glassTowerAttr);
     this.disposables.push(this.digitAtlas);
     const obbMesh = new THREE.Mesh(obbGeom, this.createBodyMaterial(SHAPE_OBB));
     obbMesh.frustumCulled = false;
@@ -1290,6 +1289,7 @@ export class WorldV2Renderer {
       hullMesh.frustumCulled = false;
       hullMesh.castShadow = true;
       hullMesh.receiveShadow = true;
+      hullMesh.layers.set(AO_PREPASS_SKIP);
       this.scene.add(hullMesh);
       this.shapeGeometries.push(hullGeom);
       this.disposables.push(hullGeom);
@@ -1310,6 +1310,7 @@ export class WorldV2Renderer {
       mesh.frustumCulled = false;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      mesh.layers.set(AO_PREPASS_SKIP);
       this.scene.add(mesh);
       this.vehicleMeshes.push(mesh);
     }
@@ -1383,11 +1384,13 @@ export class WorldV2Renderer {
     mesh.frustumCulled = false;
     mesh.castShadow = false;
     mesh.receiveShadow = true;
+    mesh.layers.set(AO_PREPASS_SKIP);
     this.scene.add(mesh);
     this.debrisGeometry = geom;
     this.disposables.push(geom, mat);
 
-    this.glassDebrisMesh = createGlassDebrisMesh(this.debrisNode, this.uSunDir, evaluateSkyColor, rotateByEuler);
+    this.glassDebrisMesh = createGlassDebrisMesh(this.debrisNode, this.uSunDir, skyColor, rotateByEuler);
+    this.glassDebrisMesh.layers.set(AO_PREPASS_SKIP);
     this.scene.add(this.glassDebrisMesh);
     this.disposables.push(this.glassDebrisMesh.geometry, this.glassDebrisMesh.material);
   }
@@ -1800,14 +1803,14 @@ export class WorldV2Renderer {
       0.0,
     ).mul(0.009);
     const reflDir: N = normalize(reflect(viewDir, nrm).add(wobble));
-    const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
+    const skyRefl: N = skyColor(reflDir, this.uSunDir, false);
     const face: N = wgslFn(reflectedFacadeSource)(
       texture(this.reflectionBuildings.texture), positionWorld, reflDir,
       varying(attribute('aGlassOwner', 'float')), this.uSunDir,
     );
     // Mirror the district's six-metre bays and actual curtain, ribbon and punched window bands.
     const style: N = floor(face.z.div(8));
-    const exteriorTone: N = facadeToneNode(face.z.sub(style.mul(8)));
+    const exteriorTone: N = precastToneNode(face.z.sub(style.mul(8)));
     const bay: N = abs(fract(face.x.div(6)).sub(0.5)).mul(6);
     const floorZ: N = fract(face.y.div(3.6)).mul(3.6);
     const punched: N = style.equal(1);
@@ -1824,16 +1827,17 @@ export class WorldV2Renderer {
 
     // Coated curtain-wall glass is the most reflective and the most tinted; flats and lobbies use
     // clear glass. Schlick Fresnel from each type's reflectance at normal incidence.
-    const f0: N = select(street, float(0.05), select(curtain, float(0.20), select(apartment, float(0.06), float(0.10))));
+    const f0: N = select(street, float(0.05), select(curtain, float(0.24), select(apartment, float(0.07), float(0.12))));
     const schlick: N = f0.add(float(1).sub(f0).mul(pow(float(1).sub(ndotv), 5.0)));
-    const transmit: N = select(street, float(0.9), select(curtain, float(0.45), select(apartment, float(0.85), float(0.72))));
-    const reflTint: N = select(curtain, vec3(0.70, 0.84, 0.90), vec3(0.92, 0.95, 0.96));
+    // (the golden sky and daylit rooms are bright: the coated glass passes less and tints more than clear glass)
+    const transmit: N = select(street, float(0.8), select(curtain, float(0.28), select(apartment, float(0.65), float(0.5))));
+    const reflTint: N = select(curtain, vec3(0.6, 0.74, 0.82), vec3(0.85, 0.9, 0.93));
     const glassTint: N = vec3(0.56, 0.78, 0.88);
     const glassBodyCol: N = vec3(0.02, 0.03, 0.035);
     const crackGlint: N = vec3(0.11, 0.15, 0.19).mul(crackMask).mul(fresnel.mul(0.75).add(0.25));
 
     const reflectionOut: N = exterior.mul(reflTint).mul(schlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(schlick.mul(0.6).add(0.4)));
-    const roomSeen: N = behindGlass.mul(vec3(0.62, 0.74, 0.77)).mul(transmit)
+    const roomSeen: N = behindGlass.mul(vec3(0.5, 0.6, 0.63)).mul(transmit)
       .mul(float(1).sub(schlick)).mul(float(1).sub(crackMask.mul(0.5)));
     const reflectionIn: N = skyRefl.mul(glassTint).mul(fresnel).mul(0.78).add(vec3(1.8, 1.65, 1.4).mul(sunSpec));
     const glassEmissive: N = select(outside, reflectionOut.add(roomSeen), reflectionIn)
@@ -1854,7 +1858,7 @@ export class WorldV2Renderer {
     // number across the storey the district reserves for it. It is still glass and breaks as glass.
     const vInk: N = varying(attribute('aGlassInk', 'vec4'));
     const inkCode: N = vInk.z.sub(floor(vInk.z.div(128.0)).mul(128.0));
-    const infillTone: N = facadeToneNode(floor(vInk.z.div(128.0)));
+    const infillTone: N = precastToneNode(floor(vInk.z.div(128.0)));
     const infillInk: N = stencilInkNode(this.digitAtlas, vInk.x.add(xm), vInk.y.add(ym), vInk.w, inkCode.sub(1.0));
     const infillJoint: N = on(edge.lessThan(0.012));
     let infillCol: N = infillTone.mul(0.9).mul(float(1).sub(infillJoint.mul(0.5)));
@@ -1900,6 +1904,7 @@ export class WorldV2Renderer {
     mesh.frustumCulled = false;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
+    mesh.layers.set(AO_PREPASS_SKIP);
     this.scene.add(mesh);
     this.rebarMesh = mesh;
     this.disposables.push(cyl, mat);
@@ -2165,11 +2170,16 @@ export class WorldV2Renderer {
   }
 
   setBodyCount(n: number): void {
-    const clamped = Math.max(0, Math.min(n | 0, this.maxBodies));
-    for (const geom of this.shapeGeometries) {
-      geom.instanceCount = clamped;
-    }
+    this.bodyCount = Math.max(0, Math.min(n | 0, this.maxBodies));
+    this.shapeGeometries.forEach((geom, shape) => {
+      // Fracture chunks (every hull-shaped body) are appended after the district's spawn bodies, all
+      // boxes, so each hull mesh draws only the bodies from there on: none until something breaks.
+      geom.instanceCount = shape === SHAPE_OBB ? this.bodyCount : Math.max(0, this.bodyCount - this.uFirstChunkBody.value);
+    });
   }
+  private bodyCount = 0;
+  /** The first body that can be a fracture chunk: the count of the district's spawn bodies. */
+  private readonly uFirstChunkBody = uniform(0, 'uint');
 
   setDebrisCount(n: number): void {
     const instances = Math.max(0, Math.min(n | 0, this.maxDebris));
@@ -2264,6 +2274,10 @@ export class WorldV2Renderer {
     });
     this.inkAttrA.needsUpdate = true;
     this.inkAttrB.needsUpdate = true;
+    this.uFirstChunkBody.value = source.bodies.length;
+    this.setBodyCount(this.bodyCount);
+    const towers = pickGlassTowers(source.buildings.map((b) => ({ ...b.spec, center: b.data.center })), source.seed);
+    this.kit.build(source.buildings, towers, source.bodies, inkA, inkB);
     // Re-derive pane roles and re-upload the glass on the next sync.
     this.paneRoleSource = null;
     this.lastGlassVersion = -1;
@@ -2531,7 +2545,13 @@ export class WorldV2Renderer {
 
   render(camera: THREE.Camera): void {
     this.dome.position.copy(camera.position);
-    this.renderer.render(this.scene, camera);
+    this.kit.update(camera);
+    this.post.render(camera);
+  }
+
+  /** What the kit drew from and how many of each node it lists now, for the tools. */
+  kitReport(): ReturnType<KitMeshes['report']> {
+    return this.kit.report();
   }
 
   resize(width: number, height: number): void {
