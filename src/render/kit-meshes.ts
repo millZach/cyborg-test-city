@@ -512,28 +512,48 @@ export interface KitFragmentSource {
   meshes: Map<string, KitGeometryData>;
 }
 
-interface FragmentList {
-  shapeId: number;
+/** Fragments farther than this (m) from the eye are drawn as their planar physics cell, not their detailed mesh. */
+export const FRAGMENT_DETAIL_DISTANCE = 60;
+/** How far (m) beyond the cut a fragment's spawn place may lie and still be listed for detail: it may have flown nearer. */
+const FRAGMENT_LIST_MARGIN = 30;
+
+/** One drawn list: a mesh and its per-instance attributes (body, parent, quarter, shape; the parent's ink). */
+interface FragmentDraw {
   geometry: THREE.InstancedBufferGeometry;
   mesh: THREE.Mesh;
-  /** Per instance: body, parent body, quarter turn, shape id. */
   a: THREE.InstancedBufferAttribute;
   inkA: THREE.InstancedBufferAttribute;
   inkB: THREE.InstancedBufferAttribute;
   count: number;
 }
 
-/** A fragment's planar physics cell as a kit-frame mesh, for a fragment the GLB lacks. */
+/** Every body of one fragment: drawn as the planar cell (all of them) and the detailed mesh (those near). */
+interface FragmentList {
+  far: FragmentDraw;
+  near: FragmentDraw;
+  /** Per instance, 12 floats: body, parent, quarter, shape, ink A (4), ink B (4); and its spawn place. */
+  rows: number[];
+  at: number[];
+}
+
+/**
+ * A fragment's planar physics cell as a kit-frame mesh: the far drawing of every fragment, and the
+ * near one of a fragment the GLB lacks. Faces on the part's own box keep the precast surface; faces
+ * on a cut are broken concrete.
+ */
 function cellGeometry(lib: KitHullLibrary, shapeId: number): KitGeometryData {
   const shape = kitFragmentShape(lib, shapeId)!;
   const t = lib.hulls.templates[shapeId - 1];
-  const p: number[] = [], n: number[] = [];
+  const p: number[] = [], n: number[] = [], m: number[] = [];
+  const fracture = KIT_MATERIALS.indexOf('fracture');
   for (const f of t.faces) {
+    const onBox = Math.max(Math.abs(f.normal[0]), Math.abs(f.normal[1]), Math.abs(f.normal[2])) > 0.9999;
     for (let i = 1; i < f.verts.length - 1; i++) {
       for (const k of [f.verts[0], f.verts[i], f.verts[i + 1]]) {
         const v = t.verts[k];
         p.push(shape.com[0] + v[0] * shape.half[0], shape.com[1] + v[1] * shape.half[1], shape.com[2] + v[2] * shape.half[2]);
         n.push(f.normal[0] / shape.half[0], f.normal[1] / shape.half[1], f.normal[2] / shape.half[2]);
+        m.push(onBox ? 0 : fracture);
       }
     }
   }
@@ -546,17 +566,21 @@ function cellGeometry(lib: KitHullLibrary, shapeId: number): KitGeometryData {
     positions: new Float32Array(p),
     normals: new Float32Array(n),
     uvs: new Float32Array(count * 2),
-    colors: new Float32Array(count * 3).map((_, i) => (i % 3 === 0 ? 1 : 0)),
-    materials: new Float32Array(count),
+    colors: new Float32Array(count * 3).map((_, i) => (i % 3 === 0 ? 0.9 : 0)),
+    materials: new Float32Array(m),
     index: null,
   };
 }
 
 /**
- * Draws every authored fragment body with its fragment's detailed mesh: the kit's outer surface
- * where the part was finished, broken concrete and rebar where it was cut. One instanced mesh per
- * fragment shape, listing only the bodies of that shape (world-v2.ts tells it which, as they
- * spawn), all sharing one material so a break mid-collapse never compiles a pipeline.
+ * Draws every authored fragment body: near the eye with its fragment's detailed mesh (the kit's
+ * outer surface where the part was finished, jagged broken concrete and rebar where it was cut),
+ * farther than FRAGMENT_DETAIL_DISTANCE as its planar physics cell. Per fragment (its four
+ * quarter-turn shapes together) one list for each, holding only the bodies of that fragment
+ * (world-v2.ts tells it which, as they spawn). The near lists are rebuilt as the eye moves, from
+ * the fragments' spawn places; the shaders make the exact cut on the live position, so a fragment
+ * is drawn once. Every list shares one material per drawing, warmed at load, so a break
+ * mid-collapse never compiles a pipeline.
  *
  * The vertex stage stretches the mesh as the kit stretches its node (k = the body's live half
  * extents over the fragment's nominal ones) about the fragment's centre of mass, and poses it by
@@ -564,78 +588,161 @@ function cellGeometry(lib: KitHullLibrary, shapeId: number): KitGeometryData {
  * fragment wears exactly the texture, wear, staining and number the panel had where it came from.
  */
 export class KitFragmentMeshes {
-  private readonly lists = new Map<number, FragmentList>();
+  private readonly lists = new Map<string, FragmentList>();
   private readonly geometries = new Map<string, Record<string, THREE.BufferAttribute | null>>();
-  private material: THREE.MeshStandardNodeMaterial | null = null;
+  private readonly materials: { near: THREE.MeshStandardNodeMaterial | null; far: THREE.MeshStandardNodeMaterial | null } = { near: null, far: null };
   private total = 0;
+  private readonly listedAt = new THREE.Vector3(1e9, 1e9, 1e9);
+  /** Frames left in which every list is drawn (its one hidden instance), so each sets up while the city loads. */
+  private warmFrames = 8;
 
   constructor(
     private readonly opts: KitMeshesOptions,
     private readonly source: KitFragmentSource,
     private readonly ink: () => { a: Float32Array; b: Float32Array } | null,
-  ) {}
+    /** The eye the detail cut is measured from (KitMeshes.uEye, set every frame). */
+    private readonly uEye: N,
+  ) {
+    this.warm();
+  }
 
-  /** Bodies that have just spawned as fragments, each with the body it broke from. */
-  add(frags: readonly { body: number; shapeId: number; parent: number }[]): void {
-    const touched = new Map<FragmentList, number>();
+  /**
+   * Every list is made now, each with one permanent hidden instance in slot 0 (body 0, the
+   * kinematic proxy, never drawn: its shape id cannot match), and all are drawn for the first few
+   * frames: the materials, their shadow pipelines and every mesh's bindings are set up while the
+   * city loads, not on the frame a piece first breaks (hitches of 0.1 to 1.5 s, measured).
+   */
+  private warm(): void {
+    for (const node of Object.keys(this.source.lib.sets) as (keyof KitHullLibrary['sets'])[]) {
+      for (const shape of this.source.lib.sets[node][0]) {
+        const l = this.list(shape.shapeId);
+        if (!l) continue;
+        for (const d of [l.far, l.near]) {
+          (d.a.array as Float32Array).set([0, 0, 0, 65535], 0);
+          d.count = 1;
+          d.geometry.instanceCount = 1;
+          d.mesh.visible = true;
+        }
+      }
+    }
+  }
+
+  /** Bodies that have just spawned as fragments, each with the body it broke from and where. */
+  add(frags: readonly { body: number; shapeId: number; parent: number; pos: readonly [number, number, number] }[]): void {
     const ink = this.ink();
+    const eye = this.listedAt;
+    const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
+    const touched = new Map<FragmentDraw, number>();
+    const push = (d: FragmentDraw, row: ArrayLike<number>) => {
+      if (d.count >= d.a.count) this.grow(d);
+      const i = d.count++;
+      if (!touched.has(d)) touched.set(d, i);
+      (d.a.array as Float32Array).set([row[0], row[1], row[2], row[3]], i * 4);
+      (d.inkA.array as Float32Array).set([row[4], row[5], row[6], row[7]], i * 4);
+      (d.inkB.array as Float32Array).set([row[8], row[9], row[10], row[11]], i * 4);
+    };
     for (const f of frags) {
       const shape = kitFragmentShape(this.source.lib, f.shapeId);
-      if (!shape) continue;
-      const l = this.list(f.shapeId);
-      if (!l) continue;
-      if (l.count >= l.a.count) this.grow(l);
-      const i = l.count++;
-      if (!touched.has(l)) touched.set(l, i);
-      (l.a.array as Float32Array).set([f.body, f.parent, shape.quarter, f.shapeId], i * 4);
+      const l = shape ? this.list(f.shapeId) : null;
+      if (!shape || !l) continue;
+      const row = [f.body, f.parent, shape.quarter, f.shapeId, 0, 0, 0, 0, 0, 0, 0, 0];
       if (ink) {
-        (l.inkA.array as Float32Array).set(ink.a.subarray(f.parent * 4, f.parent * 4 + 4), i * 4);
-        (l.inkB.array as Float32Array).set(ink.b.subarray(f.parent * 4, f.parent * 4 + 4), i * 4);
+        for (let c = 0; c < 4; c++) {
+          row[4 + c] = ink.a[f.parent * 4 + c];
+          row[8 + c] = ink.b[f.parent * 4 + c];
+        }
       }
+      l.rows.push(...row);
+      l.at.push(f.pos[0], f.pos[1], f.pos[2]);
+      push(l.far, row);
+      const dx = f.pos[0] - eye.x, dy = f.pos[1] - eye.y, dz = f.pos[2] - eye.z;
+      if (dx * dx + dy * dy + dz * dz <= reach2) push(l.near, row);
       this.total++;
     }
-    for (const [l, from] of touched) {
-      for (const attr of [l.a, l.inkA, l.inkB]) {
-        attr.clearUpdateRanges();
-        attr.addUpdateRange(from * 4, (l.count - from) * 4);
-        attr.needsUpdate = true;
+    for (const [d, from] of touched) this.upload(d, from);
+  }
+
+  /** Relist the detailed fragments near the eye once it has moved far enough (as KitMeshes.update). */
+  update(eye: THREE.Vector3): void {
+    if (this.warmFrames > 0 && --this.warmFrames === 0) {
+      for (const l of this.lists.values()) for (const d of [l.far, l.near]) d.mesh.visible = d.count > 1;
+    }
+    if (eye.distanceToSquared(this.listedAt) < KIT_RELIST_STEP * KIT_RELIST_STEP) return;
+    this.listedAt.copy(eye);
+    const reach2 = (FRAGMENT_DETAIL_DISTANCE + FRAGMENT_LIST_MARGIN) ** 2;
+    for (const l of this.lists.values()) {
+      const d = l.near;
+      d.count = 1;
+      const n = l.at.length / 3;
+      for (let i = 0; i < n; i++) {
+        const dx = l.at[i * 3] - eye.x, dy = l.at[i * 3 + 1] - eye.y, dz = l.at[i * 3 + 2] - eye.z;
+        if (dx * dx + dy * dy + dz * dz > reach2) continue;
+        if (d.count >= d.a.count) this.grow(d);
+        const k = d.count++;
+        const r = i * 12;
+        (d.a.array as Float32Array).set(l.rows.slice(r, r + 4), k * 4);
+        (d.inkA.array as Float32Array).set(l.rows.slice(r + 4, r + 8), k * 4);
+        (d.inkB.array as Float32Array).set(l.rows.slice(r + 8, r + 12), k * 4);
       }
-      l.geometry.instanceCount = l.count;
-      l.mesh.visible = true;
+      this.upload(d, 0);
     }
   }
 
   /** Forget every fragment (the world was reset). */
   clear(): void {
     for (const l of this.lists.values()) {
-      l.count = 0;
-      l.geometry.instanceCount = 0;
-      l.mesh.visible = false;
+      l.rows.length = 0;
+      l.at.length = 0;
+      for (const d of [l.far, l.near]) {
+        d.count = 1;
+        d.geometry.instanceCount = 1;
+        d.mesh.visible = this.warmFrames > 0;
+      }
     }
     this.total = 0;
   }
 
-  /** Fragment bodies drawn, and how many meshes draw them. */
-  report(): { bodies: number; meshes: number; fromGlb: number } {
-    return { bodies: this.total, meshes: [...this.lists.values()].filter((l) => l.count > 0).length, fromGlb: this.source.meshes.size };
+  /** Fragment bodies, how many are listed for detail, and how many lists draw them. */
+  report(): { bodies: number; near: number; lists: number; fromGlb: number } {
+    let near = 0, lists = 0;
+    for (const l of this.lists.values()) {
+      near += l.near.count - 1;
+      if (l.far.count > 1) lists++;
+    }
+    return { bodies: this.total, near, lists, fromGlb: this.source.meshes.size };
   }
 
   dispose(): void {
     for (const l of this.lists.values()) {
-      this.opts.scene.remove(l.mesh);
-      l.geometry.dispose();
+      for (const d of [l.far, l.near]) {
+        this.opts.scene.remove(d.mesh);
+        d.geometry.dispose();
+      }
     }
     this.lists.clear();
-    this.material?.dispose();
+    this.materials.near?.dispose();
+    this.materials.far?.dispose();
   }
 
-  private vertexAttributes(shapeId: number): Record<string, THREE.BufferAttribute | null> {
+  private upload(d: FragmentDraw, from: number): void {
+    for (const attr of [d.a, d.inkA, d.inkB]) {
+      attr.clearUpdateRanges();
+      attr.addUpdateRange(from * 4, Math.max(0, d.count - from) * 4);
+      attr.needsUpdate = true;
+    }
+    d.geometry.instanceCount = d.count;
+    d.mesh.visible = d.count > 1 || this.warmFrames > 0;
+  }
+
+  private vertexAttributes(shapeId: number, detail: boolean): Record<string, THREE.BufferAttribute | null> {
     const shape = kitFragmentShape(this.source.lib, shapeId)!;
-    const key = fragmentNodeName(shape.node, shape.fragment);
+    const name = fragmentNodeName(shape.node, shape.fragment);
+    const key = (detail ? 'near:' : 'far:') + name;
     let attrs = this.geometries.get(key);
     if (!attrs) {
-      // (the GLB's mesh is in the unturned kit frame; the fallback cell is built from the unturned shape)
-      const data = this.source.meshes.get(key) ?? cellGeometry(this.source.lib, this.source.lib.sets[shape.node][0][shape.fragment].shapeId);
+      // (the GLB's mesh is in the unturned kit frame; the cell is built from the unturned shape)
+      const unturned = this.source.lib.sets[shape.node][0][shape.fragment].shapeId;
+      const data = (detail ? this.source.meshes.get(name) : undefined) ?? cellGeometry(this.source.lib, unturned);
       attrs = {
         position: new THREE.BufferAttribute(data.positions, 3),
         normal: new THREE.BufferAttribute(data.normals, 3),
@@ -648,21 +755,17 @@ export class KitFragmentMeshes {
     return attrs;
   }
 
-  private list(shapeId: number): FragmentList | null {
-    let l = this.lists.get(shapeId);
-    if (l) return l;
-    const attrs = this.vertexAttributes(shapeId);
+  private draw(shapeId: number, detail: boolean): FragmentDraw {
     const geometry = new THREE.InstancedBufferGeometry();
-    for (const [name, attr] of Object.entries(attrs)) {
+    for (const [name, attr] of Object.entries(this.vertexAttributes(shapeId, detail))) {
       if (name === 'index') {
         if (attr) geometry.setIndex(attr);
       } else if (attr) geometry.setAttribute(name, attr);
     }
-    const cap = 32;
     const make = () => {
-      const a = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4);
-      a.setUsage(THREE.DynamicDrawUsage);
-      return a;
+      const x = new THREE.InstancedBufferAttribute(new Float32Array(32 * 4), 4);
+      x.setUsage(THREE.DynamicDrawUsage);
+      return x;
     };
     // (WebGPU allows 8 vertex buffers: 4 per vertex, these 3 per instance; each shape's centre and
     // half extents come from a uniform array instead)
@@ -671,35 +774,46 @@ export class KitFragmentMeshes {
     geometry.setAttribute('aInkA', inkA);
     geometry.setAttribute('aInkB', inkB);
     geometry.instanceCount = 0;
-    const mesh = new THREE.Mesh(geometry, this.sharedMaterial());
+    const mesh = new THREE.Mesh(geometry, this.sharedMaterial(detail));
     mesh.frustumCulled = false;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.visible = false;
     this.opts.scene.add(mesh);
-    l = { shapeId, geometry, mesh, a, inkA, inkB, count: 0 };
-    this.lists.set(shapeId, l);
+    return { geometry, mesh, a, inkA, inkB, count: 0 };
+  }
+
+  /** The lists that draw `shapeId`: one pair per fragment, holding all four quarter turns (aFragA.z). */
+  private list(shapeId: number): FragmentList | null {
+    const shape = kitFragmentShape(this.source.lib, shapeId);
+    if (!shape) return null;
+    const key = shape.node + '/' + shape.fragment;
+    let l = this.lists.get(key);
+    if (l) return l;
+    l = { far: this.draw(shapeId, false), near: this.draw(shapeId, true), rows: [], at: [] };
+    this.lists.set(key, l);
     return l;
   }
 
-  /** Double a list's instance buffers (new GPU buffers, the old contents copied). */
-  private grow(l: FragmentList): void {
+  /** Double a drawing's instance buffers (new GPU buffers, the old contents copied). */
+  private grow(d: FragmentDraw): void {
     const names = ['aFragA', 'aInkA', 'aInkB'] as const;
     const keys = ['a', 'inkA', 'inkB'] as const;
     keys.forEach((k, i) => {
-      const old = l[k];
+      const old = d[k];
       const arr = new Float32Array(old.array.length * 2);
       arr.set(old.array as Float32Array);
       const next = new THREE.InstancedBufferAttribute(arr, 4);
       next.setUsage(THREE.DynamicDrawUsage);
-      l.geometry.setAttribute(names[i], next);
-      l[k] = next;
+      d.geometry.setAttribute(names[i], next);
+      d[k] = next;
       next.needsUpdate = true;
     });
   }
 
-  private sharedMaterial(): THREE.MeshStandardNodeMaterial {
-    if (this.material) return this.material;
+  private sharedMaterial(detail: boolean): THREE.MeshStandardNodeMaterial {
+    const cached = detail ? this.materials.near : this.materials.far;
+    if (cached) return cached;
     const { bodyNode } = this.opts;
     const fa: N = attribute('aFragA', 'vec4');
     // Per shape id: centre of mass and half extents at nominal size, in the piece's frame.
@@ -724,7 +838,8 @@ export class KitFragmentMeshes {
     const hidden: N = bitAnd(flagsU, uint(BodyFlag.Parked | BodyFlag.Kinematic)).notEqual(uint(0));
     // (a stale entry, a body id reused after a reset the list missed, is not drawn)
     const shapeU: N = floatBitsToUint(halfAndShape.w);
-    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not());
+    const near: N = length(pos.sub(this.uEye)).lessThanEqual(FRAGMENT_DETAIL_DISTANCE);
+    const show: N = shapeU.equal(uint(fa.w)).and(h.x.greaterThan(1e-5)).and(hidden.not()).and(detail ? near : near.not());
     const turn = (v: N): N => {
       const q1: N = abs(quarter.sub(1)).lessThan(0.5);
       const q2: N = abs(quarter.sub(2)).lessThan(0.5);
@@ -739,7 +854,8 @@ export class KitFragmentMeshes {
     const material = new THREE.MeshStandardNodeMaterial();
     material.positionNode = select(show, worldPos, vec3(0, 0, -5000));
     shadeKit(material, this.opts, 'fragment', { local: t.mul(k), nLocal, quat, flagsU, hashId: uint(fa.y) });
-    this.material = material;
+    if (detail) this.materials.near = material;
+    else this.materials.far = material;
     return material;
   }
 }

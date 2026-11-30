@@ -1010,10 +1010,10 @@ export class WorldV2 implements World {
     const first = this.solver.bodyCount;
     this.solver.addBodies(toSpawn);
     if (parents) {
-      const frags: { body: number; shapeId: number; parent: number }[] = [];
+      const frags: { body: number; shapeId: number; parent: number; pos: [number, number, number] }[] = [];
       for (let i = 0; i < toSpawn.length; i++) {
         const shapeId = toSpawn[i].shapeId ?? 0;
-        if (shapeId > this.hulls.genericCount) frags.push({ body: first + i, shapeId, parent: parents[i] ?? 0 });
+        if (shapeId > this.hulls.genericCount) frags.push({ body: first + i, shapeId, parent: parents[i] ?? 0, pos: toSpawn[i].pos });
       }
       if (frags.length > 0) this.v2Renderer.addKitFragments(frags);
     }

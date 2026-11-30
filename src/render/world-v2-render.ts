@@ -667,7 +667,7 @@ export class WorldV2Renderer {
     this.disposables.push(this.kit);
     // (the same library the world built its hulls from: buildKitHullLibrary is built once)
     const kitOpts = { scene: this.scene, bodyNode: this.bodyNode, maxBodies: this.maxBodies, kit, textures, digitAtlas: this.digitAtlas, sunDir: this.uSunDir };
-    this.fragments = new KitFragmentMeshes(kitOpts, { lib: buildKitHullLibrary(), meshes: frags.meshes }, () => this.kit.inkArrays());
+    this.fragments = new KitFragmentMeshes(kitOpts, { lib: buildKitHullLibrary(), meshes: frags.meshes }, () => this.kit.inkArrays(), this.kit.uEye);
     this.disposables.push(this.fragments);
     // (?ao=0 leaves the AO out and ?aodebug=1 shows it alone, for measuring and checking it)
     const q = new URLSearchParams(location.search);
@@ -2557,12 +2557,13 @@ export class WorldV2Renderer {
   render(camera: THREE.Camera): void {
     this.dome.position.copy(camera.position);
     this.kit.update(camera);
+    this.fragments.update(camera.position);
     this.post.render(camera);
   }
 
   /** What the kit drew from and how many of each node it lists now, for the tools. */
   /** Bodies that just spawned as authored kit fragments (world-v2.ts spawnVoronoiChunks). */
-  addKitFragments(frags: readonly { body: number; shapeId: number; parent: number }[]): void {
+  addKitFragments(frags: readonly { body: number; shapeId: number; parent: number; pos: readonly [number, number, number] }[]): void {
     this.fragments.add(frags);
   }
 
