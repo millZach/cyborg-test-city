@@ -723,6 +723,7 @@ export class WorldV2 implements World {
       heightfield,
       streets: districtV2.district.streets,
       extent: districtV2.district.extent,
+      reflectionBuildings: districtV2.district.buildings,
       parkingLots: districtV2.parkingLots,
       maxBodies: MAX_BODIES,
       maxDebris: DEFAULT_MAX_DEBRIS,
@@ -1264,7 +1265,6 @@ export class WorldV2 implements World {
 
     for (let b = 0; b < this.districtV2.buildings.length; b++) {
       const entry = this.districtV2.buildings[b];
-      if (entry.down) continue;
       // Add whole-building core/envelope AABB for fast city-wide blast occlusion & fluid wrapping
       const st = entry.sim.standing;
       let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -1289,7 +1289,10 @@ export class WorldV2 implements World {
       }
       if (Number.isFinite(minX) && maxX > minX && maxY > minY && maxZ > minZ) {
         const box: DebrisObstacleBox = { minX, minY, minZ, maxX, maxY, maxZ };
-        fluidBoxes.push(box);
+        this.v2Renderer.reflectionBuildings.setBounds(b, box);
+        if (!entry.down) fluidBoxes.push(box);
+      } else {
+        this.v2Renderer.reflectionBuildings.setBounds(b);
       }
     }
 

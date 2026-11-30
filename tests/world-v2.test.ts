@@ -28,6 +28,7 @@ function buildDamageWorld() {
   const glass = new HeroGlassSystem(data, 12);
   const loose: BodySpawn[] = [];
   const setDebrisObstacles = vi.fn<(boxes: DebrisObstacleBox[]) => void>();
+  const setReflectionBounds = vi.fn<(index: number, box?: DebrisObstacleBox) => void>();
   const setBodiesDynamic = vi.fn();
   const syncRebar = vi.fn<(segments: readonly RebarSegment[], version: number) => void>();
   const solver = {
@@ -58,6 +59,7 @@ function buildDamageWorld() {
     solver,
     hulls: { templates: new Array(12) },
     v2Renderer: {
+      reflectionBuildings: { setBounds: setReflectionBounds },
       setBodyCount: vi.fn(),
       syncHeightfield: vi.fn(),
       syncGlass: vi.fn(),
@@ -81,7 +83,7 @@ function buildDamageWorld() {
     emitDebris: vi.fn(),
     emitFluid: vi.fn(),
   });
-  return { world, data, sim, rebar, loose, setDebrisObstacles, setBodiesDynamic, syncRebar, firstChunkId: solver.bodyCount };
+  return { world, data, sim, rebar, loose, setDebrisObstacles, setReflectionBounds, setBodiesDynamic, syncRebar, firstChunkId: solver.bodyCount };
 }
 
 describe('WorldV2 suspended destruction geometry', () => {
@@ -124,6 +126,23 @@ describe('WorldV2 suspended destruction geometry', () => {
     sim.standing[removed.bodyId] = 0;
     Reflect.get(world, 'refreshObstaclesAndOccluders').call(world);
     expect(setDebrisObstacles.mock.lastCall![0].some(coversRemovedSlab)).toBe(false);
+  });
+
+  it('reflects the surviving podium after a collapse and restores the tower on reset', () => {
+    const { world, data, sim, setReflectionBounds } = buildDamageWorld();
+    const refresh = () => Reflect.get(world, 'refreshObstaclesAndOccluders').call(world);
+    refresh();
+    const intact = setReflectionBounds.mock.lastCall![1]!;
+    world.districtV2.buildings[0].down = true;
+    for (const p of data.pieces) if (p.storey > 0) sim.standing[p.bodyId] = 0;
+    refresh();
+    expect(setReflectionBounds.mock.lastCall![1]!.maxZ).toBeLessThan(intact.maxZ);
+    sim.standing.fill(0);
+    refresh();
+    expect(setReflectionBounds.mock.lastCall).toEqual([0]);
+    sim.reset();
+    refresh();
+    expect(setReflectionBounds.mock.lastCall![1]).toEqual(intact);
   });
 
   it('keeps blast-exposed rebar at surviving slab joints and removes it when the remaining frame falls', () => {

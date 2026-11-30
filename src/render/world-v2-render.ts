@@ -49,6 +49,7 @@ import {
   vec2,
   vec3,
   vec4,
+  wgslFn,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import type { CarPartMeta } from '../destruction/cars-props.ts';
@@ -94,6 +95,9 @@ import {
 } from './stencil-digits.ts';
 import { buildVehicleMeshes, createVehicleEnvironment, VehicleSurface } from './vehicle-meshes.ts';
 import { createGlassDebrisMesh } from './glass-debris.ts';
+import { ReflectionBuildings } from './reflection-buildings.ts';
+import reflectedFacadeSource from './reflected-facade.wgsl?raw';
+import type { Building } from '../world/types.ts';
 
 // TSL nodes have deeply nested generic types that obscure readable shader graphs.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -119,6 +123,7 @@ export interface WorldV2RendererOptions {
   heightfield: DeformableHeightfield;
   streets: WorldV2Streets;
   extent: number;
+  reflectionBuildings?: readonly Building[];
   /** Centres [x, y] of the open parking-lot blocks (44 m square): painted as asphalt with bays. */
   parkingLots?: readonly (readonly [number, number])[];
   maxBodies?: number;
@@ -560,6 +565,7 @@ export class WorldV2Renderer {
 
   // City-scale 3-stage glass (default 5,120 panes)
   private glassGeometry: THREE.InstancedBufferGeometry | null = null;
+  readonly reflectionBuildings: ReflectionBuildings;
   private glassPosAttr!: THREE.InstancedBufferAttribute;
   private glassRightAttr!: THREE.InstancedBufferAttribute;
   private glassUpAttr!: THREE.InstancedBufferAttribute;
@@ -597,6 +603,8 @@ export class WorldV2Renderer {
     this.maxDebris = opts.maxDebris ?? DEFAULT_MAX_DEBRIS;
     this.maxFluidPuffs = opts.maxFluidPuffs ?? DEFAULT_MAX_FLUID_PUFFS;
     this.maxGlassPanes = opts.maxGlassPanes ?? DEFAULT_MAX_GLASS_PANES;
+    this.reflectionBuildings = new ReflectionBuildings(opts.reflectionBuildings ?? [], this.maxGlassPanes);
+    this.disposables.push(this.reflectionBuildings.texture);
     this.maxRebarSegments = opts.maxRebarSegments ?? DEFAULT_MAX_REBAR_SEGMENTS;
     this.maxRebarHalves = this.maxRebarSegments * 2;
 
@@ -1558,6 +1566,7 @@ export class WorldV2Renderer {
     geom.setAttribute('aGlassRight', this.glassRightAttr);
     geom.setAttribute('aGlassUp', this.glassUpAttr);
     geom.setAttribute('aGlassFrac', this.glassFracAttr);
+    geom.setAttribute('aGlassOwner', new THREE.InstancedBufferAttribute(this.reflectionBuildings.paneOwners, 1));
     this.glassInkAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.maxGlassPanes * 4), 4);
     geom.setAttribute('aGlassInk', this.glassInkAttr); // u0, v0, digits + 1 + 128 * tone, rectangle height
     geom.instanceCount = 0;
@@ -1789,10 +1798,29 @@ export class WorldV2Renderer {
       mx_noise_float(vec3(seed.mul(7.3), vUV.x.mul(1.5), 0.3)),
       mx_noise_float(vec3(seed.mul(4.1), vUV.y.mul(1.5), 1.7)),
       0.0,
-    ).mul(0.025);
+    ).mul(0.009);
     const reflDir: N = normalize(reflect(viewDir, nrm).add(wobble));
     const skyRefl: N = evaluateSkyColor(reflDir, this.uSunDir, false);
-    const sunSpec: N = pow(max(dot(reflDir, this.uSunDir), 0.0), 64.0);
+    const face: N = wgslFn(reflectedFacadeSource)(
+      texture(this.reflectionBuildings.texture), positionWorld, reflDir,
+      varying(attribute('aGlassOwner', 'float')), this.uSunDir,
+    );
+    // Mirror the district's six-metre bays and actual curtain, ribbon and punched window bands.
+    const style: N = floor(face.z.div(8));
+    const exteriorTone: N = facadeToneNode(face.z.sub(style.mul(8)));
+    const bay: N = abs(fract(face.x.div(6)).sub(0.5)).mul(6);
+    const floorZ: N = fract(face.y.div(3.6)).mul(3.6);
+    const punched: N = style.equal(1);
+    const sill: N = select(style.equal(2), float(0.18), float(0.98));
+    const glazingMask: N = smoothstep(sill, sill.add(0.10), floorZ).mul(float(1).sub(smoothstep(2.86, 3.0, floorZ)))
+      .mul(float(1).sub(smoothstep(select(punched, float(1.95), float(2.58)), select(punched, float(2.20), float(2.76)), bay)))
+      .mul(smoothstep(0.03, 0.12, bay));
+    const wall: N = exteriorTone.mul(vec3(0.95, 0.92, 0.86)).mul(face.w.mul(0.82).add(0.20));
+    const glazing: N = mix(vec3(0.035, 0.058, 0.082), vec3(0.16, 0.22, 0.27), clamp(reflDir.z.mul(1.4).add(0.20), 0, 1));
+    const reflectedSurface: N = select(face.y.lessThan(0), vec3(0.24, 0.23, 0.22), mix(wall, glazing, glazingMask));
+    const reflectsBuilding: N = outside.and(face.z.greaterThanEqual(0));
+    const exterior: N = select(reflectsBuilding, reflectedSurface, skyRefl);
+    const sunSpec: N = select(reflectsBuilding, float(0), pow(max(dot(reflDir, this.uSunDir), 0.0), 64.0));
 
     // Coated curtain-wall glass is the most reflective and the most tinted; flats and lobbies use
     // clear glass. Schlick Fresnel from each type's reflectance at normal incidence.
@@ -1804,7 +1832,7 @@ export class WorldV2Renderer {
     const glassBodyCol: N = vec3(0.02, 0.03, 0.035);
     const crackGlint: N = vec3(0.11, 0.15, 0.19).mul(crackMask).mul(fresnel.mul(0.75).add(0.25));
 
-    const reflectionOut: N = skyRefl.mul(reflTint).mul(schlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(schlick.mul(0.6).add(0.4)));
+    const reflectionOut: N = exterior.mul(reflTint).mul(schlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(schlick.mul(0.6).add(0.4)));
     const roomSeen: N = behindGlass.mul(vec3(0.62, 0.74, 0.77)).mul(transmit)
       .mul(float(1).sub(schlick)).mul(float(1).sub(crackMask.mul(0.5)));
     const reflectionIn: N = skyRefl.mul(glassTint).mul(fresnel).mul(0.78).add(vec3(1.8, 1.65, 1.4).mul(sunSpec));
@@ -1835,7 +1863,7 @@ export class WorldV2Renderer {
       infillInk.mul(0.9));
     infillCol = mix(infillCol, vec3(0.40, 0.51, 0.57), crackMask.mul(0.5));
     const infillSchlick: N = float(0.04).add(float(0.96).mul(pow(float(1).sub(ndotv), 5.0)));
-    const infillEmissive: N = skyRefl.mul(infillSchlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(infillSchlick))
+    const infillEmissive: N = exterior.mul(infillSchlick).add(vec3(1.8, 1.65, 1.4).mul(sunSpec).mul(infillSchlick))
       .add(crackGlint);
 
     mat.colorNode = select(infill, infillCol,
