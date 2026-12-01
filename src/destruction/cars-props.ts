@@ -21,6 +21,7 @@ import {
   B_QUAT_W,
   B_QUAT_X,
   B_QUAT_Y,
+  B_QUAT_Z,
   B_VEL_Z,
   BODY_STRIDE_FLOATS,
   BOND_STRIDE_FLOATS,
@@ -137,6 +138,8 @@ export interface CarBlastDescriptor {
 
 export interface StreetInteractionResult {
   dynamicPatches: DynamicBodyPatch[];
+  /** Flag bits to set on bodies that are not being patched (a car's glass broken out). */
+  flagSets: { index: number; setMask: number }[];
   brokenBondIds: number[];
   crushPatches: CarCrushPatch[];
   debris: MicroDebrisSpawn[];
@@ -224,6 +227,19 @@ function normalize3(v: Vec3, fallback: Vec3 = [0, 0, 1]): Vec3 {
   const len = Math.hypot(v[0], v[1], v[2]);
   if (len < 1e-6) return [fallback[0], fallback[1], fallback[2]];
   return [v[0] / len, v[1] / len, v[2] / len];
+}
+
+/** `v` turned by quaternion `q` (x, y, z, w). */
+function rotateByQuat(q: ArrayLike<number>, v: Vec3): Vec3 {
+  const [qx, qy, qz, qw] = [q[0], q[1], q[2], q[3]];
+  const tx = 2 * (qy * v[2] - qz * v[1]);
+  const ty = 2 * (qz * v[0] - qx * v[2]);
+  const tz = 2 * (qx * v[1] - qy * v[0]);
+  return [v[0] + qw * tx + (qy * tz - qz * ty), v[1] + qw * ty + (qz * tx - qx * tz), v[2] + qw * tz + (qx * ty - qy * tx)];
+}
+
+function emptyInteraction(): StreetInteractionResult {
+  return { dynamicPatches: [], flagSets: [], brokenBondIds: [], crushPatches: [], debris: [], fluidEmitters: [], fluidPuffs: [], carsIgnited: [], carsCrushed: [], propsBent: [] };
 }
 
 function wreckHeat(kind: CarPartKind, heat: number): number {
@@ -566,7 +582,53 @@ export function buildStreetCarsAndProps(opts: StreetPropsBuildOptions = {}): Str
 // Chain Explosions, Burnt Wreckage & Ductile Lamp-Post Tracking
 // ---------------------------------------------------------------------------
 
-const CAR_CHAIN_RADIUS = 7.2; // metres between car centers for fuel-tank chain detonation
+/**
+ * Cars: "big hits only" (Zach's rule). Most hits crumple a car, break its glass, knock panels off
+ * and throw it; only a direct blast or a beam into the fuel tank sets it off, and a car that goes
+ * up sets off a neighbour only when that neighbour's tank is right beside its own, seconds later.
+ */
+export const CAR_RULES = {
+  /** The fuel tank in the car's own frame (x forward, z up), from the chassis centre: under the rear seat, ahead of the rear axle. */
+  tank: [-0.95, 0, -0.12] as Vec3,
+  /** The tank's radius: a beam whose cut passes this close to its middle (plus half the beam's width) has cut into it. */
+  tankRadius: 0.45,
+  /**
+   * A blast sets a car off only when its centre is this close to the car's body (m). Aimed at a
+   * car, a blast lands on its skin (0 m). In the lot, cars parked side by side are 2.9 m apart,
+   * so a blast in the gap between two is within 1.5 m of both and can set both off, and never a
+   * third; on open asphalt 1.5 m or more from a car it only throws it.
+   */
+  directBlast: 1.5,
+  /**
+   * A car that goes up sets off a neighbour only when the neighbour's tank is this close to its
+   * own (m). Parked as the district parks them, tanks are 4.8 m apart or more (side by side in the
+   * lot, nose to tail in the street), so a chain needs cars thrown together first.
+   */
+  chainReach: 2.4,
+  /** ... and the neighbour goes up this long after (s): its fuel cooked by the fire beside it. */
+  chainDelay: [2.5, 4.5] as const,
+  /** The most heat a beam that misses the tank gives a car: it scorches and glows, it does not ignite. */
+  scorchHeat: 0.55,
+  /** A hit at least this strong where the car is breaks its glass out. */
+  glassAt: 1.8,
+  /** A hit at least this strong knocks panels off: one, and one more for each 3 above it, up to four. */
+  panelsAt: 4,
+  /** A hit at least this strong dents the roof (cabin to 72 % height); at `crushAt`, crushes it (50 %). */
+  dentAt: 7,
+  crushAt: 12,
+} as const;
+
+/** The panels a hit can knock off, and the bonds that hold each (indices into a car's bonds). */
+const PANEL_BONDS: readonly { part: number; bonds: readonly number[] }[] = [
+  { part: 2, bonds: [1] }, // hood
+  { part: 3, bonds: [2] }, // trunk
+  { part: 4, bonds: [3, 5] }, // door-l
+  { part: 5, bonds: [4, 6] }, // door-r
+];
+
+/** A car's body as a box round its centre (car frame), for how close a blast is. */
+const CAR_BOX_HALF: Vec3 = [2.15, 0.95, 0.72];
+
 const CAR_HEAT_RATE = 3.3; // 0 -> 1.0 in ~0.30 s under thermal eye beam
 const CAR_BURN_DURATION = 7.0; // seconds burning wreck emits fire/black smoke
 const BURN_EMIT_INTERVAL = 0.085; // seconds between ongoing wreck fire/soot puffs
@@ -588,6 +650,10 @@ export class StreetPropsManager {
   private readonly brokenBondIds = new Set<number>();
   private readonly burnEmitAccum: Float32Array;
   private readonly dirtyHeatCars = new Set<number>();
+  /** Per car: its glass broken out, how tall its cabin still is (1 whole), and its live turn (x, y, z, w). */
+  private readonly glassOut: Uint8Array;
+  private readonly cabinSquash: Float32Array;
+  private readonly carQuat: Float32Array;
   private readonly seed: number;
   private rng: () => number;
 
@@ -616,6 +682,10 @@ export class StreetPropsManager {
     this.carPartsList = this.cars.map(() => []);
     this.propPartsList = this.props.map(() => []);
     this.burnEmitAccum = new Float32Array(this.cars.length);
+    this.glassOut = new Uint8Array(this.cars.length);
+    this.cabinSquash = new Float32Array(this.cars.length).fill(1);
+    this.carQuat = new Float32Array(this.cars.length * 4);
+    this.resetCarTurns();
 
     for (const part of build.carParts) {
       const cloned: CarPartMeta = {
@@ -672,9 +742,7 @@ export class StreetPropsManager {
     const patches: DynamicBodyPatch[] = [];
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
-      let flags = p.flags;
-      if (car.exploded) flags = (flags | BodyFlag.Burnt) >>> 0;
-      if (car.heat > 0) flags = packBodyHeat(flags, car.heat);
+      const flags = this.partFlags(car, p);
       patches.push({
         index: p.bodyId,
         mass: p.dynamicMass,
@@ -700,13 +768,13 @@ export class StreetPropsManager {
           ? 0.28 + this.rng() * 0.24
           : 0.05;
 
+    // (`chained`: set off by another car, api.ts carExploded; a direct hit that comes sooner is not a chain)
     if (car.fuseTimer < 0) {
       car.fuseTimer = resolvedDelay;
-      if (chained) {
-        car.chained = true;
-      }
+      car.chained = chained;
     } else if (resolvedDelay < car.fuseTimer) {
       car.fuseTimer = resolvedDelay;
+      car.chained = chained;
     }
   }
 
@@ -714,13 +782,15 @@ export class StreetPropsManager {
    * Apply thermal eye-beam heating to a car (`heat += dt * 3.3`, reaching 1.0 in ~0.3 s).
    * Returns true once the car reaches ignition temperature and lights its fuel-tank fuse.
    */
-  heatCar(carId: number, dt: number): boolean {
+  heatCar(carId: number, dt: number, intoTank = true): boolean {
     const car = this.cars[carId];
     if (!car || car.exploded || dt <= 0) return false;
 
-    car.heat = Math.min(1.0, car.heat + dt * CAR_HEAT_RATE);
+    // (a beam that misses the tank scorches the car; only one into the tank brings it to ignition)
+    const most = intoTank ? 1.0 : Math.max(car.heat, CAR_RULES.scorchHeat);
+    car.heat = Math.min(most, car.heat + dt * CAR_HEAT_RATE);
     this.dirtyHeatCars.add(carId);
-    if (car.heat >= 1.0) {
+    if (intoTank && car.heat >= 1.0) {
       this.igniteCar(carId, 0.02, false);
       return true;
     }
@@ -801,8 +871,10 @@ export class StreetPropsManager {
   }
 
   /**
-   * Apply a blast or shockwave ring to parked cars and bending street lamp posts,
-   * respecting optional wall-occlusion attenuation (0..1).
+   * Apply a blast or shockwave ring to parked cars and bending street lamp posts, respecting
+   * optional wall-occlusion attenuation (0..1). Cars are thrown and damaged by how hard the hit is
+   * where they are (glass, panels, the roof: CAR_RULES); `ignite: 'direct'` (a blast) also sets off
+   * a car whose body is within CAR_RULES.directBlast of `center`. Nothing else here ignites.
    */
   applyBlastToCarsAndProps(
     center: Vec3,
@@ -811,24 +883,18 @@ export class StreetPropsManager {
     occlusionFn?: (target: Vec3) => number,
     bodiesData?: Float32Array,
     sourceCarId?: number,
+    opts: { ignite?: 'direct' | 'never'; cars?: boolean; props?: boolean } = {},
   ): StreetInteractionResult {
     this.syncCarCenters(bodiesData);
 
-    const dynamicPatches: DynamicBodyPatch[] = [];
-    const brokenBondIds: number[] = [];
-    const crushPatches: CarCrushPatch[] = [];
-    const debris: MicroDebrisSpawn[] = [];
-    const fluidEmitters: FluidEmitter[] = [];
-    const fluidPuffs: FluidPuffSpawn[] = [];
-    const carsIgnited: number[] = [];
-    const carsCrushed: number[] = [];
-    const propsBent: number[] = [];
+    const out = emptyInteraction();
+    const { dynamicPatches, debris, carsIgnited, propsBent } = out;
 
     const safeRadius = Math.max(0.5, radius);
     const wakeRange = safeRadius * 1.45;
 
     // 1. Cars within blast/shockwave envelope
-    for (let i = 0; i < this.cars.length; i++) {
+    for (let i = 0; i < this.cars.length && opts.cars !== false; i++) {
       const car = this.cars[i];
       if (car.id === sourceCarId) continue;
       const dx = car.center[0] - center[0];
@@ -847,22 +913,9 @@ export class StreetPropsManager {
       const outDir = normalize3([dx, dy, dz + 0.8], [0, 0, 1]);
       const pushSpeed = Math.min(14, effStrength * 0.52);
       const spinAxis = normalize3(cross3(outDir, [0, 0, 1]), [1, 0, 0]);
-      const parts = this.carPartsList[i];
 
-      // Release both joints of each door before its loose-panel impulse.
-      if (dist <= safeRadius * 0.9 && effStrength >= 4.0) {
-        for (let b = 1; b <= 6 && b < car.bondIds.length; b++) {
-          const bondId = car.bondIds[b];
-          if (!this.brokenBondIds.has(bondId)) {
-            this.brokenBondIds.add(bondId);
-            brokenBondIds.push(bondId);
-            const detachedBody = this.bondToDetachablePartBody.get(bondId);
-            if (detachedBody !== undefined) {
-              this.detachedPartBodyIds.add(detachedBody);
-            }
-          }
-        }
-      }
+      // what the hit does to it: glass, panels and roof by how hard it is where the car is
+      if (dist <= safeRadius * 1.25) this.damageCar(i, center, effStrength, out);
 
       const frameVelocity: Vec3 = [
         outDir[0] * pushSpeed * 0.85,
@@ -874,52 +927,27 @@ export class StreetPropsManager {
         spinAxis[1] * effStrength * 0.22 * 0.85,
         (this.rng() - 0.5) * effStrength * 0.2,
       ];
+      const looseVelocity: Vec3 = [
+        outDir[0] * pushSpeed * 1.25,
+        outDir[1] * pushSpeed * 1.25,
+        Math.max(1.2, outDir[2] * pushSpeed * 1.25 + 1.8 * falloff * atten),
+      ];
+      const looseSpin: Vec3 = [
+        spinAxis[0] * effStrength * 0.22 * 1.25,
+        spinAxis[1] * effStrength * 0.22 * 1.25,
+        (this.rng() - 0.5) * effStrength * 0.2,
+      ];
+      this.throwCar(i, frameVelocity, frameSpin, looseVelocity, looseSpin, dynamicPatches);
 
-      // The cabin and attached wheels inherit one rigid velocity field.
-      for (let p = 0; p < parts.length; p++) {
-        const part = parts[p];
-        const detached = this.detachedPartBodyIds.has(part.bodyId);
-        let flags = part.flags;
-        if (car.exploded) flags = (flags | BodyFlag.Burnt) >>> 0;
-        if (!car.exploded && car.heat > 0) flags = packBodyHeat(flags, car.heat);
-        dynamicPatches.push({
-          index: part.bodyId,
-          mass: part.dynamicMass,
-          halfExtents: [part.halfExtents[0], part.halfExtents[1], part.halfExtents[2]],
-          shapeId: SHAPE_OBB,
-          vel: detached
-            ? [
-              outDir[0] * pushSpeed * 1.25,
-              outDir[1] * pushSpeed * 1.25,
-              Math.max(1.2, outDir[2] * pushSpeed * 1.25 + 1.8 * falloff * atten),
-            ]
-            : this.carPartVelocity(car, part, frameVelocity, frameSpin),
-          angVel: detached
-            ? [
-              spinAxis[0] * effStrength * 0.22 * 1.25,
-              spinAxis[1] * effStrength * 0.22 * 1.25,
-              (this.rng() - 0.5) * effStrength * 0.2,
-            ]
-            : frameSpin,
-          flags,
-        });
-      }
-
-      // Shatter car windshields into glittering GlassShard debris
-      if (!car.exploded && dist <= safeRadius * 1.25 && effStrength >= 1.8) {
-        this.emitWindshieldShards(car.center, outDir, Math.min(18, Math.round(8 + effStrength * 0.6)), debris);
-      }
-
-      // Ignite fuel tank when inside blast ignition radius (1.15 * radius) with sufficient unoccluded pressure
-      if (!car.exploded && dist <= safeRadius * 1.15 && effStrength >= 2.2) {
+      // Only a direct blast sets the fuel off: its centre on the car or right beside it
+      if (opts.ignite === 'direct' && !car.exploded && atten >= 0.3 && this.carBoxDistance(i, center) <= CAR_RULES.directBlast) {
         const wasUnlit = car.fuseTimer < 0;
-        const delay = dist <= safeRadius * 0.55 ? 0.08 + this.rng() * 0.12 : 0.22 + this.rng() * 0.26;
-        this.igniteCar(car.id, delay, false);
-        if (wasUnlit) {
-          carsIgnited.push(car.id);
-        }
+        this.igniteCar(car.id, 0.08 + this.rng() * 0.12, false);
+        if (wasUnlit) carsIgnited.push(car.id);
       }
     }
+
+    if (opts.props === false) return out;
 
     // 2. Plastically bending steel lamp posts within blast range
     for (let i = 0; i < this.props.length; i++) {
@@ -975,17 +1003,88 @@ export class StreetPropsManager {
       }
     }
 
-    return {
-      dynamicPatches,
-      brokenBondIds,
-      crushPatches,
-      debris,
-      fluidEmitters,
-      fluidPuffs,
-      carsIgnited,
-      carsCrushed,
-      propsBent,
-    };
+    return out;
+  }
+
+  /**
+   * A body flying from `from` to `to` (the ram, `radius` round it, at `speed` m/s): each car it
+   * reaches anywhere along that stretch is struck where the stretch passes nearest it, crumpled
+   * and thrown along the way it was going. A ram never sets a car off.
+   */
+  ramCars(from: Vec3, to: Vec3, radius: number, speed: number, bodiesData?: Float32Array): StreetInteractionResult {
+    this.syncCarCenters(bodiesData);
+    const out = emptyInteraction();
+    const seg = sub3(to, from);
+    const len2 = seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2];
+    const dir = normalize3(seg, [1, 0, 0]);
+    for (let i = 0; i < this.cars.length; i++) {
+      const car = this.cars[i];
+      const rel = sub3(car.center, from);
+      const t = len2 > 0 ? Math.max(0, Math.min(1, (rel[0] * seg[0] + rel[1] * seg[1] + rel[2] * seg[2]) / len2)) : 0;
+      const at: Vec3 = [from[0] + seg[0] * t, from[1] + seg[1] * t, from[2] + seg[2] * t];
+      if (this.carBoxDistance(i, at) > radius + 0.25) continue;
+      out.carsCrushed.push(car.id);
+      const eff = Math.max(8, Math.min(24, speed * 0.3));
+      this.damageCar(i, at, eff, out);
+      // thrown along her way, lifted, and rolled over the axis across it
+      const push = Math.min(20, 5 + speed * 0.22);
+      const across = normalize3(cross3(dir, [0, 0, 1]), [0, 1, 0]);
+      const frameVelocity: Vec3 = [dir[0] * push, dir[1] * push, Math.max(2.0, dir[2] * push) + 1.5 + this.rng() * 1.5];
+      const roll = 1.6 + this.rng() * 2.2;
+      const frameSpin: Vec3 = [across[0] * roll, across[1] * roll, (this.rng() - 0.5) * 2.5];
+      const looseVelocity: Vec3 = [frameVelocity[0] * 1.3 + (this.rng() - 0.5) * 3, frameVelocity[1] * 1.3 + (this.rng() - 0.5) * 3, frameVelocity[2] + 1.5];
+      const looseSpin: Vec3 = [(this.rng() - 0.5) * 16, (this.rng() - 0.5) * 16, (this.rng() - 0.5) * 12];
+      this.throwCar(i, frameVelocity, frameSpin, looseVelocity, looseSpin, out.dynamicPatches);
+      this.emitSparks(at, dir, 14, out.debris);
+    }
+    return out;
+  }
+
+  /**
+   * A cutting beam reaches car `carId`: it cuts from `from` along `dir` (unit) for `length` m,
+   * `radius` wide. Into the tank (CAR_RULES.tank) it heats the fuel to ignition in about 0.3 s;
+   * anywhere else it scorches the car and breaks its glass, and does not set it off.
+   */
+  beamCar(carId: number, from: Vec3, dir: Vec3, length: number, radius: number, dt: number): { intoTank: boolean; result: StreetInteractionResult } {
+    const out = emptyInteraction();
+    const car = this.cars[carId];
+    if (!car) return { intoTank: false, result: out };
+    const tank = this.tankPosition(carId);
+    const rel = sub3(tank, from);
+    const t = Math.max(0, Math.min(length, rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2]));
+    const miss = Math.hypot(rel[0] - dir[0] * t, rel[1] - dir[1] * t, rel[2] - dir[2] * t);
+    const intoTank = miss <= CAR_RULES.tankRadius + radius * 0.5;
+    this.heatCar(carId, dt, intoTank);
+    if (!car.exploded) this.breakCarGlass(carId, dir, out);
+    return { intoTank, result: out };
+  }
+
+  /** Where car `carId`'s fuel tank is now (world). */
+  tankPosition(carId: number): Vec3 {
+    const car = this.cars[carId];
+    const q = this.carQuat.subarray(4 * carId, 4 * carId + 4);
+    const o = rotateByQuat(q, CAR_RULES.tank);
+    // (car.center is 0.2 m above the chassis centre)
+    return [car.center[0] + o[0], car.center[1] + o[1], car.center[2] - 0.2 + o[2]];
+  }
+
+  /** Metres from `p` to car `carId`'s body (a box round it, turned with it); 0 inside. */
+  carBoxDistance(carId: number, p: Vec3): number {
+    const car = this.cars[carId];
+    const q = this.carQuat.subarray(4 * carId, 4 * carId + 4);
+    const local = rotateByQuat([-q[0], -q[1], -q[2], q[3]], sub3(p, car.center));
+    const ex = Math.max(0, Math.abs(local[0]) - CAR_BOX_HALF[0]);
+    const ey = Math.max(0, Math.abs(local[1]) - CAR_BOX_HALF[1]);
+    const ez = Math.max(0, Math.abs(local[2]) - CAR_BOX_HALF[2]);
+    return Math.hypot(ex, ey, ez);
+  }
+
+  /** Per car, what has happened to it (for tests and the stills). */
+  carDamage(carId: number): { glassOut: boolean; cabin: number; panelsOff: number; exploded: boolean; chained: boolean; fuse: number } {
+    const car = this.cars[carId];
+    let panelsOff = 0;
+    for (const pb of PANEL_BONDS) if (this.detachedPartBodyIds.has(car.bodyIds[pb.part])) panelsOff++;
+    return { glassOut: this.glassOut[carId] === 1, cabin: this.cabinSquash[carId], panelsOff, exploded: car.exploded, chained: car.chained, fuse: car.fuseTimer };
   }
 
   /**
@@ -1001,15 +1100,8 @@ export class StreetPropsManager {
   ): StreetInteractionResult {
     this.syncCarCenters(bodiesData);
 
-    const dynamicPatches: DynamicBodyPatch[] = [];
-    const brokenBondIds: number[] = [];
-    const crushPatches: CarCrushPatch[] = [];
-    const debris: MicroDebrisSpawn[] = [];
-    const fluidEmitters: FluidEmitter[] = [];
-    const fluidPuffs: FluidPuffSpawn[] = [];
-    const carsIgnited: number[] = [];
-    const carsCrushed: number[] = [];
-    const propsBent: number[] = [];
+    const out = emptyInteraction();
+    const { dynamicPatches, debris, fluidPuffs, carsCrushed, propsBent } = out;
 
     const maxBodies = Math.min(bodyCount, Math.floor(bodiesData.length / BODY_STRIDE_FLOATS));
 
@@ -1075,25 +1167,9 @@ export class StreetPropsManager {
             car.crushed = true;
             carsCrushed.push(car.id);
 
-            // Flatten cabin roof half-extent (z * 0.45) and widen slightly
-            const cabinPart = this.carPartByBody.get(car.cabinBodyId);
-            if (cabinPart) {
-              const scale: Vec3 = [1.06, 1.05, 0.45];
-              cabinPart.halfExtents = [
-                cabinPart.halfExtents[0] * scale[0],
-                cabinPart.halfExtents[1] * scale[1],
-                cabinPart.halfExtents[2] * scale[2],
-              ];
-              crushPatches.push({
-                bodyId: car.cabinBodyId,
-                scale,
-                newHalfExtents: [
-                  cabinPart.halfExtents[0],
-                  cabinPart.halfExtents[1],
-                  cabinPart.halfExtents[2],
-                ],
-              });
-            }
+            // Flatten the cabin roof to 45 % of its height (and widen it slightly), and the glass goes
+            this.squashCabin(c, 0.45, out);
+            if (!car.exploded) this.markGlassOut(c, out);
 
             // Wake car parts with impact recoil
             const wakePatches = this.wakeCar(
@@ -1120,12 +1196,7 @@ export class StreetPropsManager {
               color: [0.58, 0.56, 0.52],
             });
 
-            // Light fuel-tank fuse so crushed car cooks off
-            if (!car.exploded) {
-              const wasUnlit = car.fuseTimer < 0;
-              this.igniteCar(car.id, 0.35 + this.rng() * 0.25, false);
-              if (wasUnlit) carsIgnited.push(car.id);
-            }
+            // (falling rubble crushes a car; it does not set it off: CAR_RULES)
           }
         }
       }
@@ -1228,17 +1299,7 @@ export class StreetPropsManager {
       }
     }
 
-    return {
-      dynamicPatches,
-      brokenBondIds,
-      crushPatches,
-      debris,
-      fluidEmitters,
-      fluidPuffs,
-      carsIgnited,
-      carsCrushed,
-      propsBent,
-    };
+    return out;
   }
 
   /**
@@ -1330,7 +1391,7 @@ export class StreetPropsManager {
       const frameSpin = rotateXY([rollSign * (1.2 + this.rng() * 0.7), 0.15, 0.22 * rollSign], car.heading);
       for (let p = 0; p < parts.length; p++) {
         const part = parts[p];
-        const burntFlags = packBodyHeat(part.flags | BodyFlag.Burnt, wreckHeat(part.kind, car.heat));
+        const burntFlags = packBodyHeat(this.partFlags(car, part) | BodyFlag.Burnt, wreckHeat(part.kind, car.heat));
         burntBodyIds.push(part.bodyId);
         flagUpdates.push({ index: part.bodyId, flags: burntFlags });
 
@@ -1369,15 +1430,16 @@ export class StreetPropsManager {
         });
       }
 
-      // Chain-detonate neighboring unexploded cars within 7.2 m
+      // A neighbour goes up only if its tank takes the blast square on: right beside this tank. Seconds later.
+      const tank = this.tankPosition(i);
       for (let j = 0; j < this.cars.length; j++) {
         if (j === i) continue;
         const neighbor = this.cars[j];
-        if (neighbor.exploded) continue;
-        const dist = Math.hypot(neighbor.center[0] - cx, neighbor.center[1] - cy);
-        if (dist <= CAR_CHAIN_RADIUS) {
-          const chainDelay = 0.25 + this.rng() * 0.25;
-          this.igniteCar(neighbor.id, chainDelay, true);
+        if (neighbor.exploded || neighbor.fuseTimer >= 0) continue;
+        const other = this.tankPosition(j);
+        if (Math.hypot(other[0] - tank[0], other[1] - tank[1], other[2] - tank[2]) <= CAR_RULES.chainReach) {
+          const [lo, hi] = CAR_RULES.chainDelay;
+          this.igniteCar(neighbor.id, lo + this.rng() * (hi - lo), true);
         }
       }
 
@@ -1600,6 +1662,9 @@ export class StreetPropsManager {
     this.brokenBondIds.clear();
     this.dirtyHeatCars.clear();
     this.burnEmitAccum.fill(0);
+    this.glassOut.fill(0);
+    this.cabinSquash.fill(1);
+    this.resetCarTurns();
 
     for (let i = 0; i < this.cars.length; i++) {
       const c = this.cars[i];
@@ -1630,6 +1695,103 @@ export class StreetPropsManager {
   // Internal Helpers
   // -------------------------------------------------------------------------
 
+  /** A part's flags as they should be now: paint, burnt, heat and broken-out glass. */
+  private partFlags(car: MultiPartCar, part: CarPartMeta): number {
+    let flags = part.flags;
+    if (car.exploded) flags = (flags | BodyFlag.Burnt) >>> 0;
+    if (!car.exploded && car.heat > 0) flags = packBodyHeat(flags, car.heat);
+    if (this.glassOut[car.id] === 1) flags = (flags | BodyFlag.GlassOut) >>> 0;
+    return flags;
+  }
+
+  /** Every part of car `i` moving: the frame (still bonded) as one, the loose panels on their own. */
+  private throwCar(i: number, frameVelocity: Vec3, frameSpin: Vec3, looseVelocity: Vec3, looseSpin: Vec3, out: DynamicBodyPatch[]): void {
+    const car = this.cars[i];
+    for (const part of this.carPartsList[i]) {
+      const detached = this.detachedPartBodyIds.has(part.bodyId);
+      out.push({
+        index: part.bodyId,
+        mass: part.dynamicMass,
+        halfExtents: [part.halfExtents[0], part.halfExtents[1], part.halfExtents[2]],
+        shapeId: SHAPE_OBB,
+        vel: detached ? [looseVelocity[0], looseVelocity[1], looseVelocity[2]] : this.carPartVelocity(car, part, frameVelocity, frameSpin),
+        angVel: detached ? [looseSpin[0], looseSpin[1], looseSpin[2]] : [frameSpin[0], frameSpin[1], frameSpin[2]],
+        flags: this.partFlags(car, part),
+      });
+    }
+  }
+
+  /**
+   * What a hit of strength `eff` (where the car is) coming from `from` does to car `i`, short of
+   * setting it off (CAR_RULES): its glass breaks out, the panels nearest the hit come off, the roof
+   * dents or is crushed.
+   */
+  private damageCar(i: number, from: Vec3, eff: number, out: StreetInteractionResult): void {
+    const car = this.cars[i];
+    if (eff >= CAR_RULES.glassAt && !car.exploded) this.breakCarGlass(i, normalize3(sub3(car.center, from), [0, 0, 1]), out);
+    if (eff >= CAR_RULES.panelsAt) {
+      const count = Math.min(PANEL_BONDS.length, 1 + Math.floor((eff - CAR_RULES.panelsAt) / 3));
+      const q = this.carQuat.subarray(4 * i, 4 * i + 4);
+      const chassis = this.carPartByBody.get(car.chassisBodyId)?.localOffset ?? [0, 0, 0.52];
+      const nearest = PANEL_BONDS
+        .filter((pb) => !this.detachedPartBodyIds.has(car.bodyIds[pb.part]))
+        .map((pb) => {
+          const part = this.carPartByBody.get(car.bodyIds[pb.part])!;
+          const w = add3(car.center, rotateByQuat(q, sub3(part.localOffset, add3(chassis, [0, 0, 0.2]))));
+          return { pb, d: Math.hypot(w[0] - from[0], w[1] - from[1], w[2] - from[2]) };
+        })
+        .sort((a, b) => a.d - b.d);
+      const already = PANEL_BONDS.length - nearest.length;
+      for (let k = 0; k < nearest.length && k + already < count; k++) {
+        const { pb } = nearest[k];
+        for (const b of pb.bonds) {
+          const bondId = car.bondIds[b];
+          if (bondId === undefined || this.brokenBondIds.has(bondId)) continue;
+          this.brokenBondIds.add(bondId);
+          out.brokenBondIds.push(bondId);
+        }
+        this.detachedPartBodyIds.add(car.bodyIds[pb.part]);
+      }
+    }
+    if (eff >= CAR_RULES.crushAt) this.squashCabin(i, 0.5, out);
+    else if (eff >= CAR_RULES.dentAt) this.squashCabin(i, 0.72, out);
+    if (this.cabinSquash[i] <= 0.6) car.crushed = true;
+  }
+
+  /** Car `i`'s windows broken out, with shards thrown along `dir`. */
+  private breakCarGlass(i: number, dir: Vec3, out: StreetInteractionResult): void {
+    if (this.glassOut[i] === 1) return;
+    this.markGlassOut(i, out);
+    this.emitWindshieldShards(this.cars[i].center, dir, 16, out.debris);
+  }
+
+  private markGlassOut(i: number, out: StreetInteractionResult): void {
+    if (this.glassOut[i] === 1) return;
+    this.glassOut[i] = 1;
+    for (const bodyId of this.cars[i].bodyIds) out.flagSets.push({ index: bodyId, setMask: BodyFlag.GlassOut });
+  }
+
+  /** Car `i`'s cabin brought down to `height` of its first height (a dent, or a crushed roof), never back up. */
+  private squashCabin(i: number, height: number, out: StreetInteractionResult): void {
+    if (height >= this.cabinSquash[i]) return;
+    const car = this.cars[i];
+    const cabin = this.carPartByBody.get(car.cabinBodyId);
+    const first = this.initialPartHalfExtents.get(car.cabinBodyId);
+    if (!cabin || !first) return;
+    const widen = 1 + (1 - height) * 0.1;
+    const scale: Vec3 = [widen, widen * 0.98, height / this.cabinSquash[i]];
+    cabin.halfExtents = [first[0] * widen, first[1] * widen * 0.98, first[2] * height];
+    this.cabinSquash[i] = height;
+    out.crushPatches.push({ bodyId: car.cabinBodyId, scale, newHalfExtents: [cabin.halfExtents[0], cabin.halfExtents[1], cabin.halfExtents[2]] });
+  }
+
+  private resetCarTurns(): void {
+    for (let i = 0; i < this.cars.length; i++) {
+      const q = quatFromAxisZ(this.cars[i].heading);
+      this.carQuat.set(q, 4 * i);
+    }
+  }
+
   private carPartVelocity(car: MultiPartCar, part: CarPartMeta, velocity: Vec3, spin: Vec3): Vec3 {
     const chassisOffset = this.carPartByBody.get(car.chassisBodyId)?.localOffset ?? [0, 0, 0];
     const offset = rotateXY(sub3(part.localOffset, chassisOffset), car.heading);
@@ -1647,6 +1809,8 @@ export class StreetPropsManager {
         const pz = bodiesData[off + B_POS_Z];
         if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
           car.center = [px, py, pz + 0.2];
+          const qx = bodiesData[off + B_QUAT_X], qy = bodiesData[off + B_QUAT_Y], qz = bodiesData[off + B_QUAT_Z], qw = bodiesData[off + B_QUAT_W];
+          if (Number.isFinite(qx + qy + qz + qw) && qx * qx + qy * qy + qz * qz + qw * qw > 0.5) this.carQuat.set([qx, qy, qz, qw], 4 * i);
         }
       }
     }

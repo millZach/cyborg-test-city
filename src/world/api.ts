@@ -26,9 +26,15 @@
 // in the air, call `shove` every step with the stretch the player covered: it knocks loose
 // pieces aside, breaks nothing that stands, and says what momentum that took.
 //
-// Cars are full of fuel. A blast, a tube, a ground shock or a beam that reaches one sets it off:
-// it goes up a moment later (a small blast of its own, fire, the car thrown and left burnt out)
-// and sets off the cars beside it in turn. Nothing else in the district burns.
+// Cars take big hits only. Most hits crumple a car and throw it: a ram, a ground shock, falling
+// rubble, or a blast that lands more than 1.5 m from it break its glass out, knock off the panels
+// nearest the hit, dent or crush its roof by how hard the hit is, and shove, roll or flip it. Two
+// things set its fuel off: a blast that lands on it or within 1.5 m of its body, or a beam that
+// cuts into its tank (under the rear seat, ahead of the rear axle). A car that goes up (a small
+// blast of its own, fire and smoke, the car thrown and left burnt out) crumples and throws the
+// cars round it, and sets one off only if that car's tank is within 2.4 m of its own, and then
+// 2.5 to 4.5 s later. Parked as the district parks them no two tanks are that close, so a chain
+// needs cars thrown together first. Nothing else in the district burns. (cars-props.ts CAR_RULES.)
 
 import type * as THREE from 'three/webgpu';
 import type { V2WorldStats } from '../physics/types.ts';
@@ -149,7 +155,8 @@ export interface World {
 
   /**
    * Blast at `at`. Breaks out the pieces within `radius` and throws them outward (the smallest
-   * and nearest go to dust and fragments); loose rubble and cars inside are thrown too; glass
+   * and nearest go to dust and fragments); loose rubble and cars inside are thrown too (a car it lands on or within 1.5 m
+   * of goes up); glass
    * breaks out to about 3 radii, nearest first. `power` scales how hard things are thrown
    * (1: about 14 m/s at the centre). The buildings touched then answer by the two rules.
    */
@@ -158,7 +165,7 @@ export interface World {
   /**
    * A body flying from `from` to `to`: the pieces within `radius` of that line are knocked loose
    * and pushed along it (at a share of `speed`, m/s), leaving a hole; glass breaks a little
-   * wider. For the ram: call it with the segment the player covered this frame, or with the
+   * wider; a car it reaches is crumpled and thrown along it. For the ram: call it with the segment the player covered this frame, or with the
    * whole chord through a building.
    */
   tube(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
@@ -166,22 +173,25 @@ export interface World {
   /**
    * A shock into the ground at `at` (its z is ignored): a crater mark, the ground-floor columns
    * and core walls within `radius` crushed, street things inside knocked down, cars out to 1.6
-   * radii lifted, glass broken out to about 3 radii with a delay by distance. `power` scales the
+   * radii lifted and crumpled (none set off), glass broken out to about 3 radii with a delay by distance. `power` scales the
    * lift (1: a car at the centre leaves the ground at about 7 m/s).
    */
   groundShock(at: Vec3, radius: number, power?: number): DamageReport;
 
   /**
    * A pressure wave along the line `from` to `to`, moving at `speed` m/s (a supersonic pass):
-   * glass only. Each pane within `radius` of the line breaks when the wave reaches it: the time
-   * the source takes to come level with it, plus the time sound takes to cross to it.
+   * glass only. Each pane within `radius` of the line is struck when the wave reaches it: the time
+   * the source takes to come level with it, plus the time sound takes to cross to it. Panes within
+   * half the radius break out, those within about four fifths are punched through, and the
+   * furthest crack.
    */
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
 
   /**
    * A cutting beam that strikes at `at`, coming along `dir` (unit), and cuts `depth` metres in:
    * the pieces within `radius` of that stretch are cut out and drop (they are not thrown), the
-   * glass there breaks, a car it touches is set off, and where it struck is left with sparks and
+   * glass there breaks, a car it cuts into loses its glass and goes up only if the cut reaches
+   * its fuel tank, and where it struck is left with sparks and
    * a scar that glows for a few seconds. On the ground it only scars. Call it a dozen times a
    * second while the beam is held, with where the beam ends now.
    */
@@ -198,8 +208,8 @@ export interface World {
    * sphere of `radius`: rubble in the air that it touches is knocked aside, and a falling block
    * it is inside loses the pieces it touches, which go on as loose rubble. A whole piece hit at
    * 30 m/s or more breaks. What stands, rubble at rest and glass are not touched: `sweep` sees
-   * those. Loose pieces are taken to be where the solver last reported them (a twentieth of a
-   * second ago or so), moved on as they were then moving; one call shoves 24 pieces at most, and
+   * those. Loose pieces are taken to be where the solver last reported them (up to a fifth of a
+   * second ago), moved on as they were then moving; one call shoves 24 pieces at most, and
    * a piece once shoved is left alone for a fifth of a second. Nothing loose and nothing falling:
    * it costs nothing.
    */

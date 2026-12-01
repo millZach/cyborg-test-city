@@ -841,6 +841,12 @@ export class WorldV2Renderer {
       float(1),
       float(0),
     );
+    // (a car whose windows are broken out, or burnt: its glass is drawn empty)
+    const glassGoneF: N = select(
+      bitAnd(flagsU, uint(BodyFlag.GlassOut | BodyFlag.Burnt)).notEqual(uint(0)),
+      float(1),
+      float(0),
+    );
 
     // Classify city material straight from GPU BodyFlag bits (zero-copy):
     // 0 = fallback rubble, 1 = Asphalt, 2 = Concrete, 3 = Core, 4 = Steel,
@@ -859,7 +865,7 @@ export class WorldV2Renderer {
     const shadeHash: N = fract(sin(instF.mul(12.9898).add(78.233)).mul(43758.5453));
 
     const vState: N = varying(vec4(staticF, matCode, shadeHash, paintF));
-    const vThermal: N = varying(vec3(heatF, isFracChunkF, isBurntF));
+    const vThermal: N = varying(vec4(heatF, isFracChunkF, isBurntF, glassGoneF));
     const vLocal: N = varying(localScaled);
     const vHalf: N = varying(halfExtents);
     // Building pieces wear the scanned textures, mapped in the body's own frame.
@@ -902,7 +908,7 @@ export class WorldV2Renderer {
       material.metalnessNode = float(0);
       material.transparent = true;
       material.depthWrite = false;
-      material.opacityNode = select(vThermal.z.greaterThan(0.5), float(0), grazing.mul(0.49).add(0.33));
+      material.opacityNode = select(vThermal.w.greaterThan(0.5), float(0), grazing.mul(0.49).add(0.33));
       material.alphaTestNode = float(0.01);
       this.disposables.push(material);
       return material;
@@ -1194,7 +1200,7 @@ export class WorldV2Renderer {
       material.envMap = environment;
       material.envMapIntensity = 0.8;
       this.disposables.push(environment);
-      material.opacityNode = select(isCarGlass.and(vBurnt), float(0), float(1));
+      material.opacityNode = select(isCarGlass.and(vThermal.w.greaterThan(0.5)), float(0), float(1));
       material.alphaTestNode = float(0.5);
     }
 

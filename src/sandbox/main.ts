@@ -1117,6 +1117,7 @@ async function boot(): Promise<void> {
     if (res.brokenBondIds.length > 0) {
       solver.breakBonds(res.brokenBondIds);
     }
+    if (res.flagSets.length > 0) solver.markBodiesFlags(res.flagSets);
     if (res.dynamicPatches.length > 0) {
       solver.setBodiesDynamic(res.dynamicPatches);
       streetPropsActive = true;
@@ -1675,7 +1676,7 @@ async function boot(): Promise<void> {
 
     if (streetProps) {
       const occFn = (target: Vec3) => computeWallOcclusion(blastCenter, target, cachedOccluders);
-      const streetRes = streetProps.applyBlastToCarsAndProps(blastCenter, radius, strength, occFn);
+      const streetRes = streetProps.applyBlastToCarsAndProps(blastCenter, radius, strength, occFn, undefined, undefined, { ignite: 'direct' });
       applyStreetInteraction(streetRes);
     }
 
