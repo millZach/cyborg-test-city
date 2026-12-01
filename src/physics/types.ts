@@ -77,6 +77,8 @@ export const BodyFlag = {
   Car: 1 << 13, // multi-part bonded vehicle body/panel
   Burnt: 1 << 14, // charred/burnt wreckage after fuel-tank detonation
   Prop: 1 << 15, // street lamp post, sign, or metal prop
+  // (bits 16..27 are heat and paint, below)
+  GlassOut: 1 << 28, // a car whose windows are broken out: its glass is drawn empty
 } as const;
 
 /** 8-bit thermal heat (0..255 -> 0.0..1.0) packed in bits 16..23 of Body.flags. */

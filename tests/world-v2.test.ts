@@ -63,6 +63,7 @@ function buildDamageWorld() {
     prevVz: new Float32Array(0),
     prevZ: new Float32Array(0),
     groundWatch: 0,
+    bodyBuilding: new Int16Array(28_672).fill(-1),
     v2Renderer: {
       reflectionBuildings: { setBounds: setReflectionBounds },
       setBodyCount: vi.fn(),
