@@ -115,6 +115,18 @@ describe('findGroundBreaks', () => {
     expect(hits).toHaveLength(4);
     expect(hits.every((h) => h.body % 2 === 0)).toBe(true);
   });
+
+  it('carries a landing past the cap to the next readback while the piece stays stopped', () => {
+    const rule = { minFallSpeed: 7, keep: 0.45, maxPerCheck: 4 };
+    const vz = Float32Array.from([-14, -13, -12, -11, -10, -9]);
+    const z = new Float32Array(6).fill(1);
+    const first = findGroundBreaks(bodies(Array.from({ length: 6 }, () => ({ vz: 0 }))), 6, vz, z, () => true, rule);
+    expect(first.map((h) => h.body)).toEqual([0, 1, 2, 3]);
+    // 4 is still stopped at the next readback and breaks at its first impact speed; 5 was knocked moving again
+    const second = findGroundBreaks(bodies([{ vz: 0 }, { vz: 0 }, { vz: 0 }, { vz: 0 }, { vz: 0.1 }, { vz: 6 }]), 6, vz, z, (i) => i >= 4, rule);
+    expect(second.map((h) => h.body)).toEqual([4]);
+    expect(second[0].speed).toBeCloseTo(10, 5);
+  });
 });
 
 describe('chips from a concrete break', () => {

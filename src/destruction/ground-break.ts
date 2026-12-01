@@ -37,7 +37,9 @@ const GRAVITY = 9.81;
  * at most `rule.maxPerCheck`. `prevVz` and `prevZ` hold each body's vertical velocity and height
  * at the last readback and are updated in place: a body not (yet) a candidate keeps its height and
  * no speed, so a piece released and landed between two readbacks counts its drop from where it
- * stood; a parked body is forgotten (NaN height, no drop counted).
+ * stood; a parked body is forgotten (NaN height, no drop counted). A body that landed hard but is
+ * past the cap keeps its impact on record (its hit speed as its last downward speed), so if it is
+ * still stopped at the next readback it breaks then.
  */
 export function findGroundBreaks(
   data: Float32Array,
@@ -85,5 +87,8 @@ export function findGroundBreaks(
     });
   }
   out.sort((a, b) => b.speed - a.speed);
-  return out.length > rule.maxPerCheck ? out.slice(0, rule.maxPerCheck) : out;
+  if (out.length <= rule.maxPerCheck) return out;
+  // past the cap: carry the impact to the next readback, where it counts again if the piece is still stopped
+  for (let k = rule.maxPerCheck; k < out.length; k++) prevVz[out[k].body] = -out[k].speed;
+  return out.slice(0, rule.maxPerCheck);
 }
