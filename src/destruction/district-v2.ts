@@ -44,7 +44,7 @@ import {
 import { HeroBuildingSim } from './hero-building.ts';
 import { HeroGlassSystem, glassShardColor, glassShardSize } from './glass.ts';
 import { RebarCageStore } from './rebar.ts';
-import { buildMassedBuildingV2, MASSED_PIECES_DEFAULT, type MassedPieceOptions } from './massed-building.ts';
+import { buildMassedBuildingV2, liftCoreNode, MASSED_PIECES_DEFAULT, type MassedPieceOptions } from './massed-building.ts';
 import { MASSING_UNTRIMMED, planDowntownMassing, type LotMassing, type MassingLot, type MassingTrims } from './massing.ts';
 import {
   CAR_AXLE_WELD,
@@ -94,13 +94,18 @@ export const DISTRICT_V2_HEIGHTFIELD_EXTENT = DISTRICT_V2_EXTENT + 26;
 export const DISTRICT_V2_HEIGHTFIELD_RES = 384;
 
 /**
- * GPU solver capacity for the whole city. The 5x5 city stands at 22,571 bodies and 41,660 bonds
- * (seed 7; 22.2k to 22.8k bodies over seeds 1, 3, 42, 99), leaving 18.4k bodies for Voronoi chunks
- * and rubble (the 3x3 core left 19.2k under 28,672). Bonds are only uploaded at load and reset, so
- * the bond cap needs margin over the standing set alone.
+ * GPU solver capacity for the whole city. The Downtown city stands at 26,317 bodies and 57,714 bonds
+ * (seed 7). Bodies only grow in a session (every chunk and fragment takes a new slot), so the cap
+ * is not the budget: the frame time is. On the RTX 5070 Laptop the in-turn heavy session
+ * (tools/worst-case.mjs heavy: three tall buildings, then the worst case) grew the city by about
+ * 7,700 bodies at its peak and held 60 fps at the median and p95; heavier sessions slip past
+ * 16.7 ms well before the cap (shapes-polish.result.md). Fracture stops 256 slots short of the cap
+ * and ground breaks 2,500 short, so the standing set must leave the session's growth and that
+ * headroom free. Bonds are only uploaded at load and reset, and their passes run over the bonds
+ * there are, so the bond cap only needs margin over the standing set.
  */
 export const DISTRICT_V2_MAX_BODIES = 40_960;
-export const DISTRICT_V2_MAX_BONDS = 65_536;
+export const DISTRICT_V2_MAX_BONDS = 81_920;
 
 /** Where a run starts: the north end of the core's west street, looking south down it (as before the city grew). */
 export const DISTRICT_V2_START = { x: -DISTRICT_V2_PITCH * 0.5, y: DISTRICT_V2_CORE_EXTENT + 34, yaw: -Math.PI / 2 } as const;
@@ -3279,15 +3284,19 @@ export interface DistrictV2Options {
   pieces: MassedPieceOptions;
 }
 
-/** The trims and piece choices the city ships with (shapes-build.result.md has the measured steps). */
+/**
+ * The trims and piece choices the city ships with. shapes-build.result.md has PR #10's measured trims;
+ * shapes-polish.result.md the height won back under the measured session rule: L- and U-plans to 9
+ * storeys, all nine outer full blocks L or U, podiums of 2 or 3 storeys. (Wider cake tops and the
+ * interior beams each failed the session.)
+ */
 export const DISTRICT_V2_TRIMS: MassingTrims = {
   ...MASSING_UNTRIMMED,
-  outerMaxStoreys: 7,
+  outerMaxStoreys: 9,
   uMaxBays: 5,
   lMaxBays: 4,
   podiumMaxBays: 5,
-  podiumMaxStoreys: 2,
-  outerLuMax: 4,
+  podiumMaxStoreys: 3,
 };
 /** One piece trim: no beams on interior grid lines (flat-plate floors on columns); perimeter spandrels stay. */
 export const DISTRICT_V2_PIECES: MassedPieceOptions = { ...MASSED_PIECES_DEFAULT, interiorGirders: false, partitionEvery: 8 };
@@ -3307,10 +3316,11 @@ function lotRect(l: LotPlan): [number, number, number, number] {
 }
 
 /** The middle of a height-map building's tallest tier (where its lift core stands). */
-function massedCore(m: LotMassing, storeys: number): [number, number] {
-  let sx = 0, sy = 0, n = 0;
-  for (let x = 0; x < m.nx; x++) for (let y = 0; y < m.ny; y++) if (m.heights[x * m.ny + y] === storeys) { sx += x + 0.5; sy += y + 0.5; n++; }
-  return [m.center[0] + (sx / n - m.nx * 0.5) * BAY_SPACING, m.center[1] + (sy / n - m.ny * 0.5) * BAY_SPACING];
+/** The centre of a height-map building's lift shaft (the generator's own `liftCoreNode`), or null if it has none. */
+function massedCore(m: LotMassing): [number, number] | null {
+  const node = liftCoreNode(m.nx, m.ny, m.heights);
+  if (!node) return null;
+  return [m.center[0] + (node.ix - m.nx * 0.5) * BAY_SPACING, m.center[1] + (node.iy - m.ny * 0.5) * BAY_SPACING];
 }
 
 /** Where a height-map building's number goes: on the faces of its tallest tier. */
@@ -3707,7 +3717,7 @@ export function generateDistrictV2(seed = 7, options: DistrictV2Options = DISTRI
       y: spec.center[1],
       storeys: spec.storeys,
       bays: [spec.bays[0], spec.bays[1]],
-      core: m ? massedCore(m, spec.storeys) : [spec.center[0], spec.center[1]],
+      core: m ? massedCore(m) : [spec.center[0], spec.center[1]],
       facade: facadeStyle,
       tone: spec.facadeTone,
       first: pieceFirst,

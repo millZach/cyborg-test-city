@@ -12,6 +12,7 @@ import {
   generateDistrictV2,
 } from '../src/destruction/district-v2.ts';
 import { heightMapProblems } from '../src/destruction/massed-building.ts';
+import { GROUND_BREAK } from '../src/destruction/ground-break.ts';
 import { HeroGlassSystem } from '../src/destruction/glass.ts';
 import { DeformableHeightfield } from '../src/physics/heightfield.ts';
 import {
@@ -97,10 +98,12 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
     expect(start.yaw).toBeCloseTo(-Math.PI / 2, 9);
   });
 
-  it('builds the Downtown shapes on the same lots, numbers and heights, inside the body headroom of today', () => {
+  it('builds the Downtown shapes on the same lots, numbers and heights, inside the measured body budget', () => {
     const boxes = generateDistrictV2(7, { ...DISTRICT_V2_OPTIONS, massing: 'box' });
-    // standing bodies plus rubble headroom: at least today's headroom is left free
-    expect(DISTRICT_V2_MAX_BODIES - dist.bodies.length).toBeGreaterThanOrEqual(DISTRICT_V2_MAX_BODIES - boxes.bodies.length);
+    // The budget is measured on the GPU (tools/worst-case.mjs heavy, shapes-polish.result.md): the
+    // in-turn heavy session on this city grew it by up to 7,700 bodies at its peak (two runs) and held 60 fps.
+    // What stands must leave that growth, and the ground breaks' headroom, under the cap.
+    expect(dist.bodies.length + 7_700 + GROUND_BREAK.headroom).toBeLessThan(DISTRICT_V2_MAX_BODIES);
     let podium = 0, setback = 0, lu = 0, plant = 0;
     dist.buildings.forEach((b, k) => {
       const box = boxes.buildings[k];
@@ -174,14 +177,14 @@ describe('District v2 Generator & SweepGridV2 (Milestone 5)', () => {
 
     // GPU buffer scale budgets: what stands, and the headroom left for destruction
     expect(dist.bodies.length).toBeGreaterThanOrEqual(20000);
-    expect(dist.bodies.length).toBeLessThan(25000);
-    expect(DISTRICT_V2_MAX_BODIES - dist.bodies.length).toBeGreaterThan(16000);
+    expect(dist.bodies.length).toBeLessThan(27000);
+    expect(DISTRICT_V2_MAX_BODIES - dist.bodies.length).toBeGreaterThan(14000);
     // (bonds are only made at start-up and reset, so their headroom is not spent by a collapse)
     expect(dist.bonds.length).toBeGreaterThan(38000);
-    expect(dist.bonds.length).toBeLessThan(52000);
-    expect(DISTRICT_V2_MAX_BONDS - dist.bonds.length).toBeGreaterThan(12000);
+    expect(dist.bonds.length).toBeLessThan(60000);
+    expect(DISTRICT_V2_MAX_BONDS - dist.bonds.length).toBeGreaterThan(6000);
     expect(dist.totalGlassPanes).toBeGreaterThanOrEqual(5500);
-    expect(dist.totalGlassPanes).toBeLessThan(7000);
+    expect(dist.totalGlassPanes).toBeLessThan(9000);
 
     // Cars & bending lamp posts counts
     expect(dist.totalCars).toBeGreaterThanOrEqual(100);
