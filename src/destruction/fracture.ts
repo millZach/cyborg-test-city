@@ -389,8 +389,9 @@ export function fracturePiece(
 
       const proximity = clamp(1.15 - 0.45 * (rc.effDist / impactRadius), 0.58, 1.15);
       const strengthScale = 0.68 + 0.62 * clamp(strength / 22, 0, 1.2);
+      // (a beam melts its fragments out: they drop, never thrown; api.ts beam)
       const speed =
-        strength <= 0
+        strength <= 0 || mode === 'beam'
           ? 0
           : clamp((6.8 + rng() * 6.2) * proximity * strengthScale, 6.0, 16.0);
 
@@ -401,7 +402,7 @@ export function fracturePiece(
       ];
 
       const spinAxis = randomUnitVec(rng);
-      const spinRate = 2.5 + rng() * 6.0;
+      const spinRate = mode === 'beam' ? 0.3 + rng() * 0.6 : 2.5 + rng() * 6.0;
       const angVel: Vec3 = [
         spinAxis[0] * spinRate,
         spinAxis[1] * spinRate,
@@ -740,10 +741,11 @@ export function fractureKitPiece(
       const proximity = clamp(1.15 - 0.45 * (placed[i].effDist / impactRadius), 0.58, 1.15);
       const strengthScale = 0.68 + 0.62 * clamp(strength / 22, 0, 1.2);
       // (big authored pieces leave slower than the small grid cells did)
-      const speed = strength <= 0 ? 0 : clamp((5.2 + rng() * 4.8) * proximity * strengthScale, 4.0, 13.0);
+      // (a beam melts its fragments out: they drop, never thrown; api.ts beam)
+      const speed = strength <= 0 || mode === 'beam' ? 0 : clamp((5.2 + rng() * 4.8) * proximity * strengthScale, 4.0, 13.0);
       vel = [cone[0] * speed, cone[1] * speed, cone[2] * speed];
       const spin = randomUnitVec(rng);
-      const rate = 1.5 + rng() * 3.5;
+      const rate = mode === 'beam' ? 0.3 + rng() * 0.6 : 1.5 + rng() * 3.5;
       angVel = [spin[0] * rate, spin[1] * rate, spin[2] * rate];
     }
     chunks.push({ pos, quat: pose.quat, vel, angVel, halfExtents, mass, shapeId: s.shapeId, friction: 0.68, restitution: 0.06, flags: baseFlags });

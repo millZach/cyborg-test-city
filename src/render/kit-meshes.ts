@@ -66,7 +66,7 @@ import { boxProject, precastToneNode, toneGrey, toneKeepHue, triplanar, type Sca
 import { rotateByQuat, stencilInkNode, type N } from './tsl-helpers.ts';
 
 /** district-v2.ts BRICK_TONE_START: rc-concrete buildings with a tone from 3 up have punched windows. */
-const PUNCHED_TONE_START = 3;
+export const PUNCHED_TONE_START = 3;
 
 /** One building, as world-v2.ts's DistrictV2Data describes it. */
 export interface KitBuildingSource {
@@ -132,6 +132,8 @@ export class KitMeshes {
   private readonly forward = new THREE.Vector3();
   private readonly materials = new Map<KitMeshName, THREE.MeshStandardNodeMaterial>();
   private towers: number[] = [];
+  /** Bodies kept listed whatever the relist finds: the halves of cut kit pieces, drawn by kit-cut-meshes.ts. */
+  private readonly pinned = new Set<number>();
 
   constructor(opts: KitMeshesOptions) {
     this.opts = opts;
@@ -269,7 +271,28 @@ export class KitMeshes {
         a.needsUpdate = true;
       }
     }
+    for (const b of this.pinned) listed[b] = 1;
     this.listedAttr.needsUpdate = true;
+  }
+
+  /**
+   * Keep `bodies` listed (or stop, `on` false), so the box pass leaves them to another kit drawing
+   * while near: the halves of a cut kit piece (kit-cut-meshes.ts).
+   */
+  pin(bodies: readonly number[], on = true): void {
+    const listed = this.listedAttr.array as Float32Array;
+    for (const b of bodies) {
+      if (b < 0 || b >= listed.length) continue;
+      if (on) this.pinned.add(b);
+      else this.pinned.delete(b);
+      listed[b] = on ? 1 : 0;
+    }
+    this.listedAttr.needsUpdate = true;
+  }
+
+  /** Stop keeping any body listed (the world was reset). */
+  unpinAll(): void {
+    this.pin([...this.pinned], false);
   }
 
   /** Each body's painted-number placement (world-v2-render.ts syncBuildingNumbers), once built. */
@@ -373,7 +396,7 @@ export class KitMeshes {
 }
 
 /** What the kit shading reads from a vertex stage: the piece-frame position and normal, the pose and the body. */
-interface KitStage {
+export interface KitStage {
   /** Position in the piece's own frame at its live size (m). */
   local: N;
   /** Normal in the piece's own frame. */
@@ -392,7 +415,7 @@ interface KitStage {
  * pre-broken fragments. Shared by the kit meshes and their fragments, so a panel and the pieces it
  * breaks into wear the same surface in the same place.
  */
-function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptions, name: KitMeshName | 'fragment', stage: KitStage): void {
+export function shadeKit(material: THREE.MeshStandardNodeMaterial, opts: KitMeshesOptions, name: KitMeshName | 'fragment', stage: KitStage): void {
   const { textures: T } = opts;
   const { flagsU } = stage;
   const vLocal: N = varying(stage.local);

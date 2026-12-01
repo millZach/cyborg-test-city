@@ -1,7 +1,9 @@
-// Material-Specific Thermal Eye Beam Controller (Milestone 3).
-// - Glass: instant radial splintering / shattering with glittering GlassShard bursts.
-// - Concrete/Facade/Core/Partition: glowing cooling ThermalScars + narrow Voronoi gouging (exposing rebar).
-// - Steel Columns/Girders: rapid heating (0 -> 1.0 in ~0.4 s) with molten slag & sparks -> severPiece + 6-DOF check!
+// The eye beams' contact with a building: what the beam strikes and the heat it leaves.
+// - Glass: it pierces thin glass, breaking each pane it crosses (up to three) with a shard burst.
+// - A solid piece (concrete, brick, steel, drywall): the first standing piece it strikes, or a member
+//   it has already split (extraTargets). The cut itself is melt-cut.ts's: this finds the hit, leaves
+//   the hot spot (a glowing scar that cools in SCAR_LIFETIME), and heats steel so it glows.
+// - The ground: a glowing scar, sparks and gravel.
 // Coordinate system: Z-up, metres, seconds.
 
 import {
@@ -14,12 +16,20 @@ import {
   type Vec3,
 } from '../physics/types.ts';
 import type { DeformableHeightfield } from '../physics/heightfield.ts';
-import { canFracturePiece, fracturePiece, generateImpactChips } from './fracture.ts';
 import type { HeroGlassSystem } from './glass.ts';
 import type { HeroBuildingSim, HeroDamageResult } from './hero-building.ts';
 import type { RebarCageStore } from './rebar.ts';
 
 export type ThermalHitKind = 'none' | 'steel' | 'concrete' | 'glass' | 'ground';
+
+/** A box the beam can strike besides the standing pieces: a member already split, struck as a whole. */
+export interface BeamTarget {
+  key: number;
+  pos: Vec3;
+  halfExtents: Vec3;
+  quat: Quat;
+  material: StructuralMaterialId;
+}
 
 export interface ThermalBeamStepOptions {
   origin: Vec3;
@@ -31,14 +41,19 @@ export interface ThermalBeamStepOptions {
   rebar: RebarCageStore;
   heightfield?: DeformableHeightfield;
   hullCount: number;
+  extraTargets?: readonly BeamTarget[];
 }
 
 export interface ThermalBeamResult {
   hitPoint: Vec3 | null;
   hitNormal: Vec3 | null;
   hitKind: ThermalHitKind;
+  /** The standing piece struck (local), or -1. */
   hitBodyId: number;
+  /** The extra target struck (its key), or -1. */
+  hitTarget: number;
   heatUpdates: { index: number; heat: number }[];
+  /** Always empty, null and false: the beam no longer breaks pieces itself (melt-cut.ts cuts them). Kept for the sandbox. */
   fractured: FracturePieceResult[];
   damage: HeroDamageResult | null;
   debris: MicroDebrisSpawn[];
@@ -49,7 +64,9 @@ const MAX_SCARS = 64;
 const SCAR_LIFETIME = 4.5; // seconds from heat 1.0 -> 0.0
 const STEEL_HEAT_RATE = 2.65; // ~0.38-0.40 s to reach 1.0 on direct steel hit
 const STEEL_COOL_RATE = 0.22; // cools slowly over ~4.5 s when beam moves away
-const CONCRETE_CUT_INTERVAL = 1 / 14; // ~14 Voronoi gouge cuts/sec while held on concrete
+/** Steel struck or grazed glows no hotter than a dull red: the white heat is the cut's own (melt-marks.ts). */
+const STEEL_MAX_HEAT = 0.12;
+const HOT_SPOT_RADIUS = 0.3; // the incandescent spot where the beam strikes a piece (m)
 const BEAM_PLASMA_RADIUS = 0.72; // finite twin-beam plasma envelope radius for grazing steel girders/columns
 
 function createRng(seed: number): () => number {
@@ -290,43 +307,6 @@ function intersectRayHeightfield(
   return null;
 }
 
-function mergeDamageResults(a: HeroDamageResult | null, b: HeroDamageResult): HeroDamageResult {
-  if (!a) return b;
-  const seenPatches = new Set<number>(a.dynamicPatches.map((p) => p.index));
-  const mergedPatches = [...a.dynamicPatches];
-  for (const p of b.dynamicPatches) {
-    if (!seenPatches.has(p.index)) {
-      seenPatches.add(p.index);
-      mergedPatches.push(p);
-    }
-  }
-  const seenBonds = new Set<number>(a.brokenBondIds);
-  const mergedBonds = [...a.brokenBondIds];
-  for (const id of b.brokenBondIds) {
-    if (!seenBonds.has(id)) {
-      seenBonds.add(id);
-      mergedBonds.push(id);
-    }
-  }
-  return {
-    dynamicPatches: mergedPatches,
-    brokenBondIds: mergedBonds,
-    removedCount: a.removedCount + b.removedCount,
-    failedElementsCount: a.failedElementsCount + b.failedElementsCount,
-    yieldingElementsCount: Math.max(a.yieldingElementsCount, b.yieldingElementsCount),
-    detachedCount: a.detachedCount + b.detachedCount,
-    stressSolveMs: a.stressSolveMs + b.stressSolveMs,
-    wakeVolume: {
-      minX: Math.min(a.wakeVolume.minX, b.wakeVolume.minX),
-      minY: Math.min(a.wakeVolume.minY, b.wakeVolume.minY),
-      minZ: Math.min(a.wakeVolume.minZ, b.wakeVolume.minZ),
-      maxX: Math.max(a.wakeVolume.maxX, b.wakeVolume.maxX),
-      maxY: Math.max(a.wakeVolume.maxY, b.wakeVolume.maxY),
-      maxZ: Math.max(a.wakeVolume.maxZ, b.wakeVolume.maxZ),
-    },
-  };
-}
-
 export class ThermalBeamController {
   heat: Float32Array;
   readonly scars: ThermalScar[] = [];
@@ -335,7 +315,6 @@ export class ThermalBeamController {
   private readonly seed: number;
   private rng: () => number;
   private readonly heatedBodies = new Set<number>();
-  private cutCooldown = 0;
   private stepCounter = 0;
 
   constructor(bodyCount = 0, seed = 7771) {
@@ -398,30 +377,6 @@ export class ThermalBeamController {
       this.scars[oldestIdx] = scar;
     }
     this.version++;
-  }
-
-  private traceWallCut(pos: Vec3, normal: Vec3, piece: number): void {
-    // Bridge consecutive samples on one face. A jump across an opening starts a fresh cut.
-    let previous: ThermalScar | undefined;
-    let nearest = 1.9;
-    for (const scar of this.scars) {
-      if (scar.piece !== piece || scar.age > 0.17) continue;
-      const dx = pos[0] - scar.pos[0], dy = pos[1] - scar.pos[1], dz = pos[2] - scar.pos[2];
-      if (Math.abs(dx * normal[0] + dy * normal[1] + dz * normal[2]) > 0.06 ||
-        scar.normal[0] * normal[0] + scar.normal[1] * normal[1] + scar.normal[2] * normal[2] < 0.98) continue;
-      const distance = Math.hypot(dx, dy, dz);
-      if (distance < nearest) { nearest = distance; previous = scar; }
-    }
-    if (previous) {
-      const from = [...previous.pos];
-      const steps = Math.ceil(nearest / 0.17);
-      for (let i = 1; i < steps; i++) {
-        const t = i / steps;
-        this.addOrRefreshScar([from[0] + (pos[0] - from[0]) * t, from[1] + (pos[1] - from[1]) * t,
-          from[2] + (pos[2] - from[2]) * t], normal, 0.19, piece);
-      }
-    }
-    this.addOrRefreshScar(pos, normal, 0.19, piece);
   }
 
   private emitSparksAndSlag(
@@ -519,7 +474,7 @@ export class ThermalBeamController {
    * Advances one frame of the material-specific thermal eye beam.
    */
   stepBeam(opts: ThermalBeamStepOptions): ThermalBeamResult {
-    const { origin, dt, sim, glass, rebar, heightfield, hullCount } = opts;
+    const { origin, dt, sim, glass, heightfield } = opts;
     const safeDt = Math.max(0.001, dt);
     const maxDist = opts.maxDist ?? 220;
     const unitDir = normalize3(opts.dir);
@@ -528,19 +483,18 @@ export class ThermalBeamController {
     this.ensureHeatCapacity(sim.data.bodies.length);
 
     const debris: MicroDebrisSpawn[] = [];
-    const fractured: FracturePieceResult[] = [];
     const heatUpdates: { index: number; heat: number }[] = [];
     const heatedThisStep = new Set<number>();
-    let damage: HeroDamageResult | null = null;
-    let steelSevered = false;
 
     const { pieces, bodies } = sim.data;
 
     // -----------------------------------------------------------------------
-    // 1. Analytic ray-OBB intersection against all standing non-parked pieces
+    // 1. The nearest solid: the standing pieces, the split members, the ground
     // -----------------------------------------------------------------------
     let bestSolidT = maxDist;
     let bestPieceId = -1;
+    let bestTarget = -1;
+    let bestMaterial: StructuralMaterialId = StructuralMaterialId.Concrete;
     let bestSolidNormal: Vec3 | null = null;
     let bestSolidPoint: Vec3 | null = null;
     let hitGround = false;
@@ -553,13 +507,22 @@ export class ThermalBeamController {
       if (hit && hit.t < bestSolidT) {
         bestSolidT = hit.t;
         bestPieceId = i;
+        bestMaterial = p.material;
         bestSolidNormal = hit.normal;
-        bestSolidPoint = [
-          origin[0] + unitDir[0] * hit.t,
-          origin[1] + unitDir[1] * hit.t,
-          origin[2] + unitDir[2] * hit.t,
-        ];
       }
+    }
+    for (const target of opts.extraTargets ?? []) {
+      const hit = intersectRayObb(origin, unitDir, target.pos, target.halfExtents, target.quat, bestSolidT);
+      if (hit && hit.t < bestSolidT) {
+        bestSolidT = hit.t;
+        bestPieceId = -1;
+        bestTarget = target.key;
+        bestMaterial = target.material;
+        bestSolidNormal = hit.normal;
+      }
+    }
+    if (bestSolidNormal) {
+      bestSolidPoint = [origin[0] + unitDir[0] * bestSolidT, origin[1] + unitDir[1] * bestSolidT, origin[2] + unitDir[2] * bestSolidT];
     }
 
     // Check heightfield ground intersection up to bestSolidT
@@ -568,6 +531,7 @@ export class ThermalBeamController {
       if (groundHit && groundHit.t < bestSolidT) {
         bestSolidT = groundHit.t;
         bestPieceId = -1;
+        bestTarget = -1;
         bestSolidPoint = groundHit.point;
         bestSolidNormal = groundHit.normal;
         hitGround = true;
@@ -602,135 +566,34 @@ export class ThermalBeamController {
       remainingGlassDist -= advance;
     }
 
-    // Helper to heat a steel body and sever it if heat reaches 1.0
-    const heatSteelBody = (
-      bodyId: number,
-      heatDelta: number,
-      impactPos: Vec3,
-      impactNormal: Vec3,
-      isDirectHit: boolean,
-    ): void => {
+    // Heat a standing steel body so it glows (the cut is melt-cut.ts's; heat no longer severs).
+    const heatSteelBody = (bodyId: number, heatDelta: number, impactPos: Vec3, impactNormal: Vec3, sparks: boolean): void => {
       if (sim.standing[bodyId] !== 1) return;
-      const nextHeat = Math.min(1.0, this.heat[bodyId] + heatDelta);
+      const nextHeat = Math.min(STEEL_MAX_HEAT, this.heat[bodyId] + heatDelta);
       this.heat[bodyId] = nextHeat;
       this.heatedBodies.add(bodyId);
       heatedThisStep.add(bodyId);
       heatUpdates.push({ index: bodyId, heat: nextHeat });
-
-      if (isDirectHit) {
-        this.emitSparksAndSlag(impactPos, impactNormal, 7, 4, debris);
-      }
-
-      if (nextHeat >= 1.0) {
-        const severRes = sim.severPiece(bodyId, impactPos, unitDir);
-        damage = mergeDamageResults(damage, severRes);
-        steelSevered = true;
-
-        // Dramatic molten severance burst!
-        this.emitSparksAndSlag(impactPos, impactNormal, 22, 14, debris);
-
-        // Shatter any glass hosted on released pieces
-        if (severRes.dynamicPatches.length > 0) {
-          const releasedIds = severRes.dynamicPatches.map((patch) => patch.index);
-          const gDebris = glass.applyHostDestroyed(releasedIds, unitDir);
-          for (const d of gDebris) debris.push(d);
-        }
-      }
+      if (sparks) this.emitSparksAndSlag(impactPos, impactNormal, 4, 1, debris);
     };
 
     // -----------------------------------------------------------------------
-    // 3. Process primary solid hit (Steel vs Concrete vs Ground vs Glass-only)
+    // 3. What was struck
     // -----------------------------------------------------------------------
     let hitKind: ThermalHitKind = 'none';
     let hitPoint: Vec3 | null = bestSolidPoint;
     let hitNormal: Vec3 | null = bestSolidNormal;
     let hitBodyId = bestPieceId;
 
-    if (bestPieceId >= 0 && bestSolidPoint && bestSolidNormal) {
-      const piece = pieces[bestPieceId];
-
-      if (piece.material === StructuralMaterialId.Steel) {
-        // STEEL COLUMN / GIRDER: rapid heating -> molten orange -> severPiece!
-        hitKind = 'steel';
-        heatSteelBody(bestPieceId, safeDt * STEEL_HEAT_RATE, bestSolidPoint, bestSolidNormal, true);
-      } else {
-        // CONCRETE / FACADE / CORE / PARTITION: ThermalScar + Voronoi gouging + exposed rebar!
-        hitKind = 'concrete';
-        this.traceWallCut(bestSolidPoint, bestSolidNormal, bestPieceId);
-        this.emitSparksAndSlag(bestSolidPoint, bestSolidNormal, 9, 0, debris);
-
-        this.cutCooldown -= safeDt;
-        if (this.cutCooldown <= 0) {
-          if (canFracturePiece(piece)) {
-            this.cutCooldown = CONCRETE_CUT_INTERVAL;
-            const fracRes = fracturePiece(piece, {
-              impactCenter: bestSolidPoint,
-              impactDir: unitDir,
-              impactRadius: 1.35,
-              strength: 14,
-              hullCount: Math.max(1, hullCount),
-              seed: (this.seed ^ (bestPieceId * 2654435761) ^ (this.stepCounter * 97)) >>> 0,
-              rebar,
-              mode: 'beam',
-            });
-            fractured.push(fracRes);
-            for (const d of fracRes.debris) debris.push(d);
-            this.emitSparksAndSlag(bestSolidPoint, bestSolidNormal, 6, 0, debris);
-
-            // Once parked, a core wall or slab can no longer carry structural loads.
-            // Its ragged fragments can still cling to nearby standing pieces.
-            if (piece.structural || piece.kind === 'slab') {
-              const severRes = sim.severPiece(bestPieceId, bestSolidPoint, unitDir);
-              sim.fractured[bestPieceId] = 1;
-              const filteredPatches = severRes.dynamicPatches.filter((p) => p.index !== bestPieceId);
-              damage = mergeDamageResults(damage, {
-                ...severRes,
-                dynamicPatches: filteredPatches,
-              });
-              const releasedIds = [bestPieceId, ...filteredPatches.map((p) => p.index)];
-              const gDebris = glass.applyHostDestroyed(releasedIds, unitDir);
-              for (const d of gDebris) debris.push(d);
-            } else {
-              const brokenBondIds = sim.markPieceFractured(bestPieceId, false);
-              if (brokenBondIds.length > 0) {
-                damage = mergeDamageResults(damage, {
-                  dynamicPatches: [],
-                  brokenBondIds,
-                  removedCount: 1,
-                  failedElementsCount: 0,
-                  yieldingElementsCount: 0,
-                  detachedCount: 0,
-                  stressSolveMs: 0,
-                  wakeVolume: {
-                    minX: piece.pos[0] - piece.halfExtents[0] - 1.5,
-                    minY: piece.pos[1] - piece.halfExtents[1] - 1.5,
-                    minZ: Math.max(0, piece.pos[2] - piece.halfExtents[2] - 1.5),
-                    maxX: piece.pos[0] + piece.halfExtents[0] + 1.5,
-                    maxY: piece.pos[1] + piece.halfExtents[1] + 1.5,
-                    maxZ: piece.pos[2] + piece.halfExtents[2] + 1.5,
-                  },
-                });
-              }
-              const gDebris = glass.applyHostDestroyed([bestPieceId], unitDir);
-              for (const d of gDebris) debris.push(d);
-            }
-          } else {
-            // Non-fracturable concrete piece (e.g. stair / roof-unit): emit spalling chips
-            this.cutCooldown = CONCRETE_CUT_INTERVAL;
-            const chips = generateImpactChips(
-              bestSolidPoint,
-              bestSolidNormal,
-              6,
-              [0.52, 0.5, 0.48],
-              6.5,
-              this.seed ^ this.stepCounter,
-            );
-            for (const c of chips) debris.push(c);
-          }
-        }
+    if ((bestPieceId >= 0 || bestTarget >= 0) && bestSolidPoint && bestSolidNormal) {
+      hitKind = bestMaterial === StructuralMaterialId.Steel ? 'steel' : 'concrete';
+      // The incandescent spot where it strikes (the trench itself is drawn by render/melt-marks.ts).
+      this.addOrRefreshScar(bestSolidPoint, bestSolidNormal, HOT_SPOT_RADIUS, bestPieceId >= 0 ? bestPieceId : undefined);
+      if (bestPieceId >= 0 && hitKind === 'steel') {
+        heatSteelBody(bestPieceId, safeDt * STEEL_HEAT_RATE, bestSolidPoint, bestSolidNormal, false);
       }
 
-      // Twin-beam plasma sheath heating: heats any standing steel girder/column grazed along the
+      // Twin-beam plasma sheath heating: warms any standing steel girder/column grazed along the
       // beam cylinder (up to BEAM_PLASMA_RADIUS from the beam axis up to the impact point)
       for (let i = 0; i < pieces.length; i++) {
         if (i === bestPieceId || sim.standing[i] !== 1) continue;
@@ -749,13 +612,7 @@ export class ThermalBeamController {
         if (grazing) {
           // Smooth falloff from intense heating near beam core to warming at outer plasma sheath
           const falloff = Math.max(0.45, 1.0 - (grazing.dist / BEAM_PLASMA_RADIUS) * 0.55);
-          heatSteelBody(
-            i,
-            safeDt * STEEL_HEAT_RATE * falloff,
-            grazing.point,
-            bestSolidNormal,
-            grazing.dist < 0.35,
-          );
+          heatSteelBody(i, safeDt * STEEL_HEAT_RATE * falloff, grazing.point, bestSolidNormal, grazing.dist < 0.35);
         }
       }
     } else if (hitGround && bestSolidPoint && bestSolidNormal) {
@@ -801,11 +658,12 @@ export class ThermalBeamController {
       hitNormal,
       hitKind,
       hitBodyId,
+      hitTarget: bestTarget,
       heatUpdates,
-      fractured,
-      damage,
+      fractured: [],
+      damage: null,
       debris,
-      steelSevered,
+      steelSevered: false,
     };
   }
 
@@ -813,7 +671,6 @@ export class ThermalBeamController {
     this.heat.fill(0);
     this.heatedBodies.clear();
     this.scars.length = 0;
-    this.cutCooldown = 0;
     this.stepCounter = 0;
     this.rng = createRng(this.seed);
     this.version++;
