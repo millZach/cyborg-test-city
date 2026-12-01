@@ -55,6 +55,12 @@ type N = any;
 /** Objects on this layer are drawn in the frame but left out of the AO prepass. */
 export const AO_PREPASS_SKIP = 1;
 
+/**
+ * A material may carry a node under this userData key: 1 where the screen-space AO applies, 0
+ * where it must not (the kit's opaque spandrel glass shares its material with the aluminium).
+ */
+export const SCREEN_AO_MASK = 'screenAoMask';
+
 /** The AO's reach and strength (m and unitless), tuned on the district's 6 m bays and 3.6 m storeys. */
 const AO = { radius: 2.4, thickness: 2.5, distanceFallOff: 1.0, scale: 1.6, samples: 16, resolution: 0.5 } as const;
 
@@ -137,7 +143,17 @@ export function createPostPipeline(renderer: THREE.WebGPURenderer, scene: THREE.
     // Denoised once into a texture, read at each pixel's screen position by the scene's materials.
     aoNode = rtt(denoised, null, null, { type: THREE.HalfFloatType, resolutionScale: AO.resolution });
     aoNode.uvNode = screenUV;
-    scenePass.contextNode = builtinAOContext(aoNode.r);
+    // (three's builtinAOContext, plus a material's SCREEN_AO_MASK: opaque glass in a shared material takes none)
+    const screenAo: N = aoNode.r;
+    const aoContext: N = builtinAOContext(screenAo);
+    scenePass.contextNode = aoContext;
+    const getAO = aoContext.value.getAO;
+    aoContext.value.getAO = (input: N, ctx: { material: THREE.Material }): N => {
+      const mask: N = ctx.material.userData?.[SCREEN_AO_MASK];
+      if (!mask || ctx.material.transparent) return getAO(input, ctx);
+      const masked: N = mix(float(1), screenAo, mask);
+      return input !== null ? input.mul(masked) : masked;
+    };
   }
 
   const uProjInv = uniform(new THREE.Matrix4());

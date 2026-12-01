@@ -1,11 +1,18 @@
 // The building look's pure logic: which kit node a piece wears, how it is turned to face out of its
 // building, how a kit vertex lands on the piece's box, the window piers, the distance fallback,
 // which buildings stay glass towers, and the code-made stand-ins' budgets. No GPU.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { FRAGMENT_LAYOUTS, FRAGMENT_NODES, layoutLeaves } from '../src/destruction/fragment-layout.ts';
 import { DISTRICT_V2_OPTIONS, generateDistrictV2 } from '../src/destruction/district-v2.ts';
 import {
   classifyKitPiece,
+  cornerQuarter,
+  detailDrawn,
   drawnBy,
+  reentrantQuarter,
+  risesOutOfRoof,
+  ROOF_UPSTAND_OFFSET,
   KIT_DISTANCE,
   KIT_NODE_NAMES,
   KIT_NODES,
@@ -176,6 +183,108 @@ describe('classifyKitPiece', () => {
   });
 });
 
+describe('the kit-corner parts', () => {
+  // A 2 x 2 bay L: bays (0,0), (1,0), (0,1) stand 4 storeys, (1,1) is open; its re-entrant corner is
+  // the grid node (1,1), at the building's centre (100, 200). massed-building.ts stands each corner
+  // pilaster 0.34 m off its node toward the open diagonal.
+  const L: KitBuildingInfo = { ...precast, storeys: 4, bays: { nx: 2, ny: 2, h: [4, 4, 4, 0] } };
+  const pilaster = (x: number, y: number, storey = 1) => ({ kind: 'facade' as const, storey, halfExtents: [0.16, 0.16, 1.78] as Vec3, pos: [x, y, 5] as Vec3 });
+
+  it('draws the inside pilaster at a re-entrant corner, its open quadrant turned to the missing bay', () => {
+    expect(classifyKitPiece(pilaster(100.34, 200.34), L)).toMatchObject({ node: 'facade_pilaster_inner', quarter: 2 });
+    // the outside corners keep the square pilaster
+    expect(classifyKitPiece(pilaster(93.66, 193.66), L).node).toBe('facade_pilaster');
+    expect(classifyKitPiece(pilaster(106.34, 193.66), L).node).toBe('facade_pilaster');
+    // and so does a box building, which has no re-entrant corners
+    expect(classifyKitPiece(pilaster(100.34, 200.34), precast).node).toBe('facade_pilaster');
+    // each missing bay gets its own turn: the kit's (-1, -1) diagonal pointed at it
+    const at = (h: number[], x: number, y: number) => reentrantQuarter(pilaster(x, y), { ...L, bays: { nx: 2, ny: 2, h } });
+    expect(at([0, 4, 4, 4], 99.66, 199.66)).toBe(0);
+    expect(at([4, 4, 0, 4], 100.34, 199.66)).toBe(1);
+    expect(at([4, 0, 4, 4], 99.66, 200.34)).toBe(3);
+    // above the L's roof nothing stands: no corner
+    expect(reentrantQuarter(pilaster(100.34, 200.34, 4), L)).toBeNull();
+  });
+
+  it('finds an inside pilaster at every re-entrant corner of the Downtown city, and nowhere else', () => {
+    const d = generateDistrictV2(7);
+    let inner = 0, outer = 0;
+    for (const e of d.buildings) {
+      const b = e.data;
+      const info: KitBuildingInfo = { ...precast, center: b.center, storeys: b.storeys, bays: b.bayHeights };
+      for (const p of b.pieces) {
+        if (p.kind !== 'facade' || Math.max(p.halfExtents[0], p.halfExtents[1]) >= 0.3) continue;
+        const a = classifyKitPiece(p, info);
+        if (a.node === 'facade_pilaster_inner') inner++;
+        else if (a.node === 'facade_pilaster') outer++;
+      }
+    }
+    expect(inner).toBeGreaterThan(50);
+    expect(outer).toBeGreaterThan(inner);
+  });
+
+  it('rides the roof upstand on a tier wall\'s lowest panel where it rises out of a lower roof, nowhere else', () => {
+    // A podium of 2 storeys on bay row y = 0, a 6-storey tier on row y = 1 (bays h[bx * ny + by]).
+    const P: KitBuildingInfo = { ...precast, storeys: 6, bays: { nx: 1, ny: 2, h: [2, 6] } };
+    const sill = (storey: number, y: number, face: number) => ({ kind: 'facade' as const, storey, halfExtents: [2.5, 0.09, 0.47] as Vec3, pos: [100, y, storey * 3.6 + 0.49] as Vec3, face });
+    // the tier's south wall, facing the podium roof (face 0, -Y), at the podium's roof storey
+    expect(classifyKitPiece(sill(2, 199.66, 0), P)).toMatchObject({ node: 'facade_sill', upstand: true });
+    expect(risesOutOfRoof(sill(3, 199.66, 0), P)).toBe(false);
+    // the outer walls stand on the ground, and the ground storey is never a roof
+    expect(classifyKitPiece(sill(2, 206.34, 2), P).upstand).toBe(false);
+    expect(classifyKitPiece(sill(0, 193.66, 0), P).upstand).toBe(false);
+    // a box building has no lower roofs
+    expect(classifyKitPiece(sill(2, 190, 0), precast).upstand).toBe(false);
+  });
+
+  it('puts upstands on the Downtown city\'s podium and tier walls', () => {
+    const d = generateDistrictV2(7);
+    let upstands = 0;
+    for (const e of d.buildings) {
+      const b = e.data;
+      const info: KitBuildingInfo = { ...precast, center: b.center, storeys: b.storeys, bays: b.bayHeights };
+      for (const p of b.pieces) if (p.kind === 'facade' && classifyKitPiece(p, info).upstand) upstands++;
+    }
+    expect(upstands).toBeGreaterThan(20);
+  });
+
+  it('stretches the upstand along its panel as drawn and keeps its section in metres, under the panel', () => {
+    const spec = KIT_NODES.roof_upstand;
+    // a 6 m bay's panel, drawn 2.955 m half long: the upstand's ends reach the panel's
+    const [x, y, z] = kitToPiece([3.0, -0.125, -0.15], spec, 0, [2.955, 0.09, 0.47]);
+    expect(x).toBeCloseTo(2.955);
+    expect(y).toBeCloseTo(-0.125 + ROOF_UPSTAND_OFFSET[1]);
+    // its foot on the lower roof's top: 0.50 m under the sill's centre
+    expect(z).toBeCloseTo(-0.5);
+    // turned with its panel, the long axis follows
+    const t = kitToPiece([3.0, 0.125, 0.15], spec, 1, [0.09, 2.0, 0.47]);
+    expect(t[1]).toBeCloseTo(2.0);
+    expect(t[0]).toBeCloseTo(-(0.125 + ROOF_UPSTAND_OFFSET[1]));
+  });
+
+  it('centres the window piers on their bay, not on a panel set back at a re-entrant corner', () => {
+    // a 6 m bay from x 94 to 100; the panel's east end set back at the corner moves its centre west
+    const B: KitBuildingInfo = { ...precast, punched: true, bays: { nx: 2, ny: 2, h: [4, 4, 4, 0] } };
+    const sill = { kind: 'facade' as const, storey: 1, halfExtents: [2.5225, 0.09, 0.47] as Vec3, pos: [96.7725, 193.66, 4] as Vec3, face: 0 };
+    expect(classifyKitPiece(sill, B).pierShift).toBeCloseTo(0.2275);
+    // turned a half, kit +X is world -X
+    expect(classifyKitPiece({ ...sill, pos: [96.7725, 206.34, 4], face: 2 }, B).pierShift).toBeCloseTo(-0.2275);
+    // a centred panel needs none
+    expect(classifyKitPiece({ ...sill, pos: [97, 193.66, 4] }, B).pierShift).toBeCloseTo(0);
+  });
+
+  it('turns every curtain-wall corner mullion so its fin points along its corner\'s outside diagonal', () => {
+    const at = (x: number, y: number) => classifyKitPiece({ kind: 'facade', storey: 4, halfExtents: [0.16, 0.16, 1.78], pos: [x, y, 5] }, tower).quarter;
+    // the fin is authored on (-X, -Y): one turn takes it to (+X, -Y), two to (+X, +Y), three to (-X, +Y)
+    expect(at(91, 191)).toBe(0);
+    expect(at(109, 191)).toBe(1);
+    expect(at(109, 209)).toBe(2);
+    expect(at(91, 209)).toBe(3);
+    // a height-map tower: from the pilaster's own grid node
+    expect(cornerQuarter(pilaster(106.34, 193.66), L)).toBe(1);
+  });
+});
+
 describe('kitToPiece', () => {
   it('stretches a kit mesh from its nominal box to the piece box', () => {
     expect(kitToPiece([2.75, -0.09, 0.47], KIT_NODES.facade_sill, 0, [3, 0.09, 0.47])).toEqual([3, -0.09, 0.47]);
@@ -240,6 +349,19 @@ describe('the distance fallback', () => {
     expect(drawnBy({ listed: false, fractured: false, distance: 10 })).toBe('box');
   });
 
+  it('shares one rule between a list and its shaders, so a body the list missed keeps its coarse drawing', () => {
+    // the fragments: a near row draws while listed and within the cut, the far row exactly otherwise
+    for (const listed of [true, false]) {
+      for (const distance of [5, 59.9, 60, 60.1, 200]) {
+        const near = listed && detailDrawn({ listed, intact: true, distance }, 60);
+        const far = !detailDrawn({ listed, intact: true, distance }, 60);
+        expect(Number(near) + Number(far), `listed ${listed} at ${distance} m`).toBe(1);
+      }
+    }
+    // a fragment spawned outside the near list that has flown within the cut stays drawn (planar)
+    expect(detailDrawn({ listed: false, intact: true, distance: 10 }, 60)).toBe(false);
+  });
+
   it('lists the bodies whose rest place is within reach of the eye', () => {
     const rest = new Float32Array([0, 0, 0, 100, 0, 0, 0, 151, 0, 0, 0, 149]);
     expect(listKitInstances(Int32Array.from([0, 1, 2, 3]), rest, [0, 0, 0], 150)).toEqual([0, 1, 3]);
@@ -296,6 +418,25 @@ describe('the code-made stand-ins', () => {
       for (let i = 0; i < d.positions.length; i += 3) {
         for (let k = 0; k < 3; k++) expect(Math.abs(d.positions[i + k]), `${name} axis ${k}`).toBeLessThanOrEqual(n[k] + 0.06 + 1e-6);
       }
+    }
+  });
+});
+
+describe('the kit GLBs in public/', () => {
+  const nodeNames = (file: string): string[] => {
+    const buf = readFileSync(new URL(`../public/assets/building-kit/${file}`, import.meta.url));
+    const len = buf.readUInt32LE(12);
+    return (JSON.parse(buf.subarray(20, 20 + len).toString('utf8')).nodes as { name: string }[]).map((n) => n.name);
+  };
+
+  it('hold every kit node, the corner parts included', () => {
+    expect(nodeNames('precast-kit.glb').sort()).toEqual([...KIT_NODE_NAMES].sort());
+  });
+
+  it('hold every authored fragment of every fragment layout', () => {
+    const names = new Set(nodeNames('precast-fragments.glb'));
+    for (const node of FRAGMENT_NODES) {
+      layoutLeaves(FRAGMENT_LAYOUTS[node]).forEach((_, i) => expect(names.has(`${node}__${i}`), `${node}__${i}`).toBe(true));
     }
   });
 });
