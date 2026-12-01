@@ -20,7 +20,7 @@
 //                                                 into captures/stills/worst-case/: the harness view,
 //                                                 down the street between the two, and from above
 //   env BASE (default http://127.0.0.1:5340, a running `npm run dev`), SECONDS, QUERY (more of the page's
-//   query, e.g. dust=0)
+//   query, e.g. dust=0), UNCAPPED=1 (vsync and the frame-rate limit off: what a frame really costs)
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,7 +33,8 @@ const PRE = Number(process.env.PRE ?? 3);
 const SPACING = Number(process.env.SPACING ?? 12);
 const seconds = Number(process.env.SECONDS ?? (mode === 'heavy' ? 1 + PRE * SPACING + 8 + 16 : 24));
 const { launch, needGpu } = await import(pathToFileURL(join(root, 'tools', 'browser.mjs')).href);
-const page = await launch({ width: 1280, height: 720 });
+const uncapped = process.env.UNCAPPED === '1';
+const page = await launch({ width: 1280, height: 720, uncapped });
 
 // Runs in the page: picks the pair and returns the two blasts and the cameras.
 const PLAN = `(()=>{
@@ -61,7 +62,7 @@ const PLAN = `(()=>{
       above:{eye:[mid[0]-sx*25,mid[1]-sy*25,140], target:[mid[0],mid[1],0], fov:50} } };
 })()`;
 
-const report = { mode, name };
+const report = { mode, name, uncapped };
 try {
   await page.goto(`${base}/fly.html?film=1&seed=7&hud=0${process.env.QUERY ? '&' + process.env.QUERY : ''}`);
   await page.until('window.__fly?.ready || window.__fly?.error', 180);
