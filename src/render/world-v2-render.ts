@@ -17,6 +17,7 @@ import {
   cross,
   dot,
   float,
+  materialOpacity,
   floatBitsToUint,
   floor,
   fract,
@@ -95,6 +96,7 @@ import { createGlassDebrisMesh } from './glass-debris.ts';
 import { ReflectionBuildings } from './reflection-buildings.ts';
 import reflectedFacadeSource from './reflected-facade.wgsl?raw';
 import type { Building } from '../world/types.ts';
+import type { WorldGlow } from '../world/api.ts';
 import { loadFragments, loadKit } from './building-kit-glb.ts';
 import { pickGlassTowers } from './glass-towers.ts';
 import { FILL_INTENSITY, GROUND_BOUNCE, skyColor, SKY_FILL, SUN_COLOR, SUN_DIR, SUN_INTENSITY } from './golden-hour.ts';
@@ -447,6 +449,20 @@ export class WorldV2Renderer {
   readonly scene = new THREE.Scene();
   readonly renderer: THREE.WebGPURenderer;
   readonly sun: THREE.Vector3 = SUN_DIR.clone();
+  private glowApi: WorldGlow | null = null;
+
+  /** api.ts World.glow: the post pipeline's glow pass, after the smoke (post-pipeline.ts, step 6). */
+  get glow(): WorldGlow {
+    return (this.glowApi ??= {
+      scene: this.post.glow,
+      occlude: (material: THREE.Material) => {
+        const m = material as THREE.NodeMaterial;
+        const opacity: N = m.opacityNode ?? materialOpacity;
+        m.opacityNode = opacity.mul(this.post.inFrontOfScene);
+        m.needsUpdate = true;
+      },
+    });
+  }
 
   readonly maxBodies: number;
   readonly maxDebris: number;

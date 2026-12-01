@@ -142,6 +142,12 @@ export interface WorldEvents {
   carExploded: { piece: number; value: number; at: Vec3; chain: boolean };
 }
 
+/** World.glow: glows drawn over the finished frame. */
+export interface WorldGlow {
+  readonly scene: THREE.Scene;
+  occlude(material: THREE.Material): void;
+}
+
 export interface World {
   /** The generated district: buildings (position, storeys, bounds, number), streets, every piece and pane. Read-only. */
   readonly district: District;
@@ -150,6 +156,13 @@ export interface World {
   readonly renderer: THREE.WebGPURenderer;
   /** The sun's direction (unit, from the scene towards the sun), for the player's own lighting or lens effects. */
   readonly sun: THREE.Vector3;
+  /**
+   * Light the player adds over the finished frame, after the world's haze and its smoke and fire, so
+   * smoke never covers a glow in front of it: the eye beams. Add additive meshes and sprites with
+   * node materials that write no depth to `scene`, and pass each material to `occlude`, so it hides
+   * behind the scene's surfaces as a depth test would. Lights still go in the world's `scene`.
+   */
+  readonly glow: WorldGlow;
   /** The GPU in use, as far as the browser says. */
   readonly adapter: { vendor: string; architecture: string; description: string; fallback: boolean; webglRenderer: string };
 

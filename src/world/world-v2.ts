@@ -86,6 +86,7 @@ import type {
   SweepHit,
   World,
   WorldEvents,
+  WorldGlow,
   WorldOptions,
   WorldStats,
 } from './api.ts';
@@ -750,6 +751,10 @@ export class WorldV2 implements World {
   readonly renderer: THREE.WebGPURenderer;
   readonly sun: THREE.Vector3;
   readonly adapter: World['adapter'];
+
+  get glow(): WorldGlow {
+    return this.v2Renderer.glow;
+  }
 
   readonly districtV2: DistrictV2Data;
   readonly heightfield: DeformableHeightfield;

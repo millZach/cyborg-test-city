@@ -2,7 +2,7 @@
 // occupy the same camera-facing ribbon, even when viewed nearly end-on in flight.
 import { abs, exp, float, mix, uniform, uv, vec3 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
-import type { Vec3 } from '../world/api.ts';
+import type { Vec3, World } from '../world/api.ts';
 import type { EyeRay } from './controller.ts';
 
 export class Beams {
@@ -20,7 +20,12 @@ export class Beams {
   private saved: [EyeRay, EyeRay] | null = null;
   private time = 0;
 
-  constructor(scene: THREE.Scene, glow: THREE.Texture) {
+  /**
+   * The ribbons and flares go in the world's glow pass, drawn after the smoke, so a beam in front of
+   * smoke draws over it; the lights stay in the scene.
+   */
+  constructor(world: Pick<World, 'scene' | 'glow'>, glow: THREE.Texture) {
+    const scene = world.scene;
     const material = new THREE.MeshBasicNodeMaterial({
       transparent: true, fog: false, depthWrite: false, toneMapped: false,
       side: THREE.DoubleSide, blending: THREE.AdditiveBlending, forceSinglePass: true,
@@ -31,10 +36,15 @@ export class Beams {
     material.colorNode = mix(vec3(0.10, 0.76, 1), vec3(1.6, 1.75, 1.8), core);
     material.opacityNode = fringe.mul(0.32).add(core.mul(0.75)).mul(this.power);
 
-    const flare = (tint: THREE.Color) => new THREE.Sprite(new THREE.SpriteMaterial({
-      map: glow, color: tint, blending: THREE.AdditiveBlending, depthWrite: false,
-      transparent: true, opacity: 0, fog: false, toneMapped: false,
-    }));
+    world.glow.occlude(material);
+    const flare = (tint: THREE.Color) => {
+      const m = new THREE.SpriteNodeMaterial({
+        map: glow, color: tint, blending: THREE.AdditiveBlending, depthWrite: false,
+        transparent: true, opacity: 0, fog: false, toneMapped: false,
+      });
+      world.glow.occlude(m);
+      return new THREE.Sprite(m);
+    };
     for (let i = 0; i < 2; i++) {
       const geom = new THREE.BufferGeometry();
       geom.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(12), 3).setUsage(THREE.DynamicDrawUsage));
@@ -51,7 +61,8 @@ export class Beams {
       this.pupils.push(pupil);
       this.strikes.push(strike);
       this.spill.push(lamp);
-      scene.add(ribbon, pupil, strike, lamp);
+      world.glow.scene.add(ribbon, pupil, strike);
+      scene.add(lamp);
     }
     scene.add(this.faceLight);
   }

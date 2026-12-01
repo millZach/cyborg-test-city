@@ -52,7 +52,7 @@ type Loose = any;
 async function start(): Promise<void> {
   const world: World = await createWorld({ canvas, seed: opt.seed, dust: opt.dust, engine: opt.engine });
   const pilot = await Pilot.load(world.scene, import.meta.env.BASE_URL);
-  const beams = new Beams(world.scene, pilot.glowMap);
+  const beams = new Beams(world, pilot.glowMap);
   const sound = q.get('sound') === '0' ? null : new CitySound(import.meta.env.BASE_URL);
   const errors: string[] = [];
   ((world.renderer.backend as Loose).device as GPUDevice | undefined)?.addEventListener('uncapturederror', (e) => {

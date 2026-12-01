@@ -18,10 +18,14 @@
 //    haze of whatever lay behind them: none over the sky, nearly all over the far desert, so a dark
 //    cloud in front of the horizon was cut along it into a black band over a pale one. Their cover
 //    is capped at SMOKE_MAX_COVER, so the frame always shows through.
+// 6. Glows (the `glow` scene: the eye beams) added over the smoked frame, so smoke never covers a
+//    beam in front of it. They are hidden behind the scene's surfaces in their own shader
+//    (`inFrontOfScene`), as the scene pass's depth test hid them.
 
 import {
   abs,
   builtinAOContext,
+  depth as fragmentDepth,
   dot,
   exp,
   float,
@@ -103,6 +107,10 @@ export interface PostPipeline {
   readonly smoke: THREE.Scene;
   /** Metres from the eye to the scene's opaque surface at this pixel (very far over the sky), for the smoke's materials. */
   readonly sceneDistance: N;
+  /** Glows: what is added here is drawn after the smoke, added to the frame (see 6 above). */
+  readonly glow: THREE.Scene;
+  /** 1 where a glow material's fragment lies in front of the scene's surface at its pixel, 0 behind it. */
+  readonly inFrontOfScene: N;
 }
 
 export function createPostPipeline(renderer: THREE.WebGPURenderer, scene: THREE.Scene, sunDir: THREE.Vector3, opts: PostPipelineOptions = {}): PostPipeline {
@@ -183,12 +191,22 @@ export function createPostPipeline(renderer: THREE.WebGPURenderer, scene: THREE.
   const cover: N = smokeTex.a.clamp(0, 1);
   const capped: N = cover.min(SMOKE_MAX_COVER);
   const smoked: N = frame.mul(float(1).sub(capped)).add(smokeTex.rgb.mul(capped.div(max(cover, float(1e-4)))));
-  pipeline.outputNode = opts.showAo && aoNode ? vec4(vec3(aoNode.r), 1) : vec4(smoked, colorNode.a);
+  // 6. The glows, added over the smoked frame. Their pass starts clear too; with additive blending its colour is
+  // the light they add.
+  const glow = new THREE.Scene();
+  glow.name = 'glow';
+  const glowPass = pass(glow, camera);
+  glowPass.name = 'glow';
+  const glowTex: N = glowPass.getTextureNode('output');
+  pipeline.outputNode = opts.showAo && aoNode ? vec4(vec3(aoNode.r), 1) : vec4(smoked.add(glowTex.rgb), colorNode.a);
   const sceneDistance: N = length(getViewPosition(screenUV, depthNode.sample(screenUV).r, uProjInv));
+  const inFrontOfScene: N = select(fragmentDepth.lessThanEqual(depthNode.sample(screenUV).r), float(1), float(0));
 
   return {
     smoke,
     sceneDistance,
+    glow,
+    inFrontOfScene,
     render(frameCamera: THREE.Camera) {
       const src = frameCamera as THREE.PerspectiveCamera;
       if (src.isPerspectiveCamera) {
