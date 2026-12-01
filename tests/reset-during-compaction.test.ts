@@ -34,6 +34,7 @@ it('discards rubble read back from the previous city after a reset', async () =>
     sun: { clone: vi.fn() }, setBodyCount: vi.fn(), setDebrisCount: vi.fn(), syncHeightfield: vi.fn(),
     syncGlass: vi.fn(), syncRebar: vi.fn(), syncScars: vi.fn(), syncExplosionLights: vi.fn(),
     reflectionBuildings: { setBounds: vi.fn() }, clearKitFragments: vi.fn(), setChunkParents: vi.fn(),
+    clearCutHalves: vi.fn(), syncMelt: vi.fn(), addCutHalves: vi.fn(), updateCutHalves: vi.fn(),
   };
   const debris = { reset: vi.fn(), setObstacles: vi.fn() };
   const fluid = { reset: vi.fn(), setObstacleBoxes: vi.fn() };

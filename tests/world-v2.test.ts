@@ -4,6 +4,8 @@ import { HeroGlassSystem } from '../src/destruction/glass.ts';
 import { buildHeroBuilding, HeroBuildingSim } from '../src/destruction/hero-building.ts';
 import { RebarCageStore } from '../src/destruction/rebar.ts';
 import { ThermalBeamController } from '../src/destruction/thermal-beam.ts';
+import { MELT, MeltCutter, type MeltCut } from '../src/destruction/melt-cut.ts';
+import { buildDistrictBuildingV2 } from '../src/destruction/district-v2.ts';
 import {
   FLIGHT,
   NO_INPUT,
@@ -16,13 +18,12 @@ import {
   type WorldPort,
 } from '../src/flight/controller.ts';
 import type { DamageReport, ShoveReport, SweepHit, Vec3 } from '../src/world/api.ts';
-import { BodyFlag, type BodySpawn, type DebrisObstacleBox, type RebarSegment } from '../src/physics/types.ts';
+import { BodyFlag, StructuralMaterialId, type BodySpawn, type DebrisObstacleBox, type HeroBuildingData, type RebarSegment } from '../src/physics/types.ts';
 import { computeExitConeVelocity, computeMaterialRamResponse, WorldV2 } from '../src/world/world-v2.ts';
 
 const DT = 1 / 60;
 
-function buildDamageWorld() {
-  const data = buildHeroBuilding({ storeys: 6 });
+function buildDamageWorld(data: HeroBuildingData = buildHeroBuilding({ storeys: 6 })) {
   const sim = new HeroBuildingSim(data);
   const rebar = new RebarCageStore(data.pieces, 12);
   const glass = new HeroGlassSystem(data, 12);
@@ -44,6 +45,8 @@ function buildDamageWorld() {
     setBodyHeat: vi.fn(),
     wakeBox: vi.fn(),
     applyBlast: vi.fn(),
+    setStaticPoses: vi.fn(),
+    scaleBodyHalfExtents: vi.fn(),
   };
   const entry = {
     id: 0, data, sim, rebar, glass, bodyCount: data.bodies.length,
@@ -56,6 +59,8 @@ function buildDamageWorld() {
     },
     thermalBeams: [new ThermalBeamController(data.bodies.length, 12)],
     fractureAttachments: new FractureAttachments(),
+    melt: new MeltCutter(),
+    simTime: 0,
     solver,
     hulls: { templates: new Array(12), genericCount: 12 },
     // (built without the constructor: no piece breaks into authored kit fragments, so these keep the grid fracture)
@@ -71,6 +76,9 @@ function buildDamageWorld() {
       syncGlass: vi.fn(),
       syncRebar,
       syncScars: vi.fn(),
+      syncMelt: vi.fn(),
+      addCutHalves: vi.fn(),
+      updateCutHalves: vi.fn(),
       syncExplosionLights: vi.fn(),
       setChunkParents: vi.fn(),
     },
@@ -92,27 +100,119 @@ function buildDamageWorld() {
     emitDebris: vi.fn(),
     emitFluid: vi.fn(),
   });
-  return { world, data, sim, rebar, loose, setDebrisObstacles, setReflectionBounds, setBodiesDynamic, syncRebar, firstChunkId: solver.bodyCount };
+  return { world, data, sim, rebar, loose, solver, setDebrisObstacles, setReflectionBounds, setBodiesDynamic, syncRebar, firstChunkId: solver.bodyCount };
 }
 
 describe('WorldV2 suspended destruction geometry', () => {
-  it('releases static beam fragments and clears their world-space rebar after the building is destroyed', () => {
-    const { world, data, sim, rebar, loose, setBodiesDynamic, firstChunkId } = buildDamageWorld();
-    const wall = data.pieces.find((p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5)!;
-    world.beam(wall.pos, [0, 1, 0], 3, 0.5);
-    expect(rebar.exposedCount).toBeGreaterThan(0);
-    expect(loose.length).toBeGreaterThan(0);
-    const parkedChunks = loose.flatMap((p, i) => ((p.flags ?? 0) & BodyFlag.Static) ? [firstChunkId + i] : []);
-    const dynamicIds = () => setBodiesDynamic.mock.calls.flatMap(([patches]) => patches.map((p: { index: number }) => p.index));
-    expect(parkedChunks.some((id) => !dynamicIds().includes(id))).toBe(true);
-    Reflect.get(world, 'collectExposedRebar').call(world);
-    expect(Reflect.get(world, 'exposedRebarCache').length).toBeGreaterThan(0);
+  /** Hold the beam on `at` along `dir` for up to `seconds`, the clock running; stop once `until` holds. */
+  function holdBeam(world: WorldV2, at: Vec3, dir: Vec3, seconds: number, until?: () => boolean): void {
+    for (let t = 0; t < seconds; t += 0.08) {
+      world.beam(at, dir, 2.2, 0.7);
+      Reflect.set(world, 'simTime', (Reflect.get(world, 'simTime') as number) + 0.08);
+      if (until?.()) return;
+    }
+  }
 
+  /** Sweep the beam back and forth along x across `piece`'s face at y = its - face, 1.5 m/s, for up to `seconds`. */
+  function sweepBeam(world: WorldV2, piece: { pos: Vec3; halfExtents: Vec3 }, seconds: number, until?: () => boolean): void {
+    const span = piece.halfExtents[0] - 0.1;
+    for (let t = 0; t < seconds; t += 0.08) {
+      const phase = ((t * 1.5) / (2 * span)) % 2;
+      const x = piece.pos[0] - span + 2 * span * (phase < 1 ? phase : 2 - phase);
+      world.beam([x, piece.pos[1], piece.pos[2]], [0, 1, 0], 2.2, 0.7);
+      Reflect.set(world, 'simTime', (Reflect.get(world, 'simTime') as number) + 0.08);
+      if (until?.()) return;
+    }
+  }
+
+  const cutOf = (world: WorldV2, local: number): MeltCut | undefined => (Reflect.get(world, 'melt') as MeltCutter).find(0, local);
+
+  it('melts a trench into a core wall, splits it into two standing halves that sag, then parts them', () => {
+    const { world, data, sim, loose, solver, setBodiesDynamic, firstChunkId } = buildDamageWorld();
+    const wall = data.pieces.find((p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5)!;
+    const global = 1 + wall.bodyId;
+    world.beam(wall.pos, [0, 1, 0], 2.2, 0.7);
+    const cut = cutOf(world, wall.bodyId)!;
+    expect(cut.stage).toBe('trench');
+    expect(cut.progress).toBeGreaterThan(0);
+    expect(loose.length).toBe(0);
+    expect(sim.standing[wall.bodyId]).toBe(1);
+
+    // Held still on a wall it only melts a pit; swept across, it cuts the wall along the sweep.
+    holdBeam(world, wall.pos, [0, 1, 0], 3);
+    expect(cut.stage).toBe('trench');
+    sweepBeam(world, wall, 30, () => cut.stage !== 'trench');
+    expect(cut.stage).toBe('split');
+    expect(loose.length).toBe(2);
+    expect(loose.every((b) => ((b.flags ?? 0) & BodyFlag.Static) !== 0)).toBe(true);
+    expect(solver.parkBodies).toHaveBeenCalledWith([global]);
+    expect(sim.standing[wall.bodyId]).toBe(0);
+    // The halves fill the wall's box between them, cut along one of its axes.
+    const vol = (h: Vec3) => 8 * h[0] * h[1] * h[2];
+    expect(vol(loose[0].halfExtents) + vol(loose[1].halfExtents)).toBeCloseTo(vol(wall.halfExtents), 5);
+
+    expect(cut.axis).toBe(2);
+    sweepBeam(world, wall, 30, () => cut.stage === 'parted');
+    expect(cut.stage).toBe('parted');
+    expect(solver.setStaticPoses).toHaveBeenCalled();
+    expect(solver.scaleBodyHalfExtents).toHaveBeenCalled();
+    // Whatever came away dropped: nothing the beam released was thrown.
+    const halves = [firstChunkId, firstChunkId + 1];
+    for (const [patches] of setBodiesDynamic.mock.calls) {
+      for (const p of patches as { index: number; vel?: Vec3 }[]) {
+        if (!halves.includes(p.index)) continue;
+        expect(Math.hypot(...(p.vel ?? [0, 0, 0]))).toBeLessThan(1);
+      }
+    }
+  });
+
+  it('cuts a concrete column (the steel-column kind) at mid-height into two bodies that do not fly', () => {
+    const data = buildDistrictBuildingV2({ id: 0, number: '1', archetype: 'rc-concrete', center: [0, 0], storeys: 6, bays: [3, 3], facadeTone: 0, seed: 7 });
+    const { world, sim, loose, setBodiesDynamic, firstChunkId } = buildDamageWorld(data);
+    const column = data.pieces.find((p) => p.kind === 'steel-column' && p.material === StructuralMaterialId.Concrete && p.storey === 2 &&
+      Math.abs(p.pos[0]) > 3 && Math.abs(p.pos[1]) > 3)!;
+    expect(column).toBeDefined();
+    const out = Math.sign(column.pos[0]);
+    const at: Vec3 = [column.pos[0] + out * column.halfExtents[0], column.pos[1], column.pos[2]];
+    holdBeam(world, at, [-out, 0, 0], 12, () => cutOf(world, column.bodyId)?.stage === 'parted');
+    const cut = cutOf(world, column.bodyId)!;
+    expect(cut.stage).toBe('parted');
+    expect(cut.axis).toBe(2);
+    expect(Math.abs(column.pos[2] + cut.c - at[2])).toBeLessThan(0.05);
+    expect(sim.standing[column.bodyId]).toBe(0);
+    // Two bodies along the cut: one below it, one above.
+    const [lo, hi] = [loose[0], loose[1]];
+    expect(lo.pos[2]).toBeLessThan(at[2]);
+    expect(hi.pos[2]).toBeGreaterThan(at[2]);
+    for (const [patches] of setBodiesDynamic.mock.calls) {
+      for (const p of patches as { index: number; vel?: Vec3 }[]) {
+        if (p.index === firstChunkId || p.index === firstChunkId + 1) expect(Math.hypot(...(p.vel ?? [0, 0, 0]))).toBeLessThan(1);
+      }
+    }
+  });
+
+  it('releases the halves of a cut member once the building that held them is gone', () => {
+    const { world, data, sim, setBodiesDynamic, firstChunkId } = buildDamageWorld();
+    const wall = data.pieces.find((p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5)!;
+    sweepBeam(world, wall, 40, () => cutOf(world, wall.bodyId)?.stage === 'parted');
+    const dynamicIds = () => setBodiesDynamic.mock.calls.flatMap(([patches]) => patches.map((p: { index: number }) => p.index));
     world.blast([0, 0, 10], 32);
     expect(sim.standingCount).toBe(0);
-    expect(parkedChunks.filter((id) => !dynamicIds().includes(id))).toEqual([]);
-    Reflect.get(world, 'collectExposedRebar').call(world);
-    expect(Reflect.get(world, 'exposedRebarCache')).toEqual([]);
+    expect(dynamicIds()).toContain(firstChunkId);
+    expect(dynamicIds()).toContain(firstChunkId + 1);
+  });
+
+  it('with no free bodies, melts the member through whole: it drops, unpushed', () => {
+    const { world, data, solver, loose, setBodiesDynamic } = buildDamageWorld();
+    const wall = data.pieces.find((p) => p.kind === 'core-wall' && p.storey === 5 && p.pos[1] < -2.5)!;
+    solver.bodyCount = solver.maxBodies - 10;
+    sweepBeam(world, wall, 40, () => cutOf(world, wall.bodyId)?.stage === 'parted');
+    expect(cutOf(world, wall.bodyId)!.stage).toBe('parted');
+    expect(loose.length).toBe(0);
+    const self = setBodiesDynamic.mock.calls.flatMap(([patches]) => patches).find((p: { index: number }) => p.index === 1 + wall.bodyId);
+    expect(self).toBeDefined();
+    expect(self.vel).toEqual([0, 0, 0]);
+    expect(MELT.split).toBeLessThan(1);
   });
 
   it('uses real slab ledges instead of catching chips on a whole-building roof box', () => {

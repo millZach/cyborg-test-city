@@ -56,6 +56,7 @@ import {
   type SolverConfig,
   type SolverStats,
   type StoreyImpactLoad,
+  type Quat,
   type Vec3,
   type WakeVolume,
 } from '../types.ts';
@@ -1674,6 +1675,27 @@ export class GpuAvbdSolver {
         u.index * BODY_STRIDE_BYTES + B_FLAGS * 4,
         flagStaging.subarray(i, i + 1) as BufferSource,
       );
+    }
+  }
+
+  /**
+   * Moves Static bodies to a new pose (position and orientation, the previous pose too, so the
+   * solver reads no velocity into it): a member the beams have nearly cut through sagging
+   * (destruction/melt-cut.ts). Bodies that are not Static are left alone.
+   */
+  setStaticPoses(updates: { index: number; pos: Vec3; quat: Quat }[]): void {
+    if (this.destroyed || updates.length === 0 || this.bodyCount === 0) return;
+    const pose = new Float32Array(8);
+    for (const u of updates) {
+      if (u.index < 0 || u.index >= this.bodyCount) continue;
+      if ((this.bodyFlagsCache[u.index] & BodyFlag.Static) === 0) continue;
+      const base = u.index * BODY_STRIDE_BYTES;
+      pose.set([u.pos[0], u.pos[1], u.pos[2]], 0);
+      pose.set(u.quat, 4);
+      this.device.queue.writeBuffer(this.bodyBuffer, base + B_POS_X * 4, pose.subarray(0, 3) as BufferSource);
+      this.device.queue.writeBuffer(this.bodyBuffer, base + B_QUAT_X * 4, pose.subarray(4, 8) as BufferSource);
+      this.device.queue.writeBuffer(this.bodyBuffer, base + B_PREV_POS_X * 4, pose.subarray(0, 3) as BufferSource);
+      this.device.queue.writeBuffer(this.bodyBuffer, base + B_PREV_QUAT_X * 4, pose.subarray(4, 8) as BufferSource);
     }
   }
 

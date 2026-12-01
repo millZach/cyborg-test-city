@@ -2412,9 +2412,17 @@ export class HeroBuildingSim {
    * 6-DOF stress solver to check cantilever/tower stability, and releases newly detached islands
    * with their internal GPU bonds kept live.
    */
-  severPiece(bodyId: number, hitPoint: Vec3, pushDir: Vec3): HeroDamageResult {
+  /**
+   * Take a piece out of the frame (its element and the couplings it backs go) and let the building
+   * answer: the pieces that fail or come away are returned as patches. The piece itself is kicked
+   * along `pushDir` unless `opts.drop` (it drops where it stands, unpushed). `opts.split`: the
+   * beams have already split it into two bodies of its own (markPieceFractured), so it has no patch
+   * of its own and is taken out of the frame now it has melted through.
+   */
+  severPiece(bodyId: number, hitPoint: Vec3, pushDir: Vec3, opts: { drop?: boolean; split?: boolean } = {}): HeroDamageResult {
     const { pieces, bodyToBonds } = this.data;
-    if (bodyId < 0 || bodyId >= pieces.length || this.standing[bodyId] !== 1) {
+    const eligible = this.standing[bodyId] === 1 || (opts.split === true && this.fractured[bodyId] === 1);
+    if (bodyId < 0 || bodyId >= pieces.length || !eligible) {
       return {
         dynamicPatches: [],
         brokenBondIds: [],
@@ -2476,15 +2484,17 @@ export class HeroBuildingSim {
     const angY = Math.max(-2.5, Math.min(2.5, (leverZ * unitPush[0] - leverX * unitPush[2]) * 0.75 + (rng() - 0.5) * 0.6));
     const angZ = Math.max(-2.5, Math.min(2.5, (leverX * unitPush[1] - leverY * unitPush[0]) * 0.75 + (rng() - 0.5) * 0.6));
 
-    dynamicPatches.push({
-      index: bodyId,
-      mass: pHit.dynamicMass,
-      halfExtents: pHit.halfExtents,
-      shapeId: pHit.shapeId,
-      vel: [unitPush[0] * kickSpeed, unitPush[1] * kickSpeed, unitPush[2] * kickSpeed - 1.1],
-      angVel: [angX, angY, angZ],
-      flags: pHit.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
-    });
+    if (!opts.split) {
+      dynamicPatches.push({
+        index: bodyId,
+        mass: pHit.dynamicMass,
+        halfExtents: pHit.halfExtents,
+        shapeId: pHit.shapeId,
+        vel: opts.drop ? [0, 0, 0] : [unitPush[0] * kickSpeed, unitPush[1] * kickSpeed, unitPush[2] * kickSpeed - 1.1],
+        angVel: opts.drop ? [0, 0, 0] : [angX, angY, angZ],
+        flags: pHit.flags & ~(BodyFlag.Static | BodyFlag.Sleeping),
+      });
+    }
 
     // Failed members and detached sections stand for the beat, then go
     const released = this.cascadePatches(cascade, severedSet, rng, 'snap');

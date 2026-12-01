@@ -99,6 +99,9 @@ import { loadFragments, loadKit } from './building-kit-glb.ts';
 import { pickGlassTowers } from './glass-towers.ts';
 import { FILL_INTENSITY, GROUND_BOUNCE, skyColor, SKY_FILL, SUN_COLOR, SUN_DIR, SUN_INTENSITY } from './golden-hour.ts';
 import { detailDrawnNode, KitFragmentMeshes, KitMeshes, type KitBuildingSource } from './kit-meshes.ts';
+import { KitCutMeshes, type CutHalfDraw } from './kit-cut-meshes.ts';
+import { MeltMarks } from './melt-marks.ts';
+import type { MeltMark } from '../destruction/melt-cut.ts';
 import { buildKitHullLibrary } from '../destruction/kit-fragments.ts';
 import { AO_PREPASS_SKIP, createPostPipeline, hazeAt, type PostPipeline } from './post-pipeline.ts';
 import { boxProject, loadScannedTextures, precastToneNode, toneGrey, toneKeepHue, triplanar, type ScannedTextures } from './scanned-textures.ts';
@@ -534,6 +537,9 @@ export class WorldV2Renderer {
   /** The precast kit on the building pieces near the camera. */
   private kit!: KitMeshes;
   private fragments: KitFragmentMeshes | null = null;
+  /** The beams' trenches and cut caps, and the kit surface on the halves of cut pieces. */
+  private meltMarks!: MeltMarks;
+  private kitCuts!: KitCutMeshes;
   /** AO and haze after the scene's geometry. */
   private post!: PostPipeline;
   private inkAttrA!: THREE.InstancedBufferAttribute;
@@ -683,6 +689,9 @@ export class WorldV2Renderer {
       this.fragments = new KitFragmentMeshes(kitOpts, { lib: buildKitHullLibrary(), meshes: frags.meshes }, () => this.kit.inkArrays(), this.kit.uEye);
       this.disposables.push(this.fragments);
     }
+    this.meltMarks = new MeltMarks({ scene: this.scene, bodyNode: this.bodyNode, sunDir: this.uSunDir });
+    this.kitCuts = new KitCutMeshes(kitOpts, this.kit);
+    this.disposables.push(this.meltMarks, this.kitCuts);
     // (?ao=0 leaves the AO out and ?aodebug=1 shows it alone, for measuring and checking it)
     const q = new URLSearchParams(location.search);
     this.post = createPostPipeline(this.renderer, this.scene, this.sun, { noAo: q.get('ao') === '0', showAo: q.get('aodebug') === '1' });
@@ -2343,6 +2352,7 @@ export class WorldV2Renderer {
     this.setBodyCount(this.bodyCount);
     const towers = pickGlassTowers(source.buildings.map((b) => ({ ...b.spec, center: b.data.center })), source.seed);
     this.kit.build(source.buildings, towers, source.bodies, inkA, inkB);
+    this.kitCuts.build(source.buildings, towers);
     // Re-derive pane roles and re-upload the glass on the next sync.
     this.paneRoleSource = null;
     this.lastGlassVersion = -1;
@@ -2611,6 +2621,7 @@ export class WorldV2Renderer {
   render(camera: THREE.Camera): void {
     this.dome.position.copy(camera.position);
     this.kit.update(camera);
+    this.kitCuts.tick();
     this.fragments?.update(camera.position);
     this.post.render(camera);
   }
@@ -2623,6 +2634,31 @@ export class WorldV2Renderer {
 
   clearKitFragments(): void {
     this.fragments?.clear();
+  }
+
+  /** The beams' trench grooves and cut caps (destruction/melt-cut.ts), and the world's clock. */
+  syncMelt(marks: readonly MeltMark[], version: number, now: number): void {
+    this.meltMarks.sync(marks, version, now);
+  }
+
+  /** The halves of pieces the beams have just cut: a half of a kit piece wears its parent's kit. */
+  addCutHalves(halves: readonly CutHalfDraw[]): void {
+    this.kitCuts.add(halves);
+  }
+
+  /** Cut halves whose centre has moved in their parent's frame (the kerf opened as they parted). */
+  updateCutHalves(halves: readonly { body: number; offset: number }[]): void {
+    this.kitCuts.update(halves);
+  }
+
+  clearCutHalves(): void {
+    this.kitCuts.clear();
+    this.meltMarks.clear();
+  }
+
+  /** Marks and cut halves drawn now, for the tools. */
+  meltReport(): { grooves: number; caps: number; halves: number } {
+    return { ...this.meltMarks.report(), ...this.kitCuts.report() };
   }
 
   fragmentReport(): ReturnType<KitFragmentMeshes['report']> | null {
