@@ -1,6 +1,6 @@
 # Cyborg Test City
 
-A browser game, working title: fly a cyborg through a purpose-built test city and break it, and the buildings fail the way buildings fail. Population 0: the city is a test range, every structure a numbered test article.
+A browser game, working title: fly a cyborg through a purpose-built test city and break it, and the buildings fail the way buildings fail. Every structure is a numbered test article, and the people in the city panic, flee and, in uniform, fight back.
 
 **Where it stands.** The world exists, and a first test flight through it. This build is a small district of the test city whose buildings can be damaged at any point and answer by two rules, and `fly.html`, where the pilot is flown through it from a chase camera with the keyboard and the mouse: flight, a ram, a dive slam, a boost, a blast and the damage total. Sound, touch controls, goals and the game's own page come next. Everything outside the world is built on one interface file: [`src/world/api.ts`](src/world/api.ts).
 
