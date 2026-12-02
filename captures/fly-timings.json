@@ -2,67 +2,89 @@
   "note": "The filmed route (tools/fly-route.mjs) played free-running by real key and mouse input, nothing captured. Frame times are requestAnimationFrame intervals, so a frame cannot read faster than the display refresh. cpuWork* is the page's own work in a frame (script only).",
   "sets": {
     "windowed": {
-      "when": "2026-11-29T03:10:27.735Z",
+      "when": "2026-12-01T03:26:06.387Z",
       "mode": "windowed",
       "size": [
         1280,
         720
       ],
-      "seconds": 24,
-      "frames": 1439,
+      "seconds": 24.01,
+      "frames": 1430,
       "medianMs": 16.7,
       "p95Ms": 16.8,
-      "p99Ms": 16.8,
-      "worstMs": 17.3,
-      "over20msShare": 0,
-      "cpuWorkMedianMs": 3.7,
-      "cpuWorkP95Ms": 4.9,
-      "cpuWorkWorstMs": 9,
-      "hitches": [],
-      "pieces": 16255,
-      "peakLoose": 1511,
-      "looseCap": 3000,
-      "looseAtEnd": 1455,
-      "frozenAtEnd": 370,
-      "goneAtEnd": 257,
-      "damage": 10812859,
-      "glassBroken": 1872,
+      "p99Ms": 16.9,
+      "worstMs": 66.7,
+      "over20msShare": 0.0042,
+      "cpuWorkMedianMs": 9.3,
+      "cpuWorkP95Ms": 12.5,
+      "cpuWorkWorstMs": 43.8,
+      "hitches": [
+        [
+          0.48,
+          66.7
+        ],
+        [
+          11.64,
+          33.4
+        ],
+        [
+          17.75,
+          33.3
+        ],
+        [
+          19.15,
+          33.4
+        ],
+        [
+          19.42,
+          33.3
+        ],
+        [
+          20.02,
+          33.5
+        ]
+      ],
+      "pieces": 35269,
+      "peakLoose": 443,
+      "looseCap": 40960,
+      "looseAtEnd": 443,
+      "frozenAtEnd": 1758,
+      "goneAtEnd": 0,
+      "damage": 3929874,
+      "glassBroken": 866,
       "buildingsDown": 0,
       "tally": {
         "takeoffs": 2,
         "jumps": 2,
-        "rams": 1,
-        "ramPieces": 2,
+        "rams": 3,
+        "ramPieces": 44,
         "slams": 1,
-        "landings": 0,
+        "landings": 1,
         "boosts": 1,
-        "waveGlass": 4534,
+        "waveGlass": 4131,
         "blasts": 3,
-        "bumps": 1,
-        "rubble": 9,
-        "cars": 5,
-        "cut": 24,
+        "bumps": 0,
+        "rubble": 20,
+        "cars": 0,
+        "cut": 0,
         "buildingsDown": [],
         "log": [
-          "2.54 hop",
-          "2.67 thrusters lit",
-          "3.67 boost windup",
-          "3.88 boost dash",
-          "5.37 boost end",
-          "13.65 slam at 54 m/s, shock radius 10.2 m",
-          "13.82 a car goes up",
-          "13.82 a car goes up",
-          "13.85 a car goes up",
-          "13.87 a car goes up",
-          "13.88 a car goes up",
-          "15.35 hop",
-          "15.48 thrusters lit",
-          "17.67 blast at 51,48,32: 129 pieces, 100 panes",
-          "18.04 blast at 49,61,37: 137 pieces, 81 panes",
-          "19.73 rubble: 1 pieces knocked aside, 3 m/s off her",
-          "20.35 ram at 56 m/s into building 27",
-          "23.20 rubble: 2 pieces knocked aside, 10 m/s off her",
-          "24.97 bump: 22 m/s into something she did not go through"
+          "2.62 hop",
+          "2.79 thrusters lit",
+          "3.78 boost windup",
+          "3.98 boost dash",
+          "5.47 boost end",
+          "13.78 slam at 54 m/s, shock radius 10.3 m",
+          "13.79 off the edge",
+          "14.27 landed at 15.7 m/s",
+          "15.45 hop",
+          "15.59 thrusters lit",
+          "19.88 ram at 60 m/s into building 38",
+          "19.99 rubble: 12 pieces knocked aside, 5 m/s off her",
+          "21.07 ram at 65 m/s into building 20",
+          "21.29 rubble: 3 pieces knocked aside, 2 m/s off her",
+          "21.93 rubble: 4 pieces knocked aside, 6 m/s off her",
+          "23.18 ram at 55 m/s into building 38"
         ]
       },
       "adapter": {
@@ -82,65 +104,65 @@
       "query": "lock=0&sens=0.0066&hand=marked",
       "lookAsSent": true,
       "load": {
-        "readyMs": 2955,
-        "flowingMs": 10629
+        "readyMs": 5187,
+        "flowingMs": 33539
       }
     },
     "foot-windowed": {
-      "when": "2026-11-29T03:11:07.019Z",
+      "when": "2026-12-01T03:37:26.198Z",
       "mode": "windowed",
       "size": [
         1280,
         720
       ],
       "seconds": 20,
-      "frames": 1199,
+      "frames": 1192,
       "medianMs": 16.7,
       "p95Ms": 16.8,
       "p99Ms": 16.8,
-      "worstMs": 17.1,
-      "over20msShare": 0,
-      "cpuWorkMedianMs": 3.5,
-      "cpuWorkP95Ms": 4.3,
-      "cpuWorkWorstMs": 8.4,
-      "hitches": [],
-      "pieces": 16255,
-      "peakLoose": 11,
-      "looseCap": 3000,
-      "looseAtEnd": 6,
-      "frozenAtEnd": 13,
-      "goneAtEnd": 1,
-      "damage": 277718,
-      "glassBroken": 10,
+      "worstMs": 116.8,
+      "over20msShare": 0.0008,
+      "cpuWorkMedianMs": 10.2,
+      "cpuWorkP95Ms": 12.3,
+      "cpuWorkWorstMs": 32.4,
+      "hitches": [
+        [
+          0.43,
+          116.8
+        ]
+      ],
+      "pieces": 35028,
+      "peakLoose": 294,
+      "looseCap": 40960,
+      "looseAtEnd": 34,
+      "frozenAtEnd": 1966,
+      "goneAtEnd": 0,
+      "damage": 1893004,
+      "glassBroken": 437,
       "buildingsDown": 0,
       "tally": {
         "takeoffs": 1,
         "jumps": 1,
-        "rams": 2,
-        "ramPieces": 12,
+        "rams": 1,
+        "ramPieces": 20,
         "slams": 1,
-        "landings": 1,
-        "boosts": 0,
-        "waveGlass": 0,
+        "landings": 0,
+        "boosts": 1,
+        "waveGlass": 1480,
         "blasts": 0,
         "bumps": 0,
         "rubble": 0,
-        "cars": 5,
+        "cars": 0,
         "cut": 0,
         "buildingsDown": [],
         "log": [
-          "6.57 ram at 28 m/s into building 21",
-          "9.77 leap: 80 m, charged 100%",
-          "11.97 thrusters lit",
-          "14.89 landed at 15.0 m/s",
-          "17.15 ram at 28 m/s into building 37",
-          "17.15 off the edge",
-          "18.90 slam at 52 m/s, shock radius 10.1 m",
-          "19.10 a car goes up",
-          "19.10 a car goes up",
-          "19.42 a car goes up (set off by the one beside it)",
-          "19.67 a car goes up",
-          "19.73 a car goes up (set off by the one beside it)"
+          "6.06 ram at 28 m/s into a street thing",
+          "9.48 leap: 80 m, charged 100%",
+          "11.67 thrusters lit",
+          "15.58 boost windup",
+          "15.78 boost dash",
+          "16.87 slam at 41 m/s, shock radius 8.7 m",
+          "16.87 boost end"
         ]
       },
       "adapter": {
@@ -160,8 +182,301 @@
       "query": "lock=0&sens=0.0066&hand=marked",
       "lookAsSent": true,
       "load": {
-        "readyMs": 3127,
-        "flowingMs": 10654
+        "readyMs": 4875,
+        "flowingMs": 32805
+      }
+    },
+    "look-noao": {
+      "when": "2026-11-30T05:49:11.096Z",
+      "mode": "windowed",
+      "size": [
+        1280,
+        720
+      ],
+      "seconds": 24,
+      "frames": 1437,
+      "medianMs": 16.7,
+      "p95Ms": 16.8,
+      "p99Ms": 16.8,
+      "worstMs": 50,
+      "over20msShare": 0.0007,
+      "cpuWorkMedianMs": 4.6,
+      "cpuWorkP95Ms": 6.4,
+      "cpuWorkWorstMs": 31.4,
+      "hitches": [
+        [
+          0.47,
+          50
+        ]
+      ],
+      "pieces": 29102,
+      "peakLoose": 643,
+      "looseCap": 40960,
+      "looseAtEnd": 573,
+      "frozenAtEnd": 1852,
+      "goneAtEnd": 0,
+      "damage": 2980101,
+      "glassBroken": 504,
+      "buildingsDown": 0,
+      "tally": {
+        "takeoffs": 2,
+        "jumps": 2,
+        "rams": 3,
+        "ramPieces": 307,
+        "slams": 1,
+        "landings": 1,
+        "boosts": 1,
+        "waveGlass": 2851,
+        "blasts": 3,
+        "bumps": 1,
+        "rubble": 0,
+        "cars": 15,
+        "cut": 7,
+        "buildingsDown": [],
+        "log": [
+          "2.58 hop",
+          "2.72 thrusters lit",
+          "3.71 boost windup",
+          "3.91 boost dash",
+          "5.40 boost end",
+          "13.70 slam at 54 m/s, shock radius 10.3 m",
+          "13.71 off the edge",
+          "13.78 a car goes up",
+          "13.78 a car goes up",
+          "13.80 a car goes up",
+          "13.92 a car goes up",
+          "13.92 a car goes up",
+          "13.92 a car goes up",
+          "13.92 a car goes up",
+          "13.95 a car goes up",
+          "13.95 a car goes up",
+          "13.95 a car goes up",
+          "13.98 a car goes up",
+          "14.00 a car goes up",
+          "14.02 a car goes up",
+          "14.20 landed at 15.6 m/s",
+          "14.40 a car goes up (set off by the one beside it)",
+          "14.63 a car goes up",
+          "15.38 hop",
+          "15.52 thrusters lit",
+          "19.87 ram at 62 m/s into building 38",
+          "22.67 ram at 52 m/s into building 20",
+          "23.72 ram at 55 m/s into building 38"
+        ]
+      },
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "gpuErrors": [],
+      "pageWentHidden": false,
+      "viewport": [
+        1256,
+        671,
+        1
+      ],
+      "query": "lock=0&sens=0.0066&hand=marked",
+      "lookAsSent": true,
+      "load": {
+        "readyMs": 4416,
+        "flowingMs": 23061
+      }
+    },
+    "look-fly": {
+      "when": "2026-11-30T05:47:55.490Z",
+      "mode": "windowed",
+      "size": [
+        1280,
+        720
+      ],
+      "seconds": 24,
+      "frames": 1437,
+      "medianMs": 16.7,
+      "p95Ms": 16.8,
+      "p99Ms": 16.8,
+      "worstMs": 33.3,
+      "over20msShare": 0.0014,
+      "cpuWorkMedianMs": 7.8,
+      "cpuWorkP95Ms": 9.4,
+      "cpuWorkWorstMs": 33.6,
+      "hitches": [
+        [
+          0.45,
+          33.3
+        ],
+        [
+          11.63,
+          33.3
+        ]
+      ],
+      "pieces": 29121,
+      "peakLoose": 638,
+      "looseCap": 40960,
+      "looseAtEnd": 584,
+      "frozenAtEnd": 1854,
+      "goneAtEnd": 0,
+      "damage": 2943359,
+      "glassBroken": 504,
+      "buildingsDown": 0,
+      "tally": {
+        "takeoffs": 2,
+        "jumps": 2,
+        "rams": 3,
+        "ramPieces": 307,
+        "slams": 1,
+        "landings": 1,
+        "boosts": 1,
+        "waveGlass": 2815,
+        "blasts": 3,
+        "bumps": 1,
+        "rubble": 0,
+        "cars": 14,
+        "cut": 9,
+        "buildingsDown": [],
+        "log": [
+          "2.70 hop",
+          "2.82 thrusters lit",
+          "3.82 boost windup",
+          "4.03 boost dash",
+          "5.53 boost end",
+          "13.81 slam at 54 m/s, shock radius 10.2 m",
+          "13.82 off the edge",
+          "13.93 a car goes up",
+          "13.95 a car goes up",
+          "13.98 a car goes up",
+          "14.05 a car goes up",
+          "14.05 a car goes up",
+          "14.05 a car goes up",
+          "14.08 a car goes up",
+          "14.08 a car goes up",
+          "14.08 a car goes up",
+          "14.08 a car goes up",
+          "14.08 a car goes up",
+          "14.15 a car goes up",
+          "14.15 a car goes up",
+          "14.31 landed at 15.7 m/s",
+          "14.45 a car goes up (set off by the one beside it)",
+          "15.50 hop",
+          "15.62 thrusters lit",
+          "19.97 ram at 62 m/s into building 38",
+          "22.77 ram at 52 m/s into building 20",
+          "23.82 ram at 55 m/s into building 38"
+        ]
+      },
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "gpuErrors": [],
+      "pageWentHidden": false,
+      "viewport": [
+        1256,
+        671,
+        1
+      ],
+      "query": "lock=0&sens=0.0066&hand=marked",
+      "lookAsSent": true,
+      "load": {
+        "readyMs": 4198,
+        "flowingMs": 25415
+      }
+    },
+    "cars-fly": {
+      "when": "2026-11-30T19:31:22.689Z",
+      "mode": "windowed",
+      "size": [
+        1280,
+        720
+      ],
+      "seconds": 24,
+      "frames": 1431,
+      "medianMs": 16.7,
+      "p95Ms": 16.8,
+      "p99Ms": 16.9,
+      "worstMs": 116.6,
+      "over20msShare": 0.0021,
+      "cpuWorkMedianMs": 8.9,
+      "cpuWorkP95Ms": 14.1,
+      "cpuWorkWorstMs": 42.7,
+      "hitches": [
+        [
+          0.53,
+          116.6
+        ],
+        [
+          14.42,
+          33.3
+        ],
+        [
+          17.8,
+          33.4
+        ]
+      ],
+      "pieces": 29827,
+      "peakLoose": 478,
+      "looseCap": 40960,
+      "looseAtEnd": 478,
+      "frozenAtEnd": 1812,
+      "goneAtEnd": 0,
+      "damage": 3331230,
+      "glassBroken": 721,
+      "buildingsDown": 0,
+      "tally": {
+        "takeoffs": 2,
+        "jumps": 2,
+        "rams": 3,
+        "ramPieces": 209,
+        "slams": 1,
+        "landings": 1,
+        "boosts": 1,
+        "waveGlass": 3749,
+        "blasts": 3,
+        "bumps": 0,
+        "rubble": 0,
+        "cars": 0,
+        "cut": 8,
+        "buildingsDown": [],
+        "log": [
+          "2.55 hop",
+          "2.66 thrusters lit",
+          "3.67 boost windup",
+          "3.87 boost dash",
+          "5.36 boost end",
+          "13.65 slam at 54 m/s, shock radius 10.3 m",
+          "13.66 off the edge",
+          "14.15 landed at 15.4 m/s",
+          "15.33 hop",
+          "15.46 thrusters lit",
+          "19.82 ram at 62 m/s into building 38",
+          "22.59 ram at 52 m/s into building 20",
+          "23.62 ram at 55 m/s into building 38"
+        ]
+      },
+      "adapter": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "description": "",
+        "fallback": false,
+        "webglRenderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      },
+      "gpuErrors": [],
+      "pageWentHidden": false,
+      "viewport": [
+        1256,
+        671,
+        1
+      ],
+      "query": "lock=0&sens=0.0066&hand=marked",
+      "lookAsSent": true,
+      "load": {
+        "readyMs": 6165,
+        "flowingMs": 34840
       }
     }
   }

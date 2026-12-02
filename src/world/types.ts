@@ -95,8 +95,11 @@ export interface Building {
   y: number;
   storeys: number;
   bays: [number, number];
-  /** Centre of the lift core (a 6 m square of walls, full height). */
-  core: [number, number];
+  /**
+   * Centre of the lift core shaft. Null for a height-map building with no shaft: one with no
+   * interior grid node that all four of its bays stand round (a one-bay arm, some courtyard blocks).
+   */
+  core: [number, number] | null;
   facade: Facade;
   /** Index into the tone table (render/pieces.ts): concrete and brick tones. */
   tone: number;
@@ -116,7 +119,16 @@ export interface Building {
   /** Replacement value of the whole building, dollars. */
   value: number;
   /** Where the number is stencilled: on both faces across `axis`, `a0`..`a1` along the face, `z0`..`z1` up it. */
-  stencil: { axis: 0 | 1; a0: number; a1: number; z0: number; z1: number };
+  stencil: {
+    axis: 0 | 1;
+    a0: number;
+    a1: number;
+    z0: number;
+    z1: number;
+    /** A height-map building's tallest tier: its middle line across the axis and its two facade planes there (else the centre and the bounds). */
+    mid?: number;
+    planes?: [number, number];
+  };
 }
 
 export interface Prop {
@@ -143,6 +155,11 @@ export interface District {
   streets: { xs: number[]; ys: number[]; width: number };
   /** Half the side of the square the district sits in. */
   extent: number;
+  /**
+   * Where a run starts, if the district says: standing at (x, y) looking along `yaw`. Without it a
+   * run starts at the north end of the west street, `extent + 34` up it (see `startOf`).
+   */
+  start?: { x: number; y: number; yaw: number };
   /** Replacement value of everything, dollars. */
   value: number;
 }

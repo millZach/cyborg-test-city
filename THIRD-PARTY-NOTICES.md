@@ -10,6 +10,17 @@ The district, its buildings, the rules that bring them down, the look and every 
 | The meshoptimizer decoder, as three.js ships it (`examples/jsm/libs/meshopt_decoder.module.js`) | npm (`node_modules/three`), bundled into `fly.html` to read the character file | MIT, (c) 2016-2026 Arseny Kapoulkine |
 | The ten animation clips in `public/character/pilot.glb` (`Flying`, `Floating`, `Hard Landing`, `Falling To Landing`, `Idle`, `Walking`, `Running`, `Sprint`, `Jump`, `Falling`) | Mixamo, fitted to our model | Adobe's Mixamo terms. The file is kept out of this repository and ships only inside the built game. |
 
+## Textures (the buildings)
+
+Scanned PBR textures from Poly Haven, downloaded at 1K through its public API (diffuse and OpenGL normal maps) into `public/assets/building-kit/textures/`. Poly Haven publishes every asset under CC0 (public domain, https://polyhaven.com/license); no attribution is required, and it is given here anyway.
+
+| Texture | Used for | Source | Licence |
+| --- | --- | --- | --- |
+| Concrete Wall 009 (`concrete_wall_009`), by Charlotte Baglioni | pale precast concrete panels, slabs, cores | https://polyhaven.com/a/concrete_wall_009 | CC0 |
+| Gravel Embedded Concrete (`gravel_embedded_concrete`), by Charlotte Baglioni | broken concrete faces with aggregate | https://polyhaven.com/a/gravel_embedded_concrete | CC0 |
+| Green Metal Rust (`green_metal_rust`), by Rob Tuytel | painted structural steel (its hue is dropped in the shader) | https://polyhaven.com/a/green_metal_rust | CC0 |
+| Beige Wall 001 (`beige_wall_001`), by Dimitrios Savva and Rico Cilliers | drywall partitions | https://polyhaven.com/a/beige_wall_001 | CC0 |
+
 ## Methods taken from references (no code copied)
 
 | Method | From | Licence | How it is used here |
@@ -23,4 +34,4 @@ The district, its buildings, the rules that bring them down, the look and every 
 | Launching Edge headless with flags that give the real GPU, and driving the page over the DevTools protocol | Small Magic's `tools/` | MIT | `tools/browser.mjs` |
 | Crush-down then crush-up, and the momentum a falling block loses to each storey it takes with it | Bazant and Verdure, "Mechanics of Progressive Collapse" (J. Eng. Mech. 2007): a published model, not code | | `src/world/collapse.ts`: the order and the momentum rule; the numbers are tuned for the look |
 
-No art, model, texture, sound, name or level from any reference is used. The character model in `public/character/pilot.glb` is ours (generated for this project, and not stored in this repository); its animation clips are the Mixamo ones listed above. The stencilled building numbers are drawn to a canvas with a system font.
+No art, model, sound, name or level from any reference is used, and no texture but the CC0 scans listed above. The character model in `public/character/pilot.glb` is ours (generated for this project, and not stored in this repository); its animation clips are the Mixamo ones listed above. The stencilled building numbers are drawn to a canvas with a system font.

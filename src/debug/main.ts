@@ -77,7 +77,8 @@ async function start(): Promise<void> {
   const byHeight = [...district.buildings].sort((a, b) => b.storeys - a.storeys);
   const tallest = byHeight[0];
   const E = district.extent;
-  const half = district.streets.xs[1];
+  // the core's east street (x = +29) whether the district has two streets each way or the 5x5 city's four
+  const half = Math.min(...district.streets.xs.filter((x) => x > 0));
   const top = (b: Building) => b.storeys * H;
   /** A camera `back` metres from building `b` on a side with a clear line to its middle, the lit (west and south) sides first. */
   const viewOf = (b: Building, back: number, height: number, lookAt = 0.5): { eye: Vec3; look: Vec3; dir: [number, number] } => {
@@ -137,7 +138,7 @@ async function start(): Promise<void> {
     tube: () => {
       const b = district.buildings.filter((c) => c.bays[1] >= 3 && c.storeys >= 8).sort((a, c) => Math.abs(a.storeys - 11) - Math.abs(c.storeys - 11))[0] ?? byHeight[1];
       // through the outer bay on the side away from the core, between the column lines, at mid-storey
-      const side = b.core[1] - b.y > 0.1 ? -1 : 1;
+      const side = (b.core?.[1] ?? b.y) - b.y > 0.1 ? -1 : 1;
       const y = b.y + side * (b.bays[1] * 3 - 2.3);
       const z = Math.min(b.storeys - 2, 5) * H + 1.5;
       const a: Vec3 = [b.lo[0] - 3, y, z];
@@ -154,7 +155,7 @@ async function start(): Promise<void> {
     /** The worst case for the budget: one tower down, then the 20-storey one by a mid-height blast while the first heap still lies there. */
     worst: () => {
       const first = byHeight[1];
-      const blast = (b: Building, frac: number) => () => calls.blast([b.core[0], b.core[1], Math.round(b.storeys * frac) * H + 1.6], 12, 1.2);
+      const blast = (b: Building, frac: number) => () => calls.blast([b.core?.[0] ?? b.x, b.core?.[1] ?? b.y, Math.round(b.storeys * frac) * H + 1.6], 12, 1.2);
       return {
         eye: [-E - 96, -E - 118, 96], look: [(tallest.x + first.x) / 2, (tallest.y + first.y) / 2, 24], fov: 40,
         steps: [{ t: 1, label: 'first tower', run: blast(first, 0.3) }, { t: 9, label: '20-storey tower, mid-height', run: blast(tallest, 0.5) }],
@@ -164,7 +165,7 @@ async function start(): Promise<void> {
   /** More than the game should ever ask for at once: the four tallest towers cut low in the same instant (to find the loose cap). */
   scenes.stress = () => ({
     eye: [-E - 96, -E - 118, 96], look: [0, 0, 24], fov: 44,
-    steps: [{ t: 1, label: 'four towers at once', run: () => byHeight.slice(0, 4).forEach((b) => calls.blast([b.core[0], b.core[1], Math.round(b.storeys * 0.25) * H + 1.6], 12, 1.2)) }],
+    steps: [{ t: 1, label: 'four towers at once', run: () => byHeight.slice(0, 4).forEach((b) => calls.blast([b.core?.[0] ?? b.x, b.core?.[1] ?? b.y, Math.round(b.storeys * 0.25) * H + 1.6], 12, 1.2)) }],
   });
   const presets: Record<string, () => { eye: Vec3; look: Vec3; fov?: number }> = {
     range: () => ({ eye: [-E - 150, -E - 190, 78], look: [0, 0, 22], fov: 34 }),

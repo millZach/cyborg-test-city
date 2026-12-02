@@ -10,7 +10,7 @@ import type * as THREE from 'three/webgpu';
 import { Effects, DUST } from '../render/effects.ts';
 import { MAX_BLOCKS, PieceMeshes } from '../render/pieces.ts';
 import { SUN, View } from '../render/view.ts';
-import type { DamageReport, ShoveReport, SweepHit, World, WorldEvents, WorldOptions, WorldStats } from './api.ts';
+import type { DamageReport, ShoveReport, SweepHit, World, WorldEvents, WorldGlow, WorldOptions, WorldStats } from './api.ts';
 import { Bodies, type Motion, type Readback, State } from './bodies.ts';
 import { BRICK_TONE } from './building.ts';
 import { type BlockSpec, COLLAPSE, FallingBlock, type StoreyBand } from './collapse.ts';
@@ -99,6 +99,8 @@ export class DistrictWorld implements World {
   readonly renderer: THREE.WebGPURenderer;
   readonly sun = SUN.clone();
   readonly adapter: World['adapter'];
+  /** One pass, no smoke pass: the glows are drawn in the scene, depth-tested as any mesh. */
+  readonly glow: WorldGlow;
   readonly bodies: Bodies;
   readonly view: View;
   readonly effects: Effects;
@@ -160,6 +162,7 @@ export class DistrictWorld implements World {
     this.meshes = meshes;
     this.bodies = bodies;
     this.scene = view.scene;
+    this.glow = { scene: view.scene, occlude: () => {} };
     this.renderer = view.renderer;
     this.adapter = view.adapter;
     this.pieces = district.pieces;

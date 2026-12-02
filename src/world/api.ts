@@ -26,20 +26,30 @@
 // in the air, call `shove` every step with the stretch the player covered: it knocks loose
 // pieces aside, breaks nothing that stands, and says what momentum that took.
 //
-// Cars are full of fuel. A blast, a tube, a ground shock or a beam that reaches one sets it off:
-// it goes up a moment later (a small blast of its own, fire, the car thrown and left burnt out)
-// and sets off the cars beside it in turn. Nothing else in the district burns.
+// Cars take big hits only. Most hits crumple a car and throw it: a ram, a ground shock, falling
+// rubble, or a blast that lands more than 1.5 m from it break its glass out, knock off the panels
+// nearest the hit, dent or crush its roof by how hard the hit is, and shove, roll or flip it. Two
+// things set its fuel off: a blast that lands on it or within 1.5 m of its body, or a beam that
+// cuts into its tank (under the rear seat, ahead of the rear axle). A car that goes up (a small
+// blast of its own, fire and smoke, the car thrown and left burnt out) crumples and throws the
+// cars round it, and sets one off only if that car's tank is within 2.4 m of its own, and then
+// 2.5 to 4.5 s later. Parked as the district parks them no two tanks are that close, so a chain
+// needs cars thrown together first. Nothing else in the district burns. (cars-props.ts CAR_RULES.)
 
 import type * as THREE from 'three/webgpu';
+import type { V2WorldStats } from '../physics/types.ts';
 import type { District, MaterialName, Vec3 } from './types.ts';
 
 export type { Building, District, MaterialName, Pane, Piece, Vec3 } from './types.ts';
+export type { V2WorldStats } from '../physics/types.ts';
 export { H as STOREY_HEIGHT } from './types.ts';
 
 export interface WorldOptions {
   canvas: HTMLCanvasElement;
   /** The same seed gives the same district. Default 7. */
   seed?: number;
+  /** Physics engine backend: 'v2' (WebGPU AVBD + 6-DOF + Voronoi + fluid, default) or 'legacy'. */
+  engine?: 'v2' | 'legacy';
   /** Most bodies loose in the solver at once. Default 3000 (measured: see README "Budgets"). */
   looseCap?: number;
   /** Dust on or off. Default on. */
@@ -62,6 +72,10 @@ export interface DamageReport {
   glass: number;
   /** Buildings whose structure was touched (indices into `district.buildings`). */
   buildings: number[];
+  /** Optional material ram drag in [0, 1] (~0.02 glass/drywall, ~0.28 concrete/brick, ~0.55 steel/core). */
+  resistance?: number;
+  /** Optional tactile impact hitstop duration in seconds (e.g. 0.035..0.05 on heavy steel/core ram). */
+  hitstop?: number;
 }
 
 /** What a `shove` met. */
@@ -128,6 +142,12 @@ export interface WorldEvents {
   carExploded: { piece: number; value: number; at: Vec3; chain: boolean };
 }
 
+/** World.glow: glows drawn over the finished frame. */
+export interface WorldGlow {
+  readonly scene: THREE.Scene;
+  occlude(material: THREE.Material): void;
+}
+
 export interface World {
   /** The generated district: buildings (position, storeys, bounds, number), streets, every piece and pane. Read-only. */
   readonly district: District;
@@ -136,12 +156,20 @@ export interface World {
   readonly renderer: THREE.WebGPURenderer;
   /** The sun's direction (unit, from the scene towards the sun), for the player's own lighting or lens effects. */
   readonly sun: THREE.Vector3;
+  /**
+   * Light the player adds over the finished frame, after the world's haze and its smoke and fire, so
+   * smoke never covers a glow in front of it: the eye beams. Add additive meshes and sprites with
+   * node materials that write no depth to `scene`, and pass each material to `occlude`, so it hides
+   * behind the scene's surfaces as a depth test would. Lights still go in the world's `scene`.
+   */
+  readonly glow: WorldGlow;
   /** The GPU in use, as far as the browser says. */
   readonly adapter: { vendor: string; architecture: string; description: string; fallback: boolean; webglRenderer: string };
 
   /**
    * Blast at `at`. Breaks out the pieces within `radius` and throws them outward (the smallest
-   * and nearest go to dust and fragments); loose rubble and cars inside are thrown too; glass
+   * and nearest go to dust and fragments); loose rubble and cars inside are thrown too (a car it lands on or within 1.5 m
+   * of goes up); glass
    * breaks out to about 3 radii, nearest first. `power` scales how hard things are thrown
    * (1: about 14 m/s at the centre). The buildings touched then answer by the two rules.
    */
@@ -150,7 +178,7 @@ export interface World {
   /**
    * A body flying from `from` to `to`: the pieces within `radius` of that line are knocked loose
    * and pushed along it (at a share of `speed`, m/s), leaving a hole; glass breaks a little
-   * wider. For the ram: call it with the segment the player covered this frame, or with the
+   * wider; a car it reaches is crumpled and thrown along it. For the ram: call it with the segment the player covered this frame, or with the
    * whole chord through a building.
    */
   tube(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
@@ -158,24 +186,37 @@ export interface World {
   /**
    * A shock into the ground at `at` (its z is ignored): a crater mark, the ground-floor columns
    * and core walls within `radius` crushed, street things inside knocked down, cars out to 1.6
-   * radii lifted, glass broken out to about 3 radii with a delay by distance. `power` scales the
+   * radii lifted and crumpled (none set off), glass broken out to about 3 radii with a delay by distance. `power` scales the
    * lift (1: a car at the centre leaves the ground at about 7 m/s).
    */
   groundShock(at: Vec3, radius: number, power?: number): DamageReport;
 
   /**
    * A pressure wave along the line `from` to `to`, moving at `speed` m/s (a supersonic pass):
-   * glass only. Each pane within `radius` of the line breaks when the wave reaches it: the time
-   * the source takes to come level with it, plus the time sound takes to cross to it.
+   * glass only. Each pane within `radius` of the line is struck when the wave reaches it: the time
+   * the source takes to come level with it, plus the time sound takes to cross to it. Panes within
+   * half the radius break out, those within about four fifths are punched through, and the
+   * furthest crack.
    */
   pressureWave(from: Vec3, to: Vec3, radius: number, speed: number): DamageReport;
 
   /**
-   * A cutting beam that strikes at `at`, coming along `dir` (unit), and cuts `depth` metres in:
-   * the pieces within `radius` of that stretch are cut out and drop (they are not thrown), the
-   * glass there breaks, a car it touches is set off, and where it struck is left with sparks and
-   * a scar that glows for a few seconds. On the ground it only scars. Call it a dozen times a
-   * second while the beam is held, with where the beam ends now.
+   * A melting beam that strikes at `at`, coming along `dir` (unit); it looks `depth` metres past
+   * `at` for what it strikes, and `radius` is how near a car must be to be heated. The glass it
+   * crosses breaks. A car it cuts into loses its glass and goes up only if the cut reaches its fuel
+   * tank. The first solid piece it strikes melts where it is
+   * struck: a straight trench across the face, across a column or girder, the short way across a
+   * panel or slab, or along the way the beam is swept. The trench deepens while the beam stays on
+   * it (concrete about 0.17 m a second, steel 0.15) and its edges glow white-hot, cool through
+   * orange and dull red, and end scorched dark over 7 s; slag drips from it. Most of the way
+   * through, the piece becomes two bodies along the trench, still standing, and the side that will
+   * lose its support sags (a column's upper half leans and settles, the halves of a girder, slab or
+   * panel droop). Melted through (all but the last twelfth of the section, which tears), they part: a gap opens along the cut, each cut face is a molten
+   * cap that cools like the trench, the piece leaves the building's frame, and a half nothing holds
+   * drops (it is never thrown); what loses its support then goes by the building's own rules. When
+   * the district is short of bodies the piece is not split: melted through, it drops whole. On the
+   * ground it only scars. Call it a dozen times a second while the beam is held (each call is 0.08 s
+   * of beam), with where the beam ends now.
    */
   beam(at: Vec3, dir: Vec3, depth: number, radius: number): DamageReport;
 
@@ -190,8 +231,8 @@ export interface World {
    * sphere of `radius`: rubble in the air that it touches is knocked aside, and a falling block
    * it is inside loses the pieces it touches, which go on as loose rubble. A whole piece hit at
    * 30 m/s or more breaks. What stands, rubble at rest and glass are not touched: `sweep` sees
-   * those. Loose pieces are taken to be where the solver last reported them (a twentieth of a
-   * second ago or so), moved on as they were then moving; one call shoves 24 pieces at most, and
+   * those. Loose pieces are taken to be where the solver last reported them (up to a fifth of a
+   * second ago), moved on as they were then moving; one call shoves 24 pieces at most, and
    * a piece once shoved is left alone for a fifth of a second. Nothing loose and nothing falling:
    * it costs nothing.
    */
@@ -236,10 +277,20 @@ export interface World {
 
   /** Dust on or off (off also clears it). */
   setDust(on: boolean): void;
+
+  /** Update the zero-lag kinematic GPU proxy for the player body (Physics v2). */
+  setPlayerProxy?(pos: Vec3, vel: Vec3, radius: number, active?: boolean): void;
+
+  /** Detailed Physics v2 telemetry (available when engine === 'v2'). */
+  v2Stats?(): V2WorldStats;
 }
 
 /** Make the world: generates the district, starts the renderer and the solver. Throws if the browser has no WebGPU. */
 export async function createWorld(options: WorldOptions): Promise<World> {
-  const { DistrictWorld } = await import('./district.ts');
-  return DistrictWorld.create(options);
+  if (options.engine === 'legacy') {
+    const { DistrictWorld } = await import('./district.ts');
+    return DistrictWorld.create(options);
+  }
+  const { WorldV2 } = await import('./world-v2.ts');
+  return WorldV2.create(options);
 }
